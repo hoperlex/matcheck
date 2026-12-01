@@ -53,6 +53,7 @@ import {
 import { priceWithVat, priceWithoutVat } from '../../shared/utils/priceWithVat';
 import { ExtraFilesFooterButton } from './ExtraFilesBlock';
 import { LlmCallsDrawer } from './LlmCallsDrawer';
+import { RdExtractionModal } from './rd/RdExtractionModal';
 import { CustomerCounterpartySelect } from './CustomerCounterpartySelect';
 import { DocumentPartySelect } from './DocumentPartySelect';
 import {
@@ -278,6 +279,7 @@ export function SourceDocumentDetailModal({
   const canEditDocument = can('documents.list', 'edit');
   const [edit, setEdit] = useState<EditForm | null>(null);
   const [llmDrawerOpen, setLlmDrawerOpen] = useState(false);
+  const [rdOpen, setRdOpen] = useState(false);
   const isWide = useIsWideViewport();
   const [layout, setLayoutState] = useState<SplitMode>(readLayout);
   const setLayout = (next: SplitMode) => {
@@ -644,6 +646,9 @@ export function SourceDocumentDetailModal({
             <Space wrap>
               {role === 'admin' && (
                 <Button onClick={() => setLlmDrawerOpen(true)}>Логи распознавания</Button>
+              )}
+              {role === 'admin' && !isProcessing && (
+                <Button onClick={() => setRdOpen(true)}>Распознать в RD</Button>
               )}
               {/* Доп. документы поставки — только скачивание и только отсюда:
                   в шапке карточки они больше не показываются, чтобы не отнимать
@@ -1054,6 +1059,7 @@ export function SourceDocumentDetailModal({
         open={llmDrawerOpen}
         onClose={() => setLlmDrawerOpen(false)}
       />
+      <RdExtractionModal sourceDocumentId={id} open={rdOpen} onClose={() => setRdOpen(false)} />
     </>
   );
 }

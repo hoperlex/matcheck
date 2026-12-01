@@ -37,3 +37,6 @@ export * from './password-reset.js';
 export * from './public-upload.js';
 export * from './integration-onec.js';
 export * from './api-keys.js';
+export * from './rd-extraction.js';
+export * from './sort-categories.js';
+export * from './sorting.js';

@@ -3,6 +3,12 @@ import type { FastifyRequest } from 'fastify';
 import { loadEnv } from '../lib/env.js';
 import { clientIpOf } from '../lib/client-ip.js';
 
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    expectedNotImplemented?: boolean;
+  }
+}
+
 /**
  * Видимость 5xx: единое событие в логе и никаких внутренностей наружу.
  *
@@ -76,12 +82,14 @@ export default fp(async (app) => {
     });
   }
 
-  // Единственная строка на каждый 5xx-ответ — и на брошенный, и на явный.
+  // Одна строка на сбой 5xx, включая явные ответы маршрутов.
   // Собственные warn/error внутри роутов остаются, поэтому считать 5xx нужно
   // именно по event: 'http_5xx'.
   app.addHook('onResponse', async (req, reply) => {
     if (reply.statusCode < 500) return;
     const err = unhandledErrors.get(req);
+    if (reply.statusCode === 501 && !err && req.routeOptions?.config?.expectedNotImplemented)
+      return;
     req.log.error(
       {
         event: 'http_5xx',

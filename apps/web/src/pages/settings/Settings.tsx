@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Form, Radio, Select, Space, Spin, Typography, message } from 'antd';
+import { Button, Card, Form, Input, Radio, Select, Space, Spin, Typography, message } from 'antd';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AppSettings, UpdParseMode } from '@matcheck/contracts';
+import { RD_PROMPT_HINT_MAX_CHARS } from '@matcheck/contracts';
+import type { AppSettings, ExternalService, UpdParseMode } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { getSetting, setSetting } from '../../lib/db';
 import { runSync } from '../../services/sync';
@@ -48,6 +49,46 @@ export default function SettingsPage() {
     },
   });
 
+  // Внешний сервис и подсказка RD — отдельные поля со своими запросами: PUT
+  // шлёт только то поле, которое правят, и не задевает «Способ распознавания».
+  const saveExternalService = useMutation({
+    mutationFn: (service: ExternalService) =>
+      api.put<AppSettings>('/admin/settings', { externalService: service }),
+    // Ответ PUT — все настройки целиком: кладём его в кэш, а не только помечаем
+    // кэш устаревшим (иначе до перечитывания, а при сбое и после, видно старое).
+    onSuccess: (data) => {
+      qc.setQueryData(['admin-settings'], data);
+      message.success('Внешний сервис сохранён');
+    },
+    onError: (err: unknown) => {
+      message.error(err instanceof Error ? err.message : 'Не удалось сохранить');
+    },
+  });
+
+  // Черновик подсказки: null — пользователь ещё не трогал поле, показываем
+  // серверное значение (оно может приехать позже первого рендера).
+  const [hintDraft, setHintDraft] = useState<string | null>(null);
+  const savedHint = appSettingsQ.data?.rdPromptHint ?? '';
+  const hintValue = hintDraft ?? savedHint;
+  const hintDirty = hintDraft !== null && hintDraft !== savedHint;
+  const saveHint = useMutation({
+    // Пустое поле (в том числе из одних пробелов) — «подсказка снята».
+    mutationFn: (text: string) =>
+      api.put<AppSettings>('/admin/settings', {
+        rdPromptHint: text.trim() === '' ? null : text,
+      }),
+    // Сначала ответ PUT в кэш, потом сброс черновика: иначе поле на миг (а при
+    // упавшем перечитывании — насовсем) вернётся к старому тексту из кэша.
+    onSuccess: (data) => {
+      qc.setQueryData(['admin-settings'], data);
+      setHintDraft(null);
+      message.success('Подсказка для RD сохранена');
+    },
+    onError: (err: unknown) => {
+      message.error(err instanceof Error ? err.message : 'Не удалось сохранить');
+    },
+  });
+
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
       <Typography.Title level={3}>Настройки</Typography.Title>
@@ -72,6 +113,62 @@ export default function SettingsPage() {
               Локальный парсер работает на печатной форме УПД из постановления № 1137. Если не
               сможет распознать — предложит ре-распознать через LLM.
             </Typography.Text>
+          </Form>
+        )}
+      </Card>
+
+      <Card title="Внешний сервис" size="small">
+        {appSettingsQ.isLoading ? (
+          <Spin />
+        ) : (
+          <Form layout="vertical">
+            <Form.Item label="Сервис распознавания">
+              <Radio.Group
+                value={appSettingsQ.data?.externalService ?? 'openrouter'}
+                onChange={(e) => saveExternalService.mutate(e.target.value as ExternalService)}
+                disabled={saveExternalService.isPending || !canEditSettings}
+                options={[
+                  { value: 'openrouter', label: 'OpenRouter' },
+                  {
+                    value: 'rd',
+                    // RD в конвейер ещё не подключён: сервер на 'rd' отвечает 422.
+                    disabled: true,
+                    label: (
+                      <>
+                        RD{' '}
+                        <Typography.Text type="secondary">
+                          (RD не подключён, сортировка не готова)
+                        </Typography.Text>
+                      </>
+                    ),
+                  },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item
+              label="Подсказка для RD (prompt_hint)"
+              extra="Уточнение к промту RD, без данных документов; смена подсказки — новый прогон."
+            >
+              <Input.TextArea
+                aria-label="Подсказка для RD (prompt_hint)"
+                value={hintValue}
+                onChange={(e) => setHintDraft(e.target.value)}
+                maxLength={RD_PROMPT_HINT_MAX_CHARS}
+                autoSize={{ minRows: 3, maxRows: 10 }}
+                disabled={saveHint.isPending || !canEditSettings}
+              />
+              <Typography.Text type="secondary" data-testid="rd-hint-counter">
+                {hintValue.length} / {RD_PROMPT_HINT_MAX_CHARS}
+              </Typography.Text>
+            </Form.Item>
+            <Button
+              type="primary"
+              onClick={() => saveHint.mutate(hintValue)}
+              disabled={!hintDirty || !canEditSettings}
+              loading={saveHint.isPending}
+            >
+              Сохранить
+            </Button>
           </Form>
         )}
       </Card>

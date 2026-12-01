@@ -13,6 +13,8 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as schema from '../../src/db/schema.js';
 import type { Db } from '../../src/db/client.js';
+import type * as MachineClaim from '../../src/domain/groups/machine-claim.js';
+import type * as DocumentGroup from '../../src/domain/sourceDocuments/document-group.js';
 
 vi.mock('../../src/instrument.js', () => ({}));
 
@@ -22,8 +24,8 @@ const suite = TEST_DATABASE_URL ? describe : describe.skip;
 suite('протокол «одна машина — одна приёмка» (реальный PostgreSQL)', { timeout: 60_000 }, () => {
   let sql: ReturnType<typeof postgres>;
   let db: Db;
-  let mc: typeof import('../../src/domain/groups/machine-claim.js');
-  let dg: typeof import('../../src/domain/sourceDocuments/document-group.js');
+  let mc: typeof MachineClaim;
+  let dg: typeof DocumentGroup;
   const site = randomUUID();
   const otherSite = randomUUID();
   let statusId = '';

@@ -798,6 +798,19 @@ const envSchema = z.object({
     .transform((v) => v === '1'),
   ESTIMAT_SYNC_INTERVAL_SEC: z.coerce.number().int().min(300).default(1800),
 
+  // RD — внешний сервис распознавания; служебное окно «Распознать в RD» в карточке
+  // документа (только admin). Адрес, токен и идентификаторы проекта здесь НЕ
+  // проверяются, и `.url()` намеренно нет: loadEnv бросает на любой ошибке, а
+  // файл общий для api/worker/mail-worker — опечатка в адресе или лишний пробел
+  // в токене уронили бы все три процесса. Формат проверяет domain/rd/config.ts
+  // и выключает только окно («RD не настроен: <причина>»). Токен в лог и в ответы
+  // API не попадает.
+  RD_BASE_URL: z.string().optional(),
+  RD_EXTRACTION_TOKEN: z.string().optional(),
+  // Идентификатор проекта у RD и название — как их выдал RD (matcheck / MatCheck).
+  RD_EXTERNAL_PROJECT_ID: z.string().optional(),
+  RD_PROJECT_NAME: z.string().optional(),
+
   // Выгрузка приёмок в 1С (docs/ONEC_API.md). Рубильник закрывает канал целиком:
   // выдачу machine-токена и все маршруты /api/v1/integration/1c/* (503
   // integration_disabled). Дату начала очереди здесь НЕ разбираем: loadEnv

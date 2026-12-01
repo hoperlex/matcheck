@@ -21,6 +21,10 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as schema from '../../src/db/schema.js';
 import type { Db } from '../../src/db/client.js';
+import type * as MachineMerge from '../../src/domain/sourceDocuments/machine-merge.js';
+import type * as DocumentGroup from '../../src/domain/sourceDocuments/document-group.js';
+import type * as MachineLock from '../../src/domain/sourceDocuments/machine-lock.js';
+import type * as DbRetry from '../../src/lib/db-retry.js';
 
 vi.mock('../../src/instrument.js', () => ({}));
 
@@ -36,10 +40,10 @@ suite('объединение машин (реальный PostgreSQL)', { timeo
   const supplier2 = randomUUID();
 
   // Модули — после выставления окружения: loadEnv кеширует разбор.
-  let mm: typeof import('../../src/domain/sourceDocuments/machine-merge.js');
-  let dg: typeof import('../../src/domain/sourceDocuments/document-group.js');
-  let lock: typeof import('../../src/domain/sourceDocuments/machine-lock.js');
-  let retry: typeof import('../../src/lib/db-retry.js');
+  let mm: typeof MachineMerge;
+  let dg: typeof DocumentGroup;
+  let lock: typeof MachineLock;
+  let retry: typeof DbRetry;
 
   let seq = 0;
   /** Отправка с /uploads. created_at растёт — порядок «самая ранняя» определён. */

@@ -95,6 +95,7 @@ export const PAGE_IDS = [
   'admin.edo_accounts',
   'admin.mail_accounts',
   'admin.api_access',
+  'admin.sort_categories',
   'admin.settings',
 ] as const;
 
@@ -412,6 +413,13 @@ export const PAGE_CATALOG: PageCatalogEntry[] = [
     base: adminOnly,
   },
   {
+    id: 'admin.sort_categories',
+    group: 'admin',
+    label: 'Категории сортировки',
+    actions: CRUD,
+    base: adminOnly,
+  },
+  {
     id: 'admin.settings',
     group: 'admin',
     label: 'Настройки',
@@ -514,12 +522,18 @@ export function isLockedCell(role: ManagedRole, page: PageId, action: PageAction
  * всех объектов и подтверждает их выгрузку: выдать его мог бы только тот, кому
  * и без того положено видеть всё. Просмотр тоже закрыт — в списке client_id и
  * сведения о том, откуда и когда ходит интеграция.
+ *
+ * `admin.sort_categories` — справочник категорий сортировки для служебного
+ * окна RD. Это инструмент админа, который отправляет строки документов во
+ * внешний сервис; делегировать справочник незачем, поэтому закрыт целиком,
+ * как «API-доступ».
  */
 export const NEVER_GRANTABLE: ReadonlySet<string> = new Set<string>([
   ...PAGE_ACTIONS.map((action) => `admin.roles:${action}`),
   'admin.users:edit',
   'admin.users:delete',
   ...PAGE_ACTIONS.map((action) => `admin.api_access:${action}`),
+  ...PAGE_ACTIONS.map((action) => `admin.sort_categories:${action}`),
 ]);
 
 export function isNeverGrantable(page: PageId, action: PageAction): boolean {

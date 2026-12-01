@@ -51,6 +51,7 @@ export const NAV_ACCESS: Record<PageId, ManagedRole[]> = {
   'admin.edo_accounts': [],
   'admin.mail_accounts': [],
   'admin.api_access': [],
+  'admin.sort_categories': [],
   'admin.settings': [],
 };
 

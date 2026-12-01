@@ -48,6 +48,9 @@ import { llmProviderCredentialRoutes } from './routes/admin/llm-provider-credent
 import { edoAccountRoutes } from './routes/admin/edo-accounts.js';
 import { mailAccountRoutes } from './routes/admin/mail-accounts.js';
 import { apiKeyRoutes } from './routes/admin/api-keys.js';
+import { rdExtractionRoutes } from './routes/admin/rd-extraction.js';
+import { sortingRoutes } from './routes/admin/sorting.js';
+import { sortCategoryRoutes } from './routes/admin/sort-categories.js';
 import { mailReviewRoutes } from './routes/mail-review.js';
 import { userAdminRoutes } from './routes/admin/users.js';
 import { passwordResetAdminRoutes } from './routes/admin/password-resets.js';
@@ -151,6 +154,9 @@ export async function buildServer() {
   await app.register(edoAccountRoutes);
   await app.register(mailAccountRoutes);
   await app.register(apiKeyRoutes);
+  await app.register(rdExtractionRoutes);
+  await app.register(sortingRoutes);
+  await app.register(sortCategoryRoutes);
   await app.register(mailReviewRoutes);
   await app.register(userAdminRoutes);
   await app.register(passwordResetAdminRoutes);

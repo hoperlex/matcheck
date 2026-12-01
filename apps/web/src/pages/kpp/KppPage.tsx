@@ -21,6 +21,7 @@ import {
   message,
 } from 'antd';
 import type { TableProps, UploadProps } from 'antd';
+import dayjs from 'dayjs';
 import {
   ArrowLeftOutlined,
   CameraOutlined,
@@ -95,6 +96,7 @@ import { DispatcherCheckControl } from '../../shared/ui/DispatcherCheckControl';
 import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { DeliveriesHistory } from './DeliveriesHistory';
 import { SourceDocumentOriginalModal } from '../shared/SourceDocumentOriginalModal';
+import { DeliverySourceLinkHistory } from './DeliverySourceLinkHistory';
 import { ExpectedUpds } from './ExpectedUpds';
 import { PhotoGallery, type GalleryPhoto } from './PhotoGallery';
 import { PhotoViewedCounter } from './PhotoViewedCounter';
@@ -312,6 +314,10 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
    */
   const [originalDoc, setOriginalDoc] = useState<OperationSourceDocument | null>(null);
   const [originalOpen, setOriginalOpen] = useState(false);
+  const openOriginalDocument = (document: OperationSourceDocument) => {
+    setOriginalDoc(document);
+    setOriginalOpen(true);
+  };
   /**
    * Узел внутри модалки «Приёмка». Нужен, чтобы после закрытия вложенного
    * окна вернуть фокус на её .ant-modal-wrap (см. PhotoGallery): и триггер в
@@ -363,6 +369,7 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
   const [pendingPurpose, setPendingPurpose] = useState<DeliveryPurpose | null>(null);
   const [selectedUpd, setSelectedUpd] = useState<SourceDocument | null>(null);
   const [linkUpdOpen, setLinkUpdOpen] = useState(false);
+  const [linkHistoryOpen, setLinkHistoryOpen] = useState(false);
   const [linkEdoOpen, setLinkEdoOpen] = useState(false);
   const [linkOrderOpen, setLinkOrderOpen] = useState(false);
   // Окно выбора договора 1С: для какой области открыто. documentId = null —
@@ -1204,6 +1211,7 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
     onSuccess: async (dto, upd) => {
       await upsertServerSnapshot([dto]);
       message.success('УПД привязана');
+      void queryClient.invalidateQueries({ queryKey: ['delivery-source-link-events', dto.id] });
       invalidateContractInns();
       setLinkUpdOpen(false);
       setLinkUpdError(null);
@@ -1270,6 +1278,46 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
       setLinkUpdError(err.message);
     },
   });
+
+  const pickSourceDocument = (document: SourceDocument) => {
+    if (!loadedDelivery) return;
+
+    const warnings: string[] = [];
+    const received = dayjs(loadedDelivery.arrivedAt ?? loadedDelivery.createdAt);
+    if (document.docDate) {
+      const issued = dayjs(document.docDate);
+      if (issued.isAfter(received, 'day')) {
+        warnings.push(
+          `Дата документа ${issued.format('DD.MM.YYYY')} позже даты приёмки ${received.format('DD.MM.YYYY')}.`,
+        );
+      }
+    }
+    if (
+      loadedDelivery.supplierId &&
+      document.supplierId &&
+      loadedDelivery.supplierId !== document.supplierId
+    ) {
+      warnings.push('Поставщик в документе отличается от поставщика приёмки.');
+    }
+    if (warnings.length === 0) {
+      linkUpd.mutate(document);
+      return;
+    }
+
+    Modal.confirm({
+      title: 'Проверьте документ перед привязкой',
+      content: (
+        <ul>
+          {warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
+          ))}
+        </ul>
+      ),
+      okText: 'Всё равно привязать',
+      cancelText: 'Вернуться к списку',
+      onOk: () => linkUpd.mutate(document),
+    });
+  };
 
   const linkEdo = useMutation({
     mutationFn: async ({
@@ -1430,6 +1478,7 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
       if (deleteItems) setItems((prev) => prev.filter((it) => it.sourceDocumentId !== doc.id));
       itemsVersionRef.current = advanceItemsVersion(itemsVersionRef.current, dto.version);
       message.success(deleteItems ? 'Документ отвязан, его материалы удалены' : 'Документ отвязан');
+      void queryClient.invalidateQueries({ queryKey: ['delivery-source-link-events', dto.id] });
       invalidateContractInns();
       void queryClient.invalidateQueries({ queryKey: ['deliveries', deliveryId] });
       void queryClient.invalidateQueries({ queryKey: ['deliveries'] });
@@ -2537,14 +2586,7 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
                           : undefined
                       }
                       itemCountByDocumentId={itemCountByDocumentId}
-                      onOpenOriginal={
-                        embedded
-                          ? (doc) => {
-                              setOriginalDoc(doc);
-                              setOriginalOpen(true);
-                            }
-                          : undefined
-                      }
+                      onOpenOriginal={embedded ? openOriginalDocument : undefined}
                       unlinkPending={unlinkUpd.isPending}
                     />
                   </>
@@ -2574,6 +2616,11 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
                       </HeaderAddButton>
                     )}
                   </>
+                )}
+                {canLinkUpd && !isNew && (
+                  <Button type="link" size="small" onClick={() => setLinkHistoryOpen(true)}>
+                    История привязок
+                  </Button>
                 )}
               </HeaderRow>
               {canLinkUpd && headerEdoMatches.length > 0 && (
@@ -2815,7 +2862,7 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
           onCancel={() => {
             if (!linkUpd.isPending) setLinkUpdOpen(false);
           }}
-          onPick={(upd) => linkUpd.mutate(upd)}
+          onPick={pickSourceDocument}
           direction="inbound"
           siteId={
             loadedDelivery?.siteId === SYSTEM_SITE_ID ? null : (loadedDelivery?.siteId ?? null)
@@ -2823,6 +2870,14 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
           busy={linkUpd.isPending}
           error={linkUpdError}
         />
+
+        {canLinkUpd && !isNew && (
+          <DeliverySourceLinkHistory
+            deliveryId={loadedDelivery.id}
+            open={linkHistoryOpen}
+            onClose={() => setLinkHistoryOpen(false)}
+          />
+        )}
 
         <LinkSupplierOrderModal
           open={linkOrderOpen}
@@ -3090,6 +3145,16 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
             const canPick = canLinkUpd && !isNew && !isPending && !loadedDelivery.sourceShipmentId;
             return (
               <>
+                {!isNew && (
+                  <Button
+                    size="small"
+                    type="link"
+                    aria-label={`Оригинал ${sourceKindLabel(doc.kind)}${doc.docNumber ? ` № ${doc.docNumber}` : ''}`}
+                    onClick={() => openOriginalDocument(doc)}
+                  >
+                    Оригинал
+                  </Button>
+                )}
                 {loadedDelivery.recipientsPerDocument && (
                   <DocumentRecipientChips
                     delivery={loadedDelivery}

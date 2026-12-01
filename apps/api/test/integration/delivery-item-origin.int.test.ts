@@ -210,6 +210,9 @@ suite('происхождение позиций приёмки (реальны�
       payload: { sourceDocumentId },
     });
 
+  const linkEvents = (deliveryId: string) =>
+    app.inject({ method: 'GET', url: `/api/v1/deliveries/${deliveryId}/source-link-events` });
+
   async function itemsOf(deliveryId: string) {
     return await sql<
       {
@@ -282,6 +285,63 @@ suite('происхождение позиций приёмки (реальны�
 
     expect(second.statusCode).toBe(409);
     expect(await itemsOf(deliveryId)).toHaveLength(1);
+  });
+
+  it('история хранит успешные привязку и отвязку с автором и временем', async () => {
+    const document = await makeUpd('О-аудит', []);
+    const deliveryId = await makeDelivery();
+    expect((await linkEvents(deliveryId)).json()).toEqual({ items: [] });
+    expect((await link(deliveryId, document.id)).statusCode).toBe(200);
+    expect((await link(deliveryId, document.id)).statusCode).toBe(409);
+    expect((await unlink(deliveryId, document.id)).statusCode).toBe(200);
+    expect((await unlink(deliveryId, document.id)).statusCode).toBe(404);
+
+    const response = await linkEvents(deliveryId);
+    expect(response.statusCode, response.body).toBe(200);
+    const { items } = response.json();
+    expect(items).toHaveLength(2);
+    expect(items.map((event: { action: string }) => event.action)).toEqual(['unlinked', 'linked']);
+    for (const event of items) {
+      expect(event).toMatchObject({
+        sourceDocumentId: document.id,
+        docNumber: 'О-аудит',
+        actorUserId: managerId,
+        actorName: `ior-${managerId}@test`,
+      });
+      expect(Number.isNaN(Date.parse(event.createdAt))).toBe(false);
+    }
+    // Удаление самого УПД не убирает события, если нет других связей с документом.
+    await sql`DELETE FROM source_documents WHERE id = ${document.id}`;
+    const remaining = (await linkEvents(deliveryId)).json().items;
+    expect(remaining).toHaveLength(2);
+    expect(remaining[0]).toMatchObject({ sourceDocumentId: document.id, docNumber: null });
+  });
+
+  it('создание с планшета сохраняет автора привязки, а история закрыта инспектору', async () => {
+    const document = await makeUpd('О-аудит-планшет', []);
+    const deliveryId = randomUUID();
+    const manager = currentUser;
+    currentUser = { ...manager, role: 'inspector_kpp', siteId };
+    try {
+      const created = await upsertFromTablet({
+        id: deliveryId,
+        statusCode: 'filled',
+        siteId,
+        items: [],
+        sourceDocumentIds: [document.id],
+      });
+      expect(created.statusCode, created.body).toBe(200);
+      expect((await linkEvents(deliveryId)).statusCode).toBe(403);
+    } finally {
+      currentUser = manager;
+    }
+    const history = (await linkEvents(deliveryId)).json();
+    expect(history.items).toHaveLength(1);
+    expect(history.items[0]).toMatchObject({
+      action: 'linked',
+      sourceDocumentId: document.id,
+      actorUserId: managerId,
+    });
   });
 
   it('одинаковые позиции двух УПД дают две строки', async () => {

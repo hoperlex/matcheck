@@ -19,9 +19,10 @@ import {
   bigint,
   bigserial,
   date,
+  customType,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
-import type { EdoInventoryReport, UpdValidation } from '@matcheck/contracts';
+import type { EdoInventoryReport, RdCheck, UpdValidation } from '@matcheck/contracts';
 import type { QtyRepairTrace } from '../domain/edo/qty-repair.js';
 import type { Torg12QtyTrace } from '../domain/edo/torg12-qty.js';
 import type { QtyScaleTrace } from '../domain/edo/qty-scale.js';
@@ -1739,6 +1740,123 @@ export const sourceDocumentAttachments = pgTable(
   ],
 );
 
+// ─── Служебное окно RD (0163) ──────────────────────────────────────────────
+// Только admin; боевой конвейер распознавания эти таблицы не трогает.
+
+/** bytea как Buffer: postgres-js отдаёт и принимает его без своих преобразований. */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType: () => 'bytea',
+});
+
+/**
+ * Прогон документа через RD. Один незавершённый прогон на документ — частичный
+ * уникальный индекс. id без default: его выдаёт код, он входит в
+ * external_request_id (matcheck:sd:<документ>:<прогон>). Ответ RD с адресом
+ * загрузки не хранится.
+ */
+export const rdExtractionRequests = pgTable(
+  'rd_extraction_requests',
+  {
+    id: uuid('id').primaryKey(),
+    sourceDocumentId: uuid('source_document_id')
+      .notNull()
+      .references(() => sourceDocuments.id, { onDelete: 'cascade' }),
+    /** draft — превью собрано; submitted — заявка в RD; finished — итог получен или прогон закрыт. */
+    phase: text('phase').$type<'draft' | 'submitted' | 'finished'>().notNull(),
+    externalRequestId: text('external_request_id').notNull(),
+    rdRequestId: text('rd_request_id'),
+    /** Замороженное тело POST /requests — уходит в RD байт в байт, без секретов. */
+    requestBody: text('request_body').notNull(),
+    promptHint: text('prompt_hint'),
+    /**
+     * Состав файлов: {file_index, name, mime, size, sha256, pages[], attachment_id, s3_key, …}.
+     * Точную форму задаёт domain/rd (состав файла); S3-ключ в браузер не отдаётся.
+     */
+    files: jsonb('files').$type<Record<string, unknown>[]>().notNull(),
+    checks: jsonb('checks')
+      .$type<RdCheck[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    /** Аренда отправки: пока в будущем, «Отправить» занят. */
+    sendLeaseUntil: timestamp('send_lease_until', { withTimezone: true }),
+    cancelRequestedAt: timestamp('cancel_requested_at', { withTimezone: true }),
+    /** Состояние RD строкой как пришло — без своего enum: незнакомое значение не прячем. */
+    rdState: text('rd_state'),
+    /** Сырое тело последнего статуса RD. */
+    lastStatus: jsonb('last_status').$type<unknown>(),
+    nextPollAt: timestamp('next_poll_at', { withTimezone: true }),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    lastXRequestId: text('last_x_request_id'),
+    /** Тело результата текстом как пришло (с ПДн, как llm_calls.response_raw). */
+    resultRaw: text('result_raw'),
+    resultEtag: text('result_etag'),
+    /** Подряд неудачных попыток забрать готовый результат (потолок — в коде). */
+    resultFetchAttempts: integer('result_fetch_attempts').notNull().default(0),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (t) => [
+    unique('rd_extraction_requests_external_request_id_uq').on(t.externalRequestId),
+    check(
+      'rd_extraction_requests_phase_check',
+      sql`${t.phase} IN ('draft', 'submitted', 'finished')`,
+    ),
+    uniqueIndex('rd_extraction_requests_open_doc_uq')
+      .on(t.sourceDocumentId)
+      .where(sql`${t.phase} <> 'finished'`),
+    index('rd_extraction_requests_doc_created_idx').on(t.sourceDocumentId, desc(t.createdAt)),
+  ],
+);
+
+/**
+ * Байты вырезанных листов PDF — только у черновиков, удаляются при переходе в
+ * submitted. В опросе и списке прогонов таблицу не джойнить и не выбирать без
+ * списка колонок.
+ */
+export const rdExtractionFiles = pgTable(
+  'rd_extraction_files',
+  {
+    requestId: uuid('request_id')
+      .notNull()
+      .references(() => rdExtractionRequests.id, { onDelete: 'cascade' }),
+    fileIndex: integer('file_index').notNull(),
+    bytes: bytea('bytes').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.requestId, t.fileIndex] })],
+);
+
+/**
+ * Справочник категорий сортировки — два уровня (parent_id NULL — категория,
+ * иначе подкатегория). Глубину и родителя проверяет код под advisory-замком
+ * справочника. code после создания не меняется.
+ */
+export const sortCategories = pgTable(
+  'sort_categories',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    parentId: uuid('parent_id').references((): AnyPgColumn => sortCategories.id, {
+      onDelete: 'restrict',
+    }),
+    code: text('code').notNull(),
+    name: text('name').notNull(),
+    description: text('description'),
+    sortOrder: integer('sort_order').notNull().default(0),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    unique('sort_categories_code_uq').on(t.code),
+    check('sort_categories_no_self_parent', sql`${t.parentId} IS NULL OR ${t.parentId} <> ${t.id}`),
+    check('sort_categories_code_format', sql`${t.code} ~ '^[a-z0-9_]{1,32}$'`),
+    index('sort_categories_parent_idx').on(t.parentId),
+  ],
+);
+
 // ─── LLM calls log ─────────────────────────────────────────────────────────
 // Журнал общения с LLM при распознавании документов: хранит сырой запрос и
 // ответ, чтобы диагностировать ошибки распознавания. Доступен только админам.
@@ -1963,6 +2081,25 @@ export const deliverySources = pgTable(
       'delivery_sources_contractor_purpose_chk',
       sql`NOT (${t.ownRecipient} AND ${t.contractorId} IS NOT NULL AND ${t.ownPurpose} AND ${t.purpose} = 'own_forces')`,
     ),
+  ],
+);
+
+/** Журнал связей сохраняет идентификаторы приёмки и УПД после их удаления. */
+export const deliverySourceLinkEvents = pgTable(
+  'delivery_source_link_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    deliveryId: uuid('delivery_id').notNull(),
+    sourceDocumentId: uuid('source_document_id').notNull(),
+    action: text('action').$type<'linked' | 'unlinked'>().notNull(),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    index('delivery_source_link_events_delivery_idx').on(t.deliveryId, t.id),
+    check('delivery_source_link_events_action_check', sql`${t.action} in ('linked', 'unlinked')`),
   ],
 );
 

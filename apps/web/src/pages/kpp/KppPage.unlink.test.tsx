@@ -15,7 +15,7 @@
 import 'fake-indexeddb/auto';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { message } from 'antd';
+import { message, Modal } from 'antd';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Delivery } from '@matcheck/contracts';
@@ -200,9 +200,22 @@ const secondRow = item('i-3', SECOND, 'Кабельный лоток', '10');
 let current: Delivery;
 
 const THIRD = '77777777-7777-4777-8777-777777777777';
+let thirdDocumentDate: string;
+let thirdDocumentSupplierId: string | null;
 
 function route(url: string): unknown {
   if (url === `/deliveries/${ID}`) return current;
+  if (url === `/deliveries/${ID}/source-link-events`) {
+    return { items: [{
+      id: 42,
+      sourceDocumentId: FIRST,
+      docNumber: 'УПД-1',
+      action: 'unlinked',
+      actorUserId: null,
+      actorName: 'Оператор журнала',
+      createdAt: '2026-10-28T10:00:00.000Z',
+    }] };
+  }
   if (url.startsWith('/source-documents?')) {
     // Окно «Привязать УПД»: одна свободная УПД того же объекта.
     return {
@@ -214,7 +227,8 @@ function route(url: string): unknown {
           status: 'parsed',
           origin: 'manual_pdf',
           docNumber: 'УПД-3',
-          docDate: '2026-10-28',
+          docDate: thirdDocumentDate,
+          supplierId: thirdDocumentSupplierId,
           siteId: SITE,
           supplierName: null,
           totalSum: '100.00',
@@ -276,6 +290,8 @@ const lastBaseVersion = () =>
 beforeEach(() => {
   vi.clearAllMocks();
   current = delivery(4, [...firstRows, secondRow]);
+  thirdDocumentDate = '2026-10-28';
+  thirdDocumentSupplierId = null;
   mocks.apiGet.mockImplementation(async (url: string) => route(url));
   mocks.applyLocalEdit.mockResolvedValue(undefined);
   mocks.enqueueMutation.mockResolvedValue(undefined);
@@ -287,6 +303,7 @@ afterEach(() => {
   // Тосты antd живут вне контейнера теста: без этого «УПД привязана» прошлого
   // сценария находилась сразу, и следующий шаг шёл раньше ответа сервера.
   message.destroy();
+  Modal.destroyAll();
 });
 
 describe('карточка приёмки: отвязка с удалением и сохранение', () => {
@@ -405,6 +422,51 @@ describe('карточка приёмки: отвязка с удалением 
 
       expect(lastBaseVersion()).toBe(5);
     });
+  });
+
+  it('поздняя дата и другой поставщик требуют подтверждения до запроса привязки', async () => {
+    current = { ...current, supplierId: FIRST };
+    thirdDocumentDate = '2026-11-10';
+    thirdDocumentSupplierId = SECOND;
+    mocks.apiPost.mockResolvedValue(current);
+    renderCard();
+
+    fireEvent.click(await screen.findByRole('button', { name: /Документ/ }));
+    fireEvent.click(await screen.findByText('УПД-3'));
+    await screen.findByText('Дата документа 10.11.2026 позже даты приёмки 28.10.2026.');
+    expect(
+      screen.getByText('Поставщик в документе отличается от поставщика приёмки.'),
+    ).toBeTruthy();
+    expect(mocks.apiPost).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Вернуться к списку' }));
+    await waitFor(() =>
+      expect(screen.queryByText('Проверьте документ перед привязкой')).toBeNull(),
+    );
+    expect(mocks.apiPost).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('УПД-3'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Всё равно привязать' }));
+    await waitFor(() => expect(mocks.apiPost).toHaveBeenCalledTimes(1));
+    expect(mocks.apiPost).toHaveBeenCalledWith(`/deliveries/${ID}/link-source`, {
+      sourceDocumentId: THIRD,
+    });
+  });
+
+  it('из блока материалов открывается оригинал этого документа', async () => {
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: 'Оригинал УПД № УПД-2' }));
+    await screen.findByRole('dialog', { name: 'Оригинал · УПД УПД' });
+    expect(mocks.apiGet).toHaveBeenCalledWith(`/source-documents/${SECOND}`);
+  });
+
+  it('история привязок загружается при открытии и показывает автора', async () => {
+    renderCard();
+    const openHistory = await screen.findByRole('button', { name: 'История привязок' });
+    expect(mocks.apiGet).not.toHaveBeenCalledWith(`/deliveries/${ID}/source-link-events`);
+    fireEvent.click(openHistory);
+    const modal = await screen.findByRole('dialog', { name: 'История привязок' });
+    expect(await within(modal).findByText('Оператор журнала')).toBeTruthy();
+    expect(within(modal).getByText('Отвязка')).toBeTruthy();
   });
 
   it('устаревшая форма: отвязка с удалением получает 409, форма не тронута', async () => {

@@ -16,7 +16,8 @@
     "format:check": "prettier --check .",
     "build": "pnpm -r --filter='./apps/*' run build",
     "dev": "pnpm -r --parallel --filter='./apps/*' run dev",
-    "test": "pnpm -r run test"
+    "test": "pnpm -r run test",
+    "handoff:state": "python3 scripts/handoff_state.py"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

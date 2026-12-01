@@ -734,6 +734,9 @@
           "isAssets": {
             "type": "boolean"
           },
+          "isManual": {
+            "type": "boolean"
+          },
           "purpose": {
             "type": [
               "string",
@@ -745,6 +748,37 @@
               "tolling_act",
               "contractor_materials",
               "realization_tolling"
+            ]
+          },
+          "purposeFromDirectory": {
+            "type": "boolean"
+          },
+          "purposeHint": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "realization",
+                  "tolling_act",
+                  "realization_tolling",
+                  "contractor_materials"
+                ]
+              },
+              "manual": {
+                "type": "boolean"
+              },
+              "siteCode": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "manual",
+              "siteCode"
             ]
           },
           "recipientsPerDocument": {
@@ -1631,6 +1665,248 @@
               ]
             }
           },
+          "edoSummary": {
+            "type": "object",
+            "properties": {
+              "documents": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "matchId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "import",
+                        "export"
+                      ]
+                    },
+                    "documentId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "operator": {
+                      "type": "string"
+                    },
+                    "docNumber": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "docDate": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "totalSum": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "vatSum": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "sectionDocumentId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    },
+                    "pairedSourceDocumentId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    },
+                    "pairedBy": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "section",
+                        "number",
+                        "sum_date"
+                      ]
+                    },
+                    "deliveryCount": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0
+                    },
+                    "replacesFact": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "matchId",
+                    "source",
+                    "documentId",
+                    "operator",
+                    "docNumber",
+                    "docDate",
+                    "totalSum",
+                    "vatSum",
+                    "sectionDocumentId",
+                    "pairedSourceDocumentId",
+                    "pairedBy",
+                    "deliveryCount",
+                    "replacesFact"
+                  ]
+                }
+              },
+              "unpairedLinkedDocumentIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "ambiguous": {
+                "type": "boolean"
+              },
+              "sharedMax": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "header": {
+                "type": "object",
+                "properties": {
+                  "total": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "known": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "edo",
+                      "mixed"
+                    ]
+                  },
+                  "comparison": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "edo": {
+                        "type": "number"
+                      },
+                      "scan": {
+                        "type": "number"
+                      },
+                      "mismatch": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "edo",
+                      "scan",
+                      "mismatch"
+                    ]
+                  }
+                },
+                "required": [
+                  "total",
+                  "known",
+                  "count",
+                  "source",
+                  "comparison"
+                ]
+              },
+              "list": {
+                "type": "object",
+                "properties": {
+                  "exVat": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "vat": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "edo",
+                      "mixed",
+                      "fact"
+                    ]
+                  },
+                  "edoExVat": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "edoVat": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "factExVat": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "factVat": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "edoMissing": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "exVat",
+                  "vat",
+                  "source",
+                  "edoExVat",
+                  "edoVat",
+                  "factExVat",
+                  "factVat",
+                  "edoMissing"
+                ]
+              }
+            },
+            "required": [
+              "documents",
+              "unpairedLinkedDocumentIds",
+              "ambiguous",
+              "sharedMax",
+              "header",
+              "list"
+            ]
+          },
           "docAttention": {
             "type": "boolean"
           },
@@ -1669,6 +1945,21 @@
               },
               "edoLinkedCount": {
                 "type": "integer"
+              },
+              "dispatcher": {
+                "type": "object",
+                "properties": {
+                  "checked": {
+                    "type": "integer"
+                  },
+                  "eligible": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "checked",
+                  "eligible"
+                ]
               }
             },
             "required": [
@@ -1759,6 +2050,16 @@
             ],
             "format": "uuid"
           },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "own_forces",
+              "realization",
+              "tolling_act",
+              "contractor_materials",
+              "realization_tolling"
+            ]
+          },
           "vehiclePlate": {
             "type": [
               "string",
@@ -1799,6 +2100,12 @@
           "isAssets": {
             "type": "boolean",
             "default": false
+          },
+          "isManual": {
+            "type": "boolean"
+          },
+          "keepRecipient": {
+            "type": "boolean"
           },
           "sourceDocumentIds": {
             "type": "array",
@@ -2110,6 +2417,9 @@
                 "isAssets": {
                   "type": "boolean"
                 },
+                "isManual": {
+                  "type": "boolean"
+                },
                 "purpose": {
                   "type": [
                     "string",
@@ -2121,6 +2431,37 @@
                     "tolling_act",
                     "contractor_materials",
                     "realization_tolling"
+                  ]
+                },
+                "purposeFromDirectory": {
+                  "type": "boolean"
+                },
+                "purposeHint": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "realization",
+                        "tolling_act",
+                        "realization_tolling",
+                        "contractor_materials"
+                      ]
+                    },
+                    "manual": {
+                      "type": "boolean"
+                    },
+                    "siteCode": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "manual",
+                    "siteCode"
                   ]
                 },
                 "recipientsPerDocument": {
@@ -3007,6 +3348,248 @@
                     ]
                   }
                 },
+                "edoSummary": {
+                  "type": "object",
+                  "properties": {
+                    "documents": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "matchId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "source": {
+                            "type": "string",
+                            "enum": [
+                              "import",
+                              "export"
+                            ]
+                          },
+                          "documentId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "operator": {
+                            "type": "string"
+                          },
+                          "docNumber": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "docDate": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "totalSum": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "vatSum": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "sectionDocumentId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid"
+                          },
+                          "pairedSourceDocumentId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid"
+                          },
+                          "pairedBy": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "section",
+                              "number",
+                              "sum_date"
+                            ]
+                          },
+                          "deliveryCount": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0
+                          },
+                          "replacesFact": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "matchId",
+                          "source",
+                          "documentId",
+                          "operator",
+                          "docNumber",
+                          "docDate",
+                          "totalSum",
+                          "vatSum",
+                          "sectionDocumentId",
+                          "pairedSourceDocumentId",
+                          "pairedBy",
+                          "deliveryCount",
+                          "replacesFact"
+                        ]
+                      }
+                    },
+                    "unpairedLinkedDocumentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    },
+                    "ambiguous": {
+                      "type": "boolean"
+                    },
+                    "sharedMax": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0
+                    },
+                    "header": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "known": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "edo",
+                            "mixed"
+                          ]
+                        },
+                        "comparison": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "properties": {
+                            "edo": {
+                              "type": "number"
+                            },
+                            "scan": {
+                              "type": "number"
+                            },
+                            "mismatch": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "edo",
+                            "scan",
+                            "mismatch"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "known",
+                        "count",
+                        "source",
+                        "comparison"
+                      ]
+                    },
+                    "list": {
+                      "type": "object",
+                      "properties": {
+                        "exVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "vat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "edo",
+                            "mixed",
+                            "fact"
+                          ]
+                        },
+                        "edoExVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "edoVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "factExVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "factVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "edoMissing": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "exVat",
+                        "vat",
+                        "source",
+                        "edoExVat",
+                        "edoVat",
+                        "factExVat",
+                        "factVat",
+                        "edoMissing"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "documents",
+                    "unpairedLinkedDocumentIds",
+                    "ambiguous",
+                    "sharedMax",
+                    "header",
+                    "list"
+                  ]
+                },
                 "docAttention": {
                   "type": "boolean"
                 },
@@ -3045,6 +3628,21 @@
                     },
                     "edoLinkedCount": {
                       "type": "integer"
+                    },
+                    "dispatcher": {
+                      "type": "object",
+                      "properties": {
+                        "checked": {
+                          "type": "integer"
+                        },
+                        "eligible": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "checked",
+                        "eligible"
+                      ]
                     }
                   },
                   "required": [
@@ -3260,6 +3858,9 @@
               "isAssets": {
                 "type": "boolean"
               },
+              "isManual": {
+                "type": "boolean"
+              },
               "purpose": {
                 "type": [
                   "string",
@@ -3271,6 +3872,37 @@
                   "tolling_act",
                   "contractor_materials",
                   "realization_tolling"
+                ]
+              },
+              "purposeFromDirectory": {
+                "type": "boolean"
+              },
+              "purposeHint": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "realization",
+                      "tolling_act",
+                      "realization_tolling",
+                      "contractor_materials"
+                    ]
+                  },
+                  "manual": {
+                    "type": "boolean"
+                  },
+                  "siteCode": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "manual",
+                  "siteCode"
                 ]
               },
               "recipientsPerDocument": {
@@ -4157,6 +4789,248 @@
                   ]
                 }
               },
+              "edoSummary": {
+                "type": "object",
+                "properties": {
+                  "documents": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "matchId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "import",
+                            "export"
+                          ]
+                        },
+                        "documentId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "operator": {
+                          "type": "string"
+                        },
+                        "docNumber": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "docDate": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "totalSum": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "vatSum": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "sectionDocumentId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "uuid"
+                        },
+                        "pairedSourceDocumentId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "uuid"
+                        },
+                        "pairedBy": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "enum": [
+                            "section",
+                            "number",
+                            "sum_date"
+                          ]
+                        },
+                        "deliveryCount": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0
+                        },
+                        "replacesFact": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "matchId",
+                        "source",
+                        "documentId",
+                        "operator",
+                        "docNumber",
+                        "docDate",
+                        "totalSum",
+                        "vatSum",
+                        "sectionDocumentId",
+                        "pairedSourceDocumentId",
+                        "pairedBy",
+                        "deliveryCount",
+                        "replacesFact"
+                      ]
+                    }
+                  },
+                  "unpairedLinkedDocumentIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "ambiguous": {
+                    "type": "boolean"
+                  },
+                  "sharedMax": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  "header": {
+                    "type": "object",
+                    "properties": {
+                      "total": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "known": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "count": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "source": {
+                        "type": "string",
+                        "enum": [
+                          "edo",
+                          "mixed"
+                        ]
+                      },
+                      "comparison": {
+                        "type": [
+                          "object",
+                          "null"
+                        ],
+                        "properties": {
+                          "edo": {
+                            "type": "number"
+                          },
+                          "scan": {
+                            "type": "number"
+                          },
+                          "mismatch": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "edo",
+                          "scan",
+                          "mismatch"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "total",
+                      "known",
+                      "count",
+                      "source",
+                      "comparison"
+                    ]
+                  },
+                  "list": {
+                    "type": "object",
+                    "properties": {
+                      "exVat": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "vat": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "source": {
+                        "type": "string",
+                        "enum": [
+                          "edo",
+                          "mixed",
+                          "fact"
+                        ]
+                      },
+                      "edoExVat": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "edoVat": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "factExVat": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "factVat": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "edoMissing": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "exVat",
+                      "vat",
+                      "source",
+                      "edoExVat",
+                      "edoVat",
+                      "factExVat",
+                      "factVat",
+                      "edoMissing"
+                    ]
+                  }
+                },
+                "required": [
+                  "documents",
+                  "unpairedLinkedDocumentIds",
+                  "ambiguous",
+                  "sharedMax",
+                  "header",
+                  "list"
+                ]
+              },
               "docAttention": {
                 "type": "boolean"
               },
@@ -4195,6 +5069,21 @@
                   },
                   "edoLinkedCount": {
                     "type": "integer"
+                  },
+                  "dispatcher": {
+                    "type": "object",
+                    "properties": {
+                      "checked": {
+                        "type": "integer"
+                      },
+                      "eligible": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "checked",
+                      "eligible"
+                    ]
                   }
                 },
                 "required": [
@@ -4535,6 +5424,9 @@
             "type": "boolean"
           },
           "isAssets": {
+            "type": "boolean"
+          },
+          "isManual": {
             "type": "boolean"
           },
           "siteId": {
@@ -5450,6 +6342,12 @@
             "type": "boolean",
             "default": false
           },
+          "isManual": {
+            "type": "boolean"
+          },
+          "keepReceiver": {
+            "type": "boolean"
+          },
           "sourceDocumentIds": {
             "type": "array",
             "items": {
@@ -5694,6 +6592,9 @@
                   "type": "boolean"
                 },
                 "isAssets": {
+                  "type": "boolean"
+                },
+                "isManual": {
                   "type": "boolean"
                 },
                 "siteId": {
@@ -6603,6 +7504,9 @@
                 "type": "boolean"
               },
               "isAssets": {
+                "type": "boolean"
+              },
+              "isManual": {
                 "type": "boolean"
               },
               "siteId": {
@@ -8175,6 +9079,49 @@
               "integer",
               "null"
             ]
+          },
+          "machine": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "documentCount": {
+                "type": "integer"
+              },
+              "uploadCount": {
+                "type": "integer"
+              },
+              "deliveryNumbers": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "documentCount",
+              "uploadCount",
+              "deliveryNumbers"
+            ]
+          },
+          "machineMergedUploads": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "machineDocumentIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         },
         "required": [
@@ -8783,6 +9730,49 @@
               "null"
             ]
           },
+          "machine": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "documentCount": {
+                "type": "integer"
+              },
+              "uploadCount": {
+                "type": "integer"
+              },
+              "deliveryNumbers": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "documentCount",
+              "uploadCount",
+              "deliveryNumbers"
+            ]
+          },
+          "machineMergedUploads": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "machineDocumentIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
           "items": {
             "type": "array",
             "items": {
@@ -9048,6 +10038,165 @@
             "required": [
               "comment",
               "submittedAt"
+            ]
+          },
+          "duplicateTrail": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "resolution": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "kept"
+                    ]
+                  },
+                  "existingId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "uuid"
+                  },
+                  "existingDocNumber": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "operations": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "delivery",
+                            "shipment"
+                          ]
+                        },
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "displayId": {
+                          "type": "integer"
+                        },
+                        "statusLabel": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "pendingDeletion": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "displayId",
+                        "statusLabel",
+                        "at",
+                        "pendingDeletion"
+                      ]
+                    }
+                  },
+                  "comment": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "userName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "at": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action",
+                  "existingId",
+                  "existingDocNumber",
+                  "operations",
+                  "comment",
+                  "userName",
+                  "at"
+                ]
+              },
+              "keptCopies": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "docNumber": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expectedDate": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "siteName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "at": {
+                      "type": "string"
+                    },
+                    "userName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "docNumber",
+                    "expectedDate",
+                    "siteName",
+                    "at",
+                    "userName"
+                  ]
+                }
+              },
+              "selfAccepted": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "resolution",
+              "keptCopies",
+              "selfAccepted"
             ]
           }
         },
@@ -9663,6 +10812,49 @@
                     "integer",
                     "null"
                   ]
+                },
+                "machine": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "documentCount": {
+                      "type": "integer"
+                    },
+                    "uploadCount": {
+                      "type": "integer"
+                    },
+                    "deliveryNumbers": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "documentCount",
+                    "uploadCount",
+                    "deliveryNumbers"
+                  ]
+                },
+                "machineMergedUploads": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "machineDocumentIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
                 }
               },
               "required": [
@@ -9781,6 +10973,9 @@
             "type": "number"
           },
           "pageCount": {
+            "type": "number"
+          },
+          "rowOffset": {
             "type": "number"
           }
         },
@@ -10692,6 +11887,9 @@
                 "isAssets": {
                   "type": "boolean"
                 },
+                "isManual": {
+                  "type": "boolean"
+                },
                 "purpose": {
                   "type": [
                     "string",
@@ -10703,6 +11901,37 @@
                     "tolling_act",
                     "contractor_materials",
                     "realization_tolling"
+                  ]
+                },
+                "purposeFromDirectory": {
+                  "type": "boolean"
+                },
+                "purposeHint": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "realization",
+                        "tolling_act",
+                        "realization_tolling",
+                        "contractor_materials"
+                      ]
+                    },
+                    "manual": {
+                      "type": "boolean"
+                    },
+                    "siteCode": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "manual",
+                    "siteCode"
                   ]
                 },
                 "recipientsPerDocument": {
@@ -11589,6 +12818,248 @@
                     ]
                   }
                 },
+                "edoSummary": {
+                  "type": "object",
+                  "properties": {
+                    "documents": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "matchId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "source": {
+                            "type": "string",
+                            "enum": [
+                              "import",
+                              "export"
+                            ]
+                          },
+                          "documentId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "operator": {
+                            "type": "string"
+                          },
+                          "docNumber": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "docDate": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "totalSum": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "vatSum": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "sectionDocumentId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid"
+                          },
+                          "pairedSourceDocumentId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid"
+                          },
+                          "pairedBy": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "section",
+                              "number",
+                              "sum_date"
+                            ]
+                          },
+                          "deliveryCount": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0
+                          },
+                          "replacesFact": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "matchId",
+                          "source",
+                          "documentId",
+                          "operator",
+                          "docNumber",
+                          "docDate",
+                          "totalSum",
+                          "vatSum",
+                          "sectionDocumentId",
+                          "pairedSourceDocumentId",
+                          "pairedBy",
+                          "deliveryCount",
+                          "replacesFact"
+                        ]
+                      }
+                    },
+                    "unpairedLinkedDocumentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    },
+                    "ambiguous": {
+                      "type": "boolean"
+                    },
+                    "sharedMax": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0
+                    },
+                    "header": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "known": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "edo",
+                            "mixed"
+                          ]
+                        },
+                        "comparison": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "properties": {
+                            "edo": {
+                              "type": "number"
+                            },
+                            "scan": {
+                              "type": "number"
+                            },
+                            "mismatch": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "edo",
+                            "scan",
+                            "mismatch"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "known",
+                        "count",
+                        "source",
+                        "comparison"
+                      ]
+                    },
+                    "list": {
+                      "type": "object",
+                      "properties": {
+                        "exVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "vat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "edo",
+                            "mixed",
+                            "fact"
+                          ]
+                        },
+                        "edoExVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "edoVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "factExVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "factVat": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "edoMissing": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "exVat",
+                        "vat",
+                        "source",
+                        "edoExVat",
+                        "edoVat",
+                        "factExVat",
+                        "factVat",
+                        "edoMissing"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "documents",
+                    "unpairedLinkedDocumentIds",
+                    "ambiguous",
+                    "sharedMax",
+                    "header",
+                    "list"
+                  ]
+                },
                 "docAttention": {
                   "type": "boolean"
                 },
@@ -11627,6 +13098,21 @@
                     },
                     "edoLinkedCount": {
                       "type": "integer"
+                    },
+                    "dispatcher": {
+                      "type": "object",
+                      "properties": {
+                        "checked": {
+                          "type": "integer"
+                        },
+                        "eligible": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "checked",
+                        "eligible"
+                      ]
                     }
                   },
                   "required": [
@@ -11744,6 +13230,9 @@
                   "type": "boolean"
                 },
                 "isAssets": {
+                  "type": "boolean"
+                },
+                "isManual": {
                   "type": "boolean"
                 },
                 "siteId": {
@@ -13131,6 +14620,49 @@
                     "null"
                   ]
                 },
+                "machine": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "documentCount": {
+                      "type": "integer"
+                    },
+                    "uploadCount": {
+                      "type": "integer"
+                    },
+                    "deliveryNumbers": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "documentCount",
+                    "uploadCount",
+                    "deliveryNumbers"
+                  ]
+                },
+                "machineMergedUploads": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "machineDocumentIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
                 "items": {
                   "type": "array",
                   "items": {
@@ -13396,6 +14928,165 @@
                   "required": [
                     "comment",
                     "submittedAt"
+                  ]
+                },
+                "duplicateTrail": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "resolution": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "action": {
+                          "type": "string",
+                          "enum": [
+                            "kept"
+                          ]
+                        },
+                        "existingId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "uuid"
+                        },
+                        "existingDocNumber": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "operations": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "delivery",
+                                  "shipment"
+                                ]
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "displayId": {
+                                "type": "integer"
+                              },
+                              "statusLabel": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "at": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "pendingDeletion": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "id",
+                              "displayId",
+                              "statusLabel",
+                              "at",
+                              "pendingDeletion"
+                            ]
+                          }
+                        },
+                        "comment": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "userName": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "at": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "existingId",
+                        "existingDocNumber",
+                        "operations",
+                        "comment",
+                        "userName",
+                        "at"
+                      ]
+                    },
+                    "keptCopies": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "docNumber": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "expectedDate": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "siteName": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "userName": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "docNumber",
+                          "expectedDate",
+                          "siteName",
+                          "at",
+                          "userName"
+                        ]
+                      }
+                    },
+                    "selfAccepted": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "resolution",
+                    "keptCopies",
+                    "selfAccepted"
                   ]
                 }
               },
@@ -13801,6 +15492,24 @@
               "sourceDocuments",
               "responsiblePersons",
               "assets"
+            ]
+          },
+          "deletedReasons": {
+            "type": "object",
+            "properties": {
+              "sourceDocuments": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": [
+                    "deleted",
+                    "hidden"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "sourceDocuments"
             ]
           },
           "serverNow": {

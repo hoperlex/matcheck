@@ -667,6 +667,21 @@ export const DeliveryUpsertSchema = z.object({
 });
 export type DeliveryUpsert = z.infer<typeof DeliveryUpsertSchema>;
 
+export const DeliverySourceLinkEventsResponseSchema = z.object({
+  items: z.array(
+    z.object({
+      id: z.number().int().positive(),
+      sourceDocumentId: z.string().uuid(),
+      docNumber: z.string().nullable(),
+      action: z.enum(['linked', 'unlinked']),
+      actorUserId: z.string().uuid().nullable(),
+      actorName: z.string().nullable(),
+      createdAt: z.string().datetime(),
+    }),
+  ),
+});
+export type DeliverySourceLinkEventsResponse = z.infer<typeof DeliverySourceLinkEventsResponseSchema>;
+
 export const DeliveryListResponseSchema = z.object({
   items: z.array(DeliverySchema),
   total: z.number(),

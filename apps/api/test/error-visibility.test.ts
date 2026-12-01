@@ -116,6 +116,14 @@ beforeAll(async () => {
   app.get('/api/v1/public/__t/explicit-502', async (_req, reply) =>
     reply.code(502).send({ error: 's3_unavailable' }),
   );
+  app.get(
+    '/api/v1/public/__t/expected-501',
+    { config: { expectedNotImplemented: true } },
+    async (_req, reply) => reply.code(501).send({ error: 'sorting_not_implemented' }),
+  );
+  app.get('/api/v1/public/__t/explicit-501', async (_req, reply) =>
+    reply.code(501).send({ error: 'unavailable' }),
+  );
   app.get('/api/v1/public/__t/explicit-409', async (_req, reply) =>
     reply.code(409).send({ error: 'pending_deletion', message: 'Документ помечен на удаление' }),
   );
@@ -210,6 +218,18 @@ describe('error-visibility: контракты, которые нельзя тр
     const events = events5xx();
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ status: 502, unhandled: false });
+  });
+
+  it('штатный 501 сохраняет контракт, а обычный 501 попадает в журнал', async () => {
+    const expected = await app.inject({ method: 'GET', url: '/api/v1/public/__t/expected-501' });
+    expect(expected.statusCode).toBe(501);
+    expect(expected.json()).toEqual({ error: 'sorting_not_implemented' });
+    expect(events5xx()).toHaveLength(0);
+
+    const unexpected = await app.inject({ method: 'GET', url: '/api/v1/public/__t/explicit-501' });
+    expect(unexpected.statusCode).toBe(501);
+    expect(events5xx()).toHaveLength(1);
+    expect(events5xx()[0]).toMatchObject({ status: 501 });
   });
 
   it('коды мобильного классификатора доходят до клиента как есть', async () => {

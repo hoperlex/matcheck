@@ -28,6 +28,7 @@ import {
   DeliveryMarkDeletionSchema,
   DeliveryPurposeSchema,
   DeliverySchema,
+  DeliverySourceLinkEventsResponseSchema,
   DeliveryStatusCodeSchema,
   DeliveryUpsertSchema,
   DispatcherBulkCheckRequestSchema,
@@ -63,6 +64,7 @@ import {
   deliveryGroupMembers,
   deliveryItems,
   deliveryPhotos,
+  deliverySourceLinkEvents,
   deliverySources,
   edoAccounts,
   edoExportDocuments,
@@ -3320,6 +3322,50 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
   //  5) touchSourceDocuments(УПД) + publishEvent('delivery_updated').
   //
   // Всё в одной транзакции — при ошибке откат полный (привязка + items).
+  app.get(
+    '/api/v1/deliveries/:id/source-link-events',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      schema: {
+        params: z.object({ id: z.string().uuid() }),
+        response: { 200: DeliverySourceLinkEventsResponseSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const [delivery] = await app.db
+        .select({ id: deliveries.id })
+        .from(deliveries)
+        .where(eq(deliveries.id, req.params.id));
+      if (!delivery) return reply.code(404).send({ error: 'not_found' });
+
+      const events = await app.db
+        .select({
+          id: deliverySourceLinkEvents.id,
+          sourceDocumentId: deliverySourceLinkEvents.sourceDocumentId,
+          docNumber: sourceDocuments.docNumber,
+          action: deliverySourceLinkEvents.action,
+          actorUserId: deliverySourceLinkEvents.actorUserId,
+          fullName: users.fullName,
+          email: users.email,
+          createdAt: deliverySourceLinkEvents.createdAt,
+        })
+        .from(deliverySourceLinkEvents)
+        .leftJoin(sourceDocuments, eq(deliverySourceLinkEvents.sourceDocumentId, sourceDocuments.id))
+        .leftJoin(users, eq(deliverySourceLinkEvents.actorUserId, users.id))
+        .where(eq(deliverySourceLinkEvents.deliveryId, req.params.id))
+        .orderBy(desc(deliverySourceLinkEvents.id))
+        .limit(100);
+
+      return {
+        items: events.map(({ fullName, email, createdAt, ...event }) => ({
+          ...event,
+          actorName: fullName?.trim() || email,
+          createdAt: createdAt.toISOString(),
+        })),
+      };
+    },
+  );
+
   app.post(
     '/api/v1/deliveries/:id/link-source',
     {
@@ -3448,7 +3494,13 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             // мимо неё — и мог привязать документ соседнего объекта, например
             // уехавший вместе с перенесённой машиной.
             await assertSourcesAvailableForDelivery({ db: tx }, [src.id], d.id, d.siteId);
-            await tx.insert(deliverySources).values({ deliveryId: d.id, sourceDocumentId: src.id });
+            const source = { deliveryId: d.id, sourceDocumentId: src.id };
+            await tx.insert(deliverySources).values(source);
+            await tx.insert(deliverySourceLinkEvents).values({
+              ...source,
+              action: 'linked',
+              actorUserId: req.user?.id ?? null,
+            });
 
             // Существующие items приёмки (ручные + предыдущие из УПД).
             // lineNo нужен, чтобы поставить новые позиции В КОНЕЦ списка.
@@ -3692,6 +3744,12 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             )
             .returning({ sourceDocumentId: deliverySources.sourceDocumentId });
           if (deleted.length === 0) return 'not_linked';
+          await tx.insert(deliverySourceLinkEvents).values({
+            deliveryId: d.id,
+            sourceDocumentId,
+            action: 'unlinked',
+            actorUserId: req.user?.id ?? null,
+          });
 
           // Только после того, как связь действительно снята: строки документа,
           // отвязанного раньше без удаления, этот вызов не трогает.
@@ -4104,11 +4162,13 @@ async function createDelivery(
     }
     if (input.sourceDocumentIds.length) {
       try {
-        await tx.insert(deliverySources).values(
-          input.sourceDocumentIds.map((sid) => ({
-            deliveryId: created.id,
-            sourceDocumentId: sid,
-          })),
+        const sources = input.sourceDocumentIds.map((sourceDocumentId) => ({
+          deliveryId: created.id,
+          sourceDocumentId,
+        }));
+        await tx.insert(deliverySources).values(sources);
+        await tx.insert(deliverySourceLinkEvents).values(
+          sources.map((source) => ({ ...source, action: 'linked', actorUserId: inspectorId })),
         );
       } catch (err) {
         if (isSourceDocumentUniqueViolation(err)) {
