@@ -377,7 +377,14 @@ export const DeliveryGroupSummarySchema = z.object({
   siteId: z.string().uuid(),
   members: z.array(DeliveryGroupRefSchema),
   edoLinkedCount: z.number().int().optional(),
-  dispatcher: z.object({ checked: z.number().int(), eligible: z.number().int() }).optional(),
+  /** checked — ① «УПД есть», verified — ② «Проверено» (у скольких участников). */
+  dispatcher: z
+    .object({
+      checked: z.number().int(),
+      eligible: z.number().int(),
+      verified: z.number().int().optional(),
+    })
+    .optional(),
 });
 export type DeliveryGroupSummary = z.infer<typeof DeliveryGroupSummarySchema>;
 

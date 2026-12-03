@@ -1,0 +1,517 @@
+/**
+ * Тело приёмки для 1С версии 3 — то, что диспетчер проверяет «② Проверено».
+ *
+ * В 1С уходят только юридические УПД приёмки: УПД из ЭДО (строка реестра
+ * Диадока/СБИС или импортированная карточка Диадока) и УПД, загруженная вручную
+ * вместо ЭДО (0165). Их строки — из самой УПД: XML реестра (S3) или строки
+ * карточки в базе. Факт приёмки со сканов из «Документов» не уходит.
+ *
+ * Один построитель для трёх вещей, иначе они разойдутся:
+ *   - снимок (`full`: строки XML реестра прочитаны из хранилища) — что хранит
+ *     ② и что получает 1С;
+ *   - отпечаток — хеш того, что уйдёт в 1С, без строк XML реестра: они заданы
+ *     sha256 файла, поэтому отпечаток считается только по базе (`light`);
+ *     проверка действительна, пока живой отпечаток равен сохранённому;
+ *   - хеш снимка — то, что 1С подтверждает ack.
+ *
+ * Названия из справочников в отпечаток не входят: переименование поставщика
+ * не делает проверку устаревшей. Деньги и количества — строками, как в
+ * документе; суммы УПД не пересчитываются, если документ их дал.
+ */
+import { createHash } from 'node:crypto';
+import { sql } from 'drizzle-orm';
+import {
+  DELIVERY_PURPOSE_LABELS,
+  type DeliveryPurpose,
+  type OnecContract,
+  type OnecLine,
+  type OnecLineWarning,
+  type OnecRecipient,
+  type OnecUpdDocument,
+  type OnecVerifiedBody,
+} from '@matcheck/contracts';
+import { loadEnv } from '../../lib/env.js';
+import { loadDeliveryBundles, uuidList, type Executor } from '../onec/export-loader.js';
+import {
+  buildTotals,
+  documentRecipient,
+  partyOf,
+  recipientOf,
+  toContract,
+  type RawBundle,
+  type RawEdo,
+} from '../onec/export-payload.js';
+import { canonicalJson } from '../onec/content-hash.js';
+import { parseExportSince } from '../onec/queue.js';
+import { add, format, mul, parseDec, round, shift, sub, type Dec } from '../onec/money.js';
+import { vatMismatch, vatRateKind } from '../onec/vat.js';
+import type { LinkedEdoItemsResult } from '../edo/linked-edo-items.js';
+
+/** Версия тела, которое хранит снимок проверки. */
+export const VERIFIED_BODY_VERSION = 3 as const;
+
+/** Строка УПД перед сборкой строки 1С: всё строками, как в документе. */
+export type UpdRow = {
+  lineNo: number;
+  name: string;
+  unit: string | null;
+  okei: string | null;
+  qty: string | null;
+  price: string | null;
+  sumExVat: string | null;
+  vatRate: string | null;
+  vatSum: string | null;
+  /** С НДС. */
+  sum: string | null;
+  /** ПрТовРаб: 1 — имущество, 2 — работа, 3 — услуга, 4 — права, 5 — иное. */
+  itemKind: number | null;
+};
+
+/** Состояние строк юридической УПД — для причин, по которым ② недоступна. */
+export type UpdLinesState = 'ready' | 'incomplete' | 'processing' | 'failed' | 'storage_failed' | 'not_read';
+
+export type VerifiedUpdInfo = {
+  key: string;
+  matchId: string;
+  operator: string;
+  label: string;
+  state: UpdLinesState;
+  /** Номер — для предупреждения «две УПД с одним номером». */
+  number: string | null;
+  sectionDocumentId: string | null;
+};
+
+export type VerifiedBodyResult = {
+  body: OnecVerifiedBody;
+  upds: VerifiedUpdInfo[];
+};
+
+/** Чтение строк УПД реестра из хранилища (full); нет — строки не читаются (light). */
+export type ReadExportLines = (edo: RawEdo) => Promise<LinkedEdoItemsResult>;
+
+const ITEM_KIND: Record<number, string> = {
+  1: 'goods',
+  2: 'work',
+  3: 'service',
+  4: 'rights',
+  5: 'other',
+};
+
+/**
+ * Число из разбора XML — в строку без арифметики. `String` даёт кратчайшее
+ * точное представление (25593.86 → "25593.86"); экспоненту не пропускаем.
+ */
+export function decString(value: number | null | undefined): string | null {
+  if (value === null || value === undefined || !Number.isFinite(value)) return null;
+  const text = String(value);
+  if (!/e/i.test(text)) return text;
+  return value.toFixed(10).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function fmt2(d: Dec | null): string | null {
+  return d ? format(round(d, 2), 2) : null;
+}
+
+/**
+ * Строка 1С из строки УПД. Суммы — из документа; нет суммы без НДС — «с НДС
+ * минус НДС», нет и её — количество × цена. Ставка 0 / без НДС — НДС ноль.
+ */
+export function buildUpdLine(row: UpdRow): OnecLine {
+  const qty = parseDec(row.qty);
+  const price = parseDec(row.price);
+  const rate = parseDec(row.vatRate);
+  const kind = vatRateKind(row.vatRate);
+  const docVat = parseDec(row.vatSum);
+  const docSum = parseDec(row.sum);
+  const docExVat = parseDec(row.sumExVat);
+  const sumExVat: Dec | null =
+    docExVat ?? (docSum && docVat ? sub(docSum, docVat) : qty && price ? round(mul(qty, price), 2) : null);
+  const vatSum: Dec | null = docVat ?? (kind === 'zero_or_exempt' ? { v: 0n, s: 2 } : null);
+  const sumWithVat: Dec | null = docSum ?? (sumExVat && vatSum ? add(sumExVat, vatSum) : null);
+  const priceWithVat =
+    price && rate && kind !== 'unknown'
+      ? round(shift(mul(price, add({ v: 100n, s: 0 }, rate)), 2), 4)
+      : null;
+  const warnings: OnecLineWarning[] = [];
+  if (!qty) warnings.push('no_qty');
+  if (!price) warnings.push('no_price');
+  if (kind === 'unknown') warnings.push('no_vat_rate');
+  if (!vatSum) warnings.push('no_vat_sum');
+  if (sumExVat && rate && kind === 'percent' && docVat && vatMismatch(sumExVat, rate, docVat)) {
+    warnings.push('vat_mismatch');
+  }
+  return {
+    lineNo: row.lineNo,
+    name: row.name,
+    material: null,
+    unit: row.unit,
+    okei: row.okei,
+    qty: qty ? row.qty : null,
+    // Количество по УПД; факт приёмки в 1С не передаётся.
+    qtyPlanned: row.qty,
+    qtyActual: null,
+    price: row.price,
+    priceWithVat: priceWithVat ? format(priceWithVat, 4) : null,
+    vatRate: row.vatRate,
+    vatRateKind: kind,
+    sumExVat: fmt2(sumExVat),
+    vatSum: fmt2(vatSum),
+    sumWithVat: fmt2(sumWithVat),
+    itemKind: ITEM_KIND[row.itemKind ?? 1] ?? 'goods',
+    inventoryNumber: null,
+    serialNumber: null,
+    warnings,
+  };
+}
+
+function rowsFromExport(result: LinkedEdoItemsResult): UpdRow[] {
+  return result.items.map((item, index) => ({
+    lineNo: item.lineNo ?? index + 1,
+    name: item.nameRaw,
+    unit: item.unit,
+    okei: item.unitCode,
+    qty: decString(item.qty),
+    price: decString(item.price),
+    sumExVat: decString(item.sumExVat),
+    vatRate: decString(item.vatRate),
+    vatSum: decString(item.vatSum),
+    sum: decString(item.sum),
+    itemKind: item.itemKind,
+  }));
+}
+
+function purposeLabel(purpose: string | null): string | null {
+  return purpose ? (DELIVERY_PURPOSE_LABELS[purpose as DeliveryPurpose] ?? purpose) : null;
+}
+
+function updLabel(edo: RawEdo, legal: boolean): string {
+  const source = legal ? 'вручную' : edo.operator === 'sbis' ? 'ЭДО · СБИС' : 'ЭДО · Диадок';
+  return `УПД № ${edo.number ?? 'без номера'} (${source})`;
+}
+
+function docKey(edo: RawEdo, legal: boolean): string {
+  if (edo.exportDocumentId) return `edo:${edo.exportDocumentId}`;
+  return legal ? `manual:${edo.sourceDocumentId}` : `edo-import:${edo.sourceDocumentId}`;
+}
+
+type SourceLine = {
+  source_document_id: string;
+  line_no: number;
+  name_raw: string;
+  qty: string | null;
+  unit: string | null;
+  price: string | null;
+  sum: string | null;
+  vat_rate: string | null;
+  vat_sum: string | null;
+};
+
+/**
+ * Владелец строк общей УПД: приёмка с наименьшим номером среди привязанных к
+ * этой УПД и годных для 1С (подтверждена, не в корзине, не перемещение, не
+ * раньше начала выгрузки). Ключ — `edo:<id>` или `src:<id>`.
+ */
+async function lineOwners(
+  db: Executor,
+  exportIds: readonly string[],
+  sourceIds: readonly string[],
+): Promise<Map<string, { id: string; displayId: number }>> {
+  const out = new Map<string, { id: string; displayId: number }>();
+  if (!exportIds.length && !sourceIds.length) return out;
+  const since = parseExportSince(loadEnv().ONEC_EXPORT_SINCE);
+  const rows = [
+    ...(await db.execute(sql`
+    select distinct on (k.key) k.key, d.id::text as id, d.display_id::int as display_id
+      from (
+        select case when m.export_document_id is not null then 'edo:' || m.export_document_id
+                    else 'src:' || m.source_document_id end as key,
+               m.delivery_id
+          from delivery_edo_matches m
+         where m.export_document_id = any(${uuidList(exportIds)})
+            or m.source_document_id = any(${uuidList(sourceIds)})
+      ) k
+      join deliveries d on d.id = k.delivery_id
+      join statuses s on s.id = d.status_id and s.entity_type = 'delivery' and s.code = 'confirmed_mol'
+     where d.pending_deletion_at is null
+       and d.source_shipment_id is null
+       and (${since}::timestamptz is null or d.confirmed_by_mol_at >= ${since}::timestamptz)
+     order by k.key, d.display_id`)),
+  ] as unknown as { key: string; id: string; display_id: number }[];
+  for (const row of rows) out.set(row.key, { id: row.id, displayId: Number(row.display_id) });
+  return out;
+}
+
+/**
+ * Тела версии 3 для приёмок. `readExport` есть — строки УПД реестра читаются
+ * из хранилища (снимок); нет — не читаются (отпечаток, только база).
+ */
+export async function buildVerifiedBodies(
+  db: Executor,
+  deliveryIds: readonly string[],
+  opts: { readExport?: ReadExportLines } = {},
+): Promise<Map<string, VerifiedBodyResult>> {
+  const out = new Map<string, VerifiedBodyResult>();
+  if (!deliveryIds.length) return out;
+  const bundles = await loadDeliveryBundles(db, deliveryIds, { includeLegalUploads: true });
+
+  const sourceIds = new Set<string>();
+  const exportIds = new Set<string>();
+  for (const bundle of bundles.values()) {
+    for (const edo of bundle.edo) {
+      if (edo.exportDocumentId) exportIds.add(edo.exportDocumentId);
+      else if (edo.sourceDocumentId) sourceIds.add(edo.sourceDocumentId);
+    }
+  }
+  const srcList = [...sourceIds];
+  const statusRows = srcList.length
+    ? ([
+        ...(await db.execute(sql`
+          select id::text as id, status::text as status
+            from source_documents where id = any(${uuidList(srcList)})`)),
+      ] as unknown as { id: string; status: string }[])
+    : [];
+  const statusById = new Map(statusRows.map((r) => [r.id, r.status]));
+  const lineRows = srcList.length
+    ? ([
+        ...(await db.execute(sql`
+          select source_document_id::text as source_document_id, line_no, name_raw,
+                 qty::text as qty, unit, price::text as price, sum::text as sum,
+                 vat_rate::text as vat_rate, vat_sum::text as vat_sum
+            from source_document_items
+           where source_document_id = any(${uuidList(srcList)})
+           order by source_document_id, line_no, id`)),
+      ] as unknown as SourceLine[])
+    : [];
+  const linesBySource = new Map<string, SourceLine[]>();
+  for (const row of lineRows) {
+    const list = linesBySource.get(row.source_document_id) ?? [];
+    list.push(row);
+    linesBySource.set(row.source_document_id, list);
+  }
+  const owners = await lineOwners(db, [...exportIds], srcList);
+
+  for (const [deliveryId, bundle] of bundles) {
+    out.set(deliveryId, await buildOne(bundle, { statusById, linesBySource, owners, readExport: opts.readExport }));
+  }
+  return out;
+}
+
+async function buildOne(
+  bundle: RawBundle,
+  ctx: {
+    statusById: Map<string, string>;
+    linesBySource: Map<string, SourceLine[]>;
+    owners: Map<string, { id: string; displayId: number }>;
+    readExport?: ReadExportLines;
+  },
+): Promise<VerifiedBodyResult> {
+  const { header } = bundle;
+  const linkByDoc = new Map(bundle.links.map((l) => [l.sourceDocumentId, l]));
+  const generalContract = bundle.contracts.find((c) => c.sourceDocumentId === null) ?? null;
+  const contractByDoc = new Map(
+    bundle.contracts.filter((c) => c.sourceDocumentId !== null).map((c) => [c.sourceDocumentId!, c]),
+  );
+
+  const documents: OnecUpdDocument[] = [];
+  const upds: VerifiedUpdInfo[] = [];
+  for (const edo of bundle.edo) {
+    const file = bundle.edoFiles?.get(edo.matchId);
+    const legal = file?.legalUpload === true;
+    const key = docKey(edo, legal);
+    const section =
+      edo.sectionDocumentId && bundle.documents.has(edo.sectionDocumentId) ? edo.sectionDocumentId : null;
+
+    // Получатель, признак и договор — тем же правилом, что тело версии 2: у
+    // УПД к блоку — блока (режим «Разные получатели»), иначе общие; у УПД ко
+    // всей приёмке — свои (0152), иначе общие.
+    let recipient: OnecRecipient;
+    let purpose: string | null;
+    let contract: OnecContract | null;
+    if (section) {
+      ({ recipient, purpose } = documentRecipient(header, linkByDoc.get(section)));
+      const own = contractByDoc.get(section) ?? generalContract;
+      contract = own ? toContract(own) : null;
+    } else {
+      ({ recipient, purpose } = documentRecipient(header, {
+        ownRecipient: edo.ownRecipient,
+        contractor: edo.contractor,
+        mol: edo.mol,
+        ownPurpose: edo.ownPurpose,
+        purpose: edo.purpose,
+      }));
+      contract = edo.contract ?? (generalContract ? toContract(generalContract) : null);
+    }
+
+    const ownerKey = edo.exportDocumentId ? `edo:${edo.exportDocumentId}` : `src:${edo.sourceDocumentId}`;
+    const owner = ctx.owners.get(ownerKey);
+    const linesIn = owner && owner.id !== header.id ? owner : null;
+
+    let state: UpdLinesState = 'ready';
+    let rows: UpdRow[] = [];
+    if (edo.exportDocumentId) {
+      if (ctx.readExport && !linesIn) {
+        const result = await ctx.readExport(edo);
+        if (result.state === 'storage_failed') state = 'storage_failed';
+        else if (result.state === 'parse_failed' || result.state === 'too_large') state = 'failed';
+        else {
+          state = result.state === 'incomplete' ? 'incomplete' : 'ready';
+          rows = rowsFromExport(result);
+        }
+      } else if (!linesIn) {
+        state = 'not_read';
+      }
+    } else if (edo.sourceDocumentId) {
+      const status = ctx.statusById.get(edo.sourceDocumentId);
+      if (status === 'queued' || status === 'processing') state = 'processing';
+      else if (status === 'parse_failed' || status === 'archived') state = 'failed';
+      else if (status === 'needs_resolution') state = 'incomplete';
+      if (!linesIn) {
+        rows = (ctx.linesBySource.get(edo.sourceDocumentId) ?? []).map((line, index) => ({
+          lineNo: line.line_no ?? index + 1,
+          name: line.name_raw,
+          unit: line.unit,
+          okei: line.unit ? (bundle.okeiByUnit.get(line.unit.trim().toLowerCase()) ?? null) : null,
+          qty: line.qty,
+          price: line.price,
+          sumExVat: null,
+          vatRate: line.vat_rate,
+          vatSum: line.vat_sum,
+          sum: line.sum,
+          itemKind: null,
+        }));
+      }
+    }
+
+    const lines = rows.map(buildUpdLine).sort((a, b) => a.lineNo - b.lineNo || a.name.localeCompare(b.name));
+    documents.push({
+      key,
+      matchId: edo.matchId,
+      operator: edo.operator,
+      number: edo.number,
+      date: edo.date,
+      correctionNumber: edo.correctionNumber,
+      supplier: { inn: edo.supplierInn, kpp: null, name: null },
+      printedTotals: { totalSum: edo.totalSum, vatSum: edo.vatSum },
+      sectionDocumentId: section,
+      recipient,
+      purpose,
+      purposeLabel: purposeLabel(purpose),
+      contract,
+      file: {
+        kind: edo.exportDocumentId || edo.operator !== 'manual' ? 'xml' : 'original',
+        sha256: file?.sha256 ?? edo.sha256,
+        sizeBytes: edo.sizeBytes,
+      },
+      linesIn,
+      lines,
+      totals: buildTotals(lines),
+    });
+    upds.push({
+      key,
+      matchId: edo.matchId,
+      operator: edo.operator,
+      label: updLabel(edo, legal),
+      state,
+      number: edo.number,
+      sectionDocumentId: section,
+    });
+  }
+  documents.sort((a, b) => a.key.localeCompare(b.key));
+
+  const body: OnecVerifiedBody = {
+    bodyVersion: VERIFIED_BODY_VERSION,
+    id: header.id,
+    displayId: header.displayId,
+    status: header.statusCode,
+    confirmedAt: header.confirmedAt,
+    arrivedAt: header.arrivedAt,
+    site: { code: header.siteCode, name: header.siteName, fotSiteId: header.fotSiteId },
+    purpose: header.purpose,
+    purposeLabel: purposeLabel(header.purpose),
+    supplier: partyOf(header.supplier),
+    recipient: recipientOf(header.contractor, header.mol),
+    contract: generalContract ? toContract(generalContract) : null,
+    documents,
+    totals: buildTotals(documents.flatMap((d) => (d.linesIn ? [] : d.lines))),
+  };
+  return { body, upds };
+}
+
+// ─────────────────────────── Отпечаток и хеш ─────────────────────────────
+
+function contractCore(c: OnecContract | null) {
+  return c ? { onecId: c.onecId, number: c.number, date: c.date } : null;
+}
+
+function recipientCore(r: OnecRecipient) {
+  return { kind: r.kind, inn: r.inn, kpp: r.kpp, molId: r.molId };
+}
+
+function lineCore(l: OnecLine) {
+  return {
+    lineNo: l.lineNo,
+    name: l.name,
+    unit: l.unit,
+    okei: l.okei,
+    qty: l.qty,
+    price: l.price,
+    vatRate: l.vatRate,
+    vatSum: l.vatSum,
+    sumExVat: l.sumExVat,
+    sumWithVat: l.sumWithVat,
+    itemKind: l.itemKind,
+  };
+}
+
+/**
+ * Ядро тела: то, что уходит в 1С и что проверил диспетчер. Названия из
+ * справочников не входят. `withExportLines` — с строками XML реестра (хеш
+ * снимка); без них — отпечаток (строки реестра заданы sha256 файла).
+ */
+function core(body: OnecVerifiedBody, withExportLines: boolean) {
+  return {
+    v: body.bodyVersion,
+    id: body.id,
+    status: body.status,
+    confirmedAt: body.confirmedAt,
+    arrivedAt: body.arrivedAt,
+    site: { code: body.site.code, fotSiteId: body.site.fotSiteId },
+    purpose: body.purpose,
+    supplier: body.supplier ? { inn: body.supplier.inn, kpp: body.supplier.kpp } : null,
+    recipient: recipientCore(body.recipient),
+    contract: contractCore(body.contract),
+    documents: body.documents.map((d) => ({
+      key: d.key,
+      sectionDocumentId: d.sectionDocumentId,
+      operator: d.operator,
+      number: d.number,
+      date: d.date,
+      correctionNumber: d.correctionNumber,
+      supplierInn: d.supplier.inn,
+      printedTotals: d.printedTotals,
+      recipient: recipientCore(d.recipient),
+      purpose: d.purpose,
+      contract: contractCore(d.contract),
+      fileSha256: d.file.sha256,
+      linesIn: d.linesIn?.id ?? null,
+      lines: withExportLines || !d.key.startsWith('edo:') ? d.lines.map(lineCore) : null,
+    })),
+  };
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+/** Отпечаток проверки: одинаков у снимка и у тела без строк реестра. */
+export function verificationFingerprint(body: OnecVerifiedBody): string {
+  return `f1:${sha256(canonicalJson(core(body, false)))}`;
+}
+
+/**
+ * Хеш снимка — то, что 1С подтверждает ack (contentHash версии 3). Формат —
+ * как у версии 2: 64 hex (ack проверяет /^[0-9a-f]{64}$/), версия — внутри.
+ */
+export function snapshotHash(body: OnecVerifiedBody): string {
+  return sha256(`matcheck-onec-v3\n${canonicalJson(core(body, true))}`);
+}

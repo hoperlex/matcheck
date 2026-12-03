@@ -34,7 +34,7 @@ export function DeliveryGroupHeader({
   siteName: string | null;
   canGroup: boolean;
   canLinkUpd: boolean;
-  /** Отметка «Диспетчер» всей группе — то же право, что у одиночной. */
+  /** ① «УПД есть» всей группе — то же право, что у одиночной. */
   canDispatch: boolean;
   onLink: () => void;
   onEdit: () => void;
@@ -77,17 +77,25 @@ export function DeliveryGroupHeader({
         // надпись вытолкнула бы «Разгруппировать» за край на экране 1280.
         <span onClick={stop}>
           <Tooltip
+            // Счёт ② — в подсказке: строка группы должна влезать в 1280 px.
             title={
-              plan.block ??
-              (notReady > 0
-                ? `Ещё не оформлены: ${deliveriesCount(notReady)} — им отметку не поставить`
-                : undefined)
+              [
+                plan.block ??
+                  (notReady > 0
+                    ? `Ещё не оформлены: ${deliveriesCount(notReady)} — им отметку не поставить`
+                    : null),
+                dispatcher.verified !== undefined
+                  ? `Проверено диспетчером: ${dispatcher.verified} из ${dispatcher.eligible}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join('. ') || undefined
             }
           >
             <span>
               {plan.block !== null ? (
                 <Button size="small" icon={<CheckSquareOutlined />} disabled>
-                  Диспетчер: {dispatcher.checked} из {dispatcher.eligible}
+                  УПД есть: {dispatcher.checked} из {dispatcher.eligible}
                 </Button>
               ) : (
                 <Popconfirm
@@ -102,7 +110,7 @@ export function DeliveryGroupHeader({
                     icon={<CheckSquareOutlined />}
                     loading={dispatching}
                   >
-                    Диспетчер: {dispatcher.checked} из {dispatcher.eligible}
+                    УПД есть: {dispatcher.checked} из {dispatcher.eligible}
                   </Button>
                 </Popconfirm>
               )}

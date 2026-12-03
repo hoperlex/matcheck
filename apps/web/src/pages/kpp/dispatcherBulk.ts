@@ -1,9 +1,11 @@
 /**
- * Отметка «Диспетчер» у многих приёмок разом — строка группы и отмеченные
- * строки «Принятых» (POST /deliveries/bulk-dispatcher-check).
+ * ① «УПД есть» у многих приёмок разом — строка группы и отмеченные строки
+ * «Принятых» (POST /deliveries/bulk-dispatcher-check). ② «Проверено» разом не
+ * ставится: только после просмотра карточки.
  *
- * Одна кнопка: пока у части подходящих приёмок отметки нет — ставит её им,
- * когда отмечены все — снимает. Уже стоящие отметки сервер не перезаписывает.
+ * Одна кнопка: пока у части подходящих приёмок ① нет — ставит её им, когда
+ * отмечены все — снимает (кроме приёмок с ②). Уже стоящие отметки сервер не
+ * перезаписывает.
  */
 import type { Delivery, DispatcherBulkCheckResponse } from '@matcheck/contracts';
 import { deliveriesCount } from './deliveryGroupRows';
@@ -18,7 +20,7 @@ export type DispatcherBulkPlan =
   | { block: null; mode: 'check' | 'uncheck'; count: number };
 
 export function dispatcherBulkPlan({ checked, eligible }: DispatcherCounts): DispatcherBulkPlan {
-  if (eligible <= 0) return { block: 'Нет оформленных приёмок — отметка диспетчера недоступна' };
+  if (eligible <= 0) return { block: 'Нет оформленных приёмок — «УПД есть» не поставить' };
   if (checked >= eligible) return { block: null, mode: 'uncheck', count: checked };
   return { block: null, mode: 'check', count: eligible - checked };
 }
@@ -44,8 +46,8 @@ export function dispatcherConfirmTitle(
 ): string {
   const where = scope === 'group' ? ' в группе' : '';
   return plan.mode === 'check'
-    ? `Отметить «Диспетчер»${where}: ${deliveriesCount(plan.count)} без отметки?`
-    : `Снять отметку «Диспетчер»${where}: ${deliveriesCount(plan.count)}?`;
+    ? `Отметить «УПД есть»${where}: ${deliveriesCount(plan.count)} без отметки?`
+    : `Снять «УПД есть»${where}: ${deliveriesCount(plan.count)}? С «Проверено» не снимется`;
 }
 
 /** Тексты итога: что изменилось и что пропущено (уже в нужном состоянии — не пропуск). */
@@ -57,13 +59,14 @@ export function dispatcherBulkResult(
   const success =
     n > 0
       ? checked
-        ? `Отмечено диспетчером: ${deliveriesCount(n)}`
-        : `Отметка диспетчера снята: ${deliveriesCount(n)}`
+        ? `«УПД есть» отмечено: ${deliveriesCount(n)}`
+        : `«УПД есть» снято: ${deliveriesCount(n)}`
       : null;
   const labels: Record<string, string> = {
     not_found: 'не найдены',
     pending_deletion: 'помечены на удаление',
     not_reviewable: 'ещё не оформлены',
+    verified: 'стоит «Проверено» — сначала снимите его в карточке',
   };
   const counts = new Map<string, number>();
   for (const s of res.skipped) {
@@ -75,8 +78,8 @@ export function dispatcherBulkResult(
     ? `Пропущено: ${skipped.join('; ')}`
     : n === 0
       ? checked
-        ? 'Все уже отмечены диспетчером'
-        : 'Отметки диспетчера уже сняты'
+        ? '«УПД есть» уже стоит у всех'
+        : '«УПД есть» уже снято'
       : null;
   return { success, warning };
 }

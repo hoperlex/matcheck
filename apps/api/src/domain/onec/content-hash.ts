@@ -34,7 +34,8 @@ import type { OnecDeliveryBody } from './export-payload.js';
 export const HASH_VERSION = 2;
 // v1 остаётся допустимой в подтверждении: подтверждение, отправленное до
 // выката, сохранится и вернёт приёмку в очередь как изменённую.
-export const SUPPORTED_HASH_VERSIONS: readonly number[] = [1, 2];
+// 3 — снимок ② «Проверено» (domain/dispatcher/verified-body.ts, ONEC_PAYLOAD_VERSION=3).
+export const SUPPORTED_HASH_VERSIONS: readonly number[] = [1, 2, 3];
 
 /** Поля, по которым 1С сопоставляет и проводит документ. */
 export const CORE_PATHS: readonly string[] = [

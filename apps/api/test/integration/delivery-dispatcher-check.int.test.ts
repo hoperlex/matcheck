@@ -216,9 +216,11 @@ suite('отметка «Диспетчер» (реальный PostgreSQL)', () 
     await wb.xlsx.load(res.rawPayload as unknown as ArrayBuffer);
     const ws = wb.worksheets[0]!;
     const header = (ws.getRow(1).values as unknown[]).map((v) => String(v ?? ''));
-    const col = header.indexOf('Диспетчер');
+    // Два этапа: ① — прежнее место колонки, ② — последняя колонка.
+    const col = header.indexOf('Диспетчер: УПД есть');
     expect(col).toBeGreaterThan(header.indexOf('Требует проверки'));
     expect(String(ws.getRow(2).getCell(col).value)).toContain(`disp-${managerId}@test`);
+    expect(header[header.length - 1]).toBe('Диспетчер: проверено');
   });
 
   it('инспектору поля пустые, а фильтр не действует', async () => {

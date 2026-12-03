@@ -183,7 +183,7 @@ describe('Принятые: группы приёмок', () => {
     expect(gutter(rowOf('Т036ВК551'))).toContain('mc-gutter-end');
     expect(gutter(rowOf('О082КЕ977'))).not.toMatch(/mc-gutter-(head|mid|end)/);
     // Счёта «Диспетчера» сервер не прислал — кнопки нет.
-    expect(within(head).queryByRole('button', { name: /Диспетчер/ })).toBeNull();
+    expect(within(head).queryByRole('button', { name: /УПД есть/ })).toBeNull();
   });
 
   it('без showGroups (список инспектора) и в корзине — групп нет, grouped не уходит', async () => {
@@ -282,10 +282,10 @@ describe('Принятые: «Диспетчер» разом', () => {
     post.mockResolvedValue({ changed: ['d-15'], skipped: [{ id: 'd-18', reason: 'already' }] });
     const container = await show();
     const head = headRow(container)!;
-    expect(head.textContent).toContain('Диспетчер: 1 из 2');
-    fireEvent.click(within(head).getByRole('button', { name: /Диспетчер/ }));
+    expect(head.textContent).toContain('УПД есть: 1 из 2');
+    fireEvent.click(within(head).getByRole('button', { name: /УПД есть/ }));
     expect(
-      await screen.findByText('Отметить «Диспетчер» в группе: 1 приёмка без отметки?'),
+      await screen.findByText('Отметить «УПД есть» в группе: 1 приёмка без отметки?'),
     ).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Отметить' }));
     await waitFor(() =>
@@ -301,8 +301,8 @@ describe('Принятые: «Диспетчер» разом', () => {
     group.dispatcher = { checked: 2, eligible: 2 };
     post.mockResolvedValue({ changed: ['d-18', 'd-15'], skipped: [] });
     const container = await show();
-    fireEvent.click(within(headRow(container)!).getByRole('button', { name: /Диспетчер/ }));
-    expect(await screen.findByText('Снять отметку «Диспетчер» в группе: 2 приёмки?')).toBeTruthy();
+    fireEvent.click(within(headRow(container)!).getByRole('button', { name: /УПД есть/ }));
+    expect(await screen.findByText('Снять «УПД есть» в группе: 2 приёмки? С «Проверено» не снимется')).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Снять' }));
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith('/deliveries/bulk-dispatcher-check', {
@@ -323,8 +323,8 @@ describe('Принятые: «Диспетчер» разом', () => {
     // Панель заняла строку легенды, а не встала новой строкой над таблицей.
     expect(screen.queryByText('Обозначения:')).toBeNull();
     const bar = screen.getByText(/Выбрано/).closest<HTMLElement>('.ant-space')!;
-    fireEvent.click(within(bar).getByRole('button', { name: /Диспетчер/ }));
-    expect(await screen.findByText('Отметить «Диспетчер»: 2 приёмки без отметки?')).toBeTruthy();
+    fireEvent.click(within(bar).getByRole('button', { name: /УПД есть/ }));
+    expect(await screen.findByText('Отметить «УПД есть»: 2 приёмки без отметки?')).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Отметить' }));
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith('/deliveries/bulk-dispatcher-check', {

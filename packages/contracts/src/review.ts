@@ -79,6 +79,8 @@ export const DispatcherBulkSkipReasonSchema = z.enum([
   'pending_deletion',
   'not_reviewable',
   'already',
+  // Снять ① «УПД есть» нельзя, пока стоит ② «Проверено».
+  'verified',
 ]);
 export type DispatcherBulkSkipReason = z.infer<typeof DispatcherBulkSkipReasonSchema>;
 
@@ -89,6 +91,73 @@ export const DispatcherBulkCheckResponseSchema = z.object({
 export type DispatcherBulkCheckResponse = z.infer<typeof DispatcherBulkCheckResponseSchema>;
 
 export const DispatcherCheckFieldsShape = {
+  /** ① «УПД есть» (колонки 0142; до двух этапов — отметка «Диспетчер»). */
   dispatcherCheckedAt: z.string().nullable().optional(),
   dispatcherCheckedByUserEmail: z.string().nullable().optional(),
+  /** ② «Проверено» диспетчером (0166): с этого момента приёмка готова для 1С. */
+  dispatcherVerifiedAt: z.string().nullable().optional(),
+  dispatcherVerifiedByUserEmail: z.string().nullable().optional(),
+  /**
+   * После ② поменялось то, что уходит в 1С (признак, получатель, договор, УПД
+   * или её строки), — нужна повторная ②. Считается только в списке.
+   */
+  dispatcherVerifiedStale: z.boolean().nullable().optional(),
 };
+
+/**
+ * ② «Проверено» диспетчером: POST /api/v1/deliveries/:id/dispatcher-verify.
+ * `expectedFingerprint` — отпечаток из GET …/dispatcher, по которому диспетчер
+ * смотрел карточку: изменилось между просмотром и нажатием — 409 `changed`.
+ */
+export const DispatcherVerifyRequestSchema = z.object({
+  expectedFingerprint: z.string().min(1).max(128),
+});
+export type DispatcherVerifyRequest = z.infer<typeof DispatcherVerifyRequestSchema>;
+
+/** Почему ② недоступна. Коды совпадают с кодами 422/409 POST …/dispatcher-verify. */
+export const DispatcherBlockerCodeSchema = z.enum([
+  'not_confirmed',
+  'pending_deletion',
+  'transfer',
+  'no_stage1',
+  'no_legal_upd',
+  'upd_not_ready',
+  'no_purpose',
+]);
+export type DispatcherBlockerCode = z.infer<typeof DispatcherBlockerCodeSchema>;
+
+export const DispatcherWarningCodeSchema = z.enum([
+  // Блок скана УПД без УПД из ЭДО или ручной — его материалы в 1С не уйдут.
+  'uncovered_block',
+  // Две юридические УПД с одним номером (исправление вместе с исходной).
+  'same_number',
+  // УПД распознана с замечаниями (неполные строки, расхождение сумм).
+  'upd_incomplete',
+]);
+export type DispatcherWarningCode = z.infer<typeof DispatcherWarningCodeSchema>;
+
+const DispatcherNoteSchema = <T extends z.ZodTypeAny>(code: T) =>
+  z.object({ code, message: z.string() });
+
+/** Состояние двух этапов в карточке: GET /api/v1/deliveries/:id/dispatcher. */
+export const DispatcherStateSchema = z.object({
+  stage1: z.object({ at: z.string(), byEmail: z.string().nullable() }).nullable(),
+  stage2: z
+    .object({ at: z.string(), byEmail: z.string().nullable(), stale: z.boolean() })
+    .nullable(),
+  /** Отпечаток того, что сейчас уйдёт в 1С, — передаётся в POST …/dispatcher-verify. */
+  fingerprint: z.string(),
+  blockers: z.array(DispatcherNoteSchema(DispatcherBlockerCodeSchema)),
+  warnings: z.array(DispatcherNoteSchema(DispatcherWarningCodeSchema)),
+  /** Юридические УПД приёмки: из ЭДО (Диадок/СБИС) или загруженные вручную. */
+  legalUpds: z.array(
+    z.object({
+      key: z.string(),
+      label: z.string(),
+      operator: z.string(),
+      /** ready — строки есть; processing — распознаётся; failed — не распозналась. */
+      state: z.enum(['ready', 'processing', 'failed']),
+    }),
+  ),
+});
+export type DispatcherState = z.infer<typeof DispatcherStateSchema>;

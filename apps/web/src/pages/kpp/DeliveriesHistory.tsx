@@ -310,7 +310,7 @@ export function DeliveriesHistory({
     nophotoOlderHours: string | null;
     // Фильтр по отметке проверки (менеджмент): approved|issues|none.
     reviewState: string | null;
-    // Фильтр по отметке «Диспетчер» (те же роли): checked|none.
+    // Фильтр по этапам диспетчера (те же роли): none|upd_present|verified|checked.
     dispatcherCheck: string | null;
     // Вид операции: ручной внос / с машиной (null — все). В URL — ?entry=.
     entry: 'manual' | 'vehicle' | null;
@@ -1029,7 +1029,11 @@ export function DeliveriesHistory({
           {/* Значок проверки — приходит в DTO только менеджменту (иначе null →
               значка нет). Расшифровка — в легенде сверху (showReview). */}
           <ReviewStatusIcon state={r.reviewState} />
-          <DispatcherStatusIcon checkedAt={r.dispatcherCheckedAt} />
+          <DispatcherStatusIcon
+            checkedAt={r.dispatcherCheckedAt}
+            verifiedAt={r.dispatcherVerifiedAt}
+            verifiedStale={r.dispatcherVerifiedStale}
+          />
           {isTrash ? (
             <PendingDeletionTag
               at={r.pendingDeletionAt}
@@ -1246,10 +1250,17 @@ export function DeliveriesHistory({
                       onChange={(v: string) =>
                         updateFilters({ dispatcherCheck: v === 'all' ? null : v })
                       }
+                      // Этапы диспетчера: ① «УПД есть» без ② и ② «Проверено».
+                      // checked (прежнее «отметил») из старых ссылок сервер
+                      // понимает как «① стоит».
                       options={[
                         { value: 'all', label: 'Диспетчер: все' },
-                        { value: 'checked', label: 'Диспетчер отметил' },
-                        { value: 'none', label: 'Диспетчер не отметил' },
+                        { value: 'none', label: 'Диспетчер: нет отметок' },
+                        { value: 'upd_present', label: 'Диспетчер: УПД есть' },
+                        { value: 'verified', label: 'Диспетчер: проверено' },
+                        ...(filters.dispatcherCheck === 'checked'
+                          ? [{ value: 'checked', label: 'Диспетчер: УПД есть или проверено' }]
+                          : []),
                       ]}
                     />
                   )}
@@ -1321,7 +1332,7 @@ export function DeliveriesHistory({
                               <Tooltip title={selectedDispatcherPlan.block}>
                                 <span>
                                   <Button icon={<CheckSquareOutlined />} disabled>
-                                    Диспетчер
+                                    УПД есть
                                   </Button>
                                 </span>
                               </Tooltip>
@@ -1350,7 +1361,7 @@ export function DeliveriesHistory({
                                   }
                                   loading={dispatchingFrom('selected')}
                                 >
-                                  Диспетчер
+                                  УПД есть
                                 </Button>
                               </Popconfirm>
                             ))}

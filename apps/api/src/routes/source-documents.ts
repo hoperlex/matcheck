@@ -39,6 +39,7 @@ import {
 } from '@matcheck/contracts';
 import {
   counterparties,
+  deliveries,
   entityDeletions,
   ingestEvents,
   llmCalls,
@@ -401,6 +402,8 @@ type SdNames = {
   // Размер машины — сколько строк переедет вместе с документом при смене
   // объекта (см. transferSite).
   portalGroupSize?: number | null;
+  // УПД, загруженная вручную вместо ЭДО (0165): номер приёмки. Только портал.
+  legalUploadDeliveryDisplayId?: number | null;
   // Сводка машины для строки группы в списке (скобка «−/+»); только список.
   machine?: MachineSummary | null;
   // Объединённая вручную машина: сколько отправок и полный состав — только
@@ -496,6 +499,9 @@ function sdRow(sd: typeof sourceDocuments.$inferSelect, names: SdNames = {}) {
     groupRevision: names.groupRevision ?? null,
     portalGroupId: names.portalGroupId ?? null,
     portalGroupSize: names.portalGroupSize ?? null,
+    ...(names.legalUploadDeliveryDisplayId !== undefined
+      ? { legalUploadDeliveryDisplayId: names.legalUploadDeliveryDisplayId }
+      : {}),
     ...(names.machine !== undefined ? { machine: names.machine } : {}),
     ...(names.machineMergedUploads !== undefined
       ? { machineMergedUploads: names.machineMergedUploads }
@@ -1344,6 +1350,19 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
         { isolationLevel: 'repeatable read' },
       );
       const { rows, count, pendingRows, pendingTotal, pageCount, rowOffset } = snapshot;
+      // Ручные УПД страницы (0165): номер приёмки — одним запросом.
+      const legalIds = [
+        ...new Set(rows.map((r) => r.sd.legalUploadDeliveryId).filter((id): id is string => !!id)),
+      ];
+      const legalDisplay = new Map(
+        (legalIds.length
+          ? await app.db
+              .select({ id: deliveries.id, displayId: deliveries.displayId })
+              .from(deliveries)
+              .where(inArray(deliveries.id, legalIds))
+          : []
+        ).map((d: { id: string; displayId: number }) => [d.id, d.displayId] as const),
+      );
       // Сводка машин страницы — одним запросом, по всей машине (не по фильтру).
       const summaries = await machineSummaries(
         app.db as unknown as Db,
@@ -1369,6 +1388,9 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
               groupRevision: r.groupRevision,
               portalGroupId: r.portalGroupId,
               machine: r.portalGroupId ? (summaries.get(r.portalGroupId) ?? null) : null,
+              legalUploadDeliveryDisplayId: r.sd.legalUploadDeliveryId
+                ? (legalDisplay.get(r.sd.legalUploadDeliveryId) ?? null)
+                : null,
               workHealth,
             });
           }),
@@ -1703,6 +1725,9 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
           groupRevision: documentGroupRevisionSql(),
           portalGroupId: portalDocumentGroupIdSql,
           portalGroupSize: portalDocumentGroupSizeSql,
+          legalUploadDeliveryDisplayId: drSql<
+            number | null
+          >`(select ld.display_id::int from deliveries ld where ld.id = ${sourceDocuments.legalUploadDeliveryId})`,
         })
         .from(sourceDocuments)
         .leftJoin(supplier, eq(sourceDocuments.supplierId, supplier.id))
@@ -1773,6 +1798,7 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
         groupRevision: row.groupRevision,
         portalGroupId: row.portalGroupId,
         portalGroupSize: row.portalGroupSize,
+        legalUploadDeliveryDisplayId: row.legalUploadDeliveryDisplayId,
         ...(await machineMergeFields(row.portalGroupId, req.user?.role)),
         workHealth,
       });

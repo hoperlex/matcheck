@@ -935,6 +935,18 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           .limit(1);
         if (!delivery) return { status: 'not_found' as const };
         if (delivery.pendingDeletionAt) return { status: 'pending_deletion' as const };
+        // УПД, загруженная вручную (0165), может уйти в архив ниже — её строку
+        // берём под блокировку до проверки «других привязок нет». Привязка к
+        // другой приёмке («К другим приёмкам») блокирует ту же строку
+        // (lockLinkableEdoDocument): либо дождётся и увидит архив, либо успеет
+        // первой — и тогда документ не архивируется. Порядок «приёмка → документ»
+        // тот же, что у привязки.
+        await tx.execute(drSql`
+          select sd.id from source_documents sd
+            join delivery_edo_matches m on m.source_document_id = sd.id
+           where m.id = ${req.params.matchId} and m.delivery_id = ${req.params.id}
+             and sd.legal_upload_delivery_id is not null
+           for update of sd`);
         // Свой договор УПД (режим «Разные получатели», 0152) уходит вместе со
         // связью — журнал пишется до удаления строки.
         await dropEdoMatchContract(tx, req.params.id, req.params.matchId, req.user?.id ?? null);

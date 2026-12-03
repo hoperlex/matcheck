@@ -40,10 +40,10 @@ describe('«Диспетчер» разом: план кнопки', () => {
 
   it('заголовки подтверждения — с числом и падежом', () => {
     expect(dispatcherConfirmTitle({ block: null, mode: 'check', count: 1 }, 'group')).toBe(
-      'Отметить «Диспетчер» в группе: 1 приёмка без отметки?',
+      'Отметить «УПД есть» в группе: 1 приёмка без отметки?',
     );
     expect(dispatcherConfirmTitle({ block: null, mode: 'uncheck', count: 5 }, 'selected')).toBe(
-      'Снять отметку «Диспетчер»: 5 приёмок?',
+      'Снять «УПД есть»: 5 приёмок? С «Проверено» не снимется',
     );
   });
 });
@@ -55,7 +55,7 @@ describe('«Диспетчер» разом: итог', () => {
         { changed: ['a', 'b'], skipped: [{ id: 'c', reason: 'already' }] },
         true,
       ),
-    ).toEqual({ success: 'Отмечено диспетчером: 2 приёмки', warning: null });
+    ).toEqual({ success: '«УПД есть» отмечено: 2 приёмки', warning: null });
   });
 
   it('пропуски сгруппированы по причине', () => {
@@ -70,13 +70,13 @@ describe('«Диспетчер» разом: итог', () => {
       },
       false,
     );
-    expect(res.success).toBe('Отметка диспетчера снята: 1 приёмка');
+    expect(res.success).toBe('«УПД есть» снято: 1 приёмка');
     expect(res.warning).toBe('Пропущено: 2 — ещё не оформлены; 1 — помечены на удаление');
   });
 
   it('ничего не изменилось — так и сказано', () => {
     expect(
       dispatcherBulkResult({ changed: [], skipped: [{ id: 'a', reason: 'already' }] }, true),
-    ).toEqual({ success: null, warning: 'Все уже отмечены диспетчером' });
+    ).toEqual({ success: null, warning: '«УПД есть» уже стоит у всех' });
   });
 });

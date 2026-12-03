@@ -159,6 +159,8 @@ import { escapeLike } from '../lib/like.js';
 import { docNumberMatchSql } from '../lib/doc-number-search.js';
 import { MONEY_FMT, QTY_FMT, fmtDateTimeRu } from '../lib/xlsx-format.js';
 import { registerDeliveryEdoRoutes } from './delivery-edo.js';
+import { registerDeliveryDispatcherRoutes } from './delivery-dispatcher.js';
+import { recordDispatcherEvent, verificationStaleness } from '../domain/dispatcher/stages.js';
 import { registerDeliveryGroupRoutes } from './delivery-groups.js';
 import {
   detachDeliveries,
@@ -225,7 +227,9 @@ const ListQuerySchema = z.object({
   reviewState: z.enum(['approved', 'issues', 'none']).optional(),
   // Отметка «Диспетчер»: checked — отмечено, none — нет. Видимость — как у
   // reviewState: без права на отметку параметр игнорируется.
-  dispatcherCheck: z.enum(['checked', 'none']).optional(),
+  // Этапы диспетчера: none — нет ①; upd_present — ① без ②; verified — ②;
+  // checked — ① стоит (прежнее значение, для сохранённых ссылок).
+  dispatcherCheck: z.enum(['checked', 'none', 'upd_present', 'verified']).optional(),
   // Вид операции: manual — «Ручной внос» (deliveries.is_manual), vehicle —
   // приёмка с машиной. Enum, а не z.coerce.boolean: тот считает 'false' истиной.
   entry: z.enum(['manual', 'vehicle']).optional(),
@@ -403,6 +407,7 @@ function selectDeliveryHeaders(app: any) {
   const pendingUser = alias(users, 'pending_user');
   const reviewUser = alias(users, 'review_user');
   const dispatcherUser = alias(users, 'dispatcher_user');
+  const verifiedUser = alias(users, 'dispatcher_verified_user');
   const deliverySite = alias(sites, 'delivery_site');
   const supplierCp = alias(counterparties, 'supplier_cp');
   const contractorCp = alias(counterparties, 'contractor_cp');
@@ -415,6 +420,7 @@ function selectDeliveryHeaders(app: any) {
       pendingEmail: pendingUser.email,
       reviewEmail: reviewUser.email,
       dispatcherEmail: dispatcherUser.email,
+      dispatcherVerifiedEmail: verifiedUser.email,
       srcShippedAt: shipments.shippedAt,
       srcSiteId: shipments.siteId,
       srcSiteCode: sites.code,
@@ -440,6 +446,7 @@ function selectDeliveryHeaders(app: any) {
     .leftJoin(pendingUser, eq(deliveries.pendingDeletionByUserId, pendingUser.id))
     .leftJoin(reviewUser, eq(deliveries.reviewedByUserId, reviewUser.id))
     .leftJoin(dispatcherUser, eq(deliveries.dispatcherCheckedByUserId, dispatcherUser.id))
+    .leftJoin(verifiedUser, eq(deliveries.dispatcherVerifiedByUserId, verifiedUser.id))
     .leftJoin(shipments, eq(deliveries.sourceShipmentId, shipments.id))
     .leftJoin(sites, eq(shipments.siteId, sites.id))
     .leftJoin(deliverySite, eq(deliveries.siteId, deliverySite.id))
@@ -455,6 +462,7 @@ type DeliveryHeaderRow = {
   pendingEmail: string | null;
   reviewEmail: string | null;
   dispatcherEmail: string | null;
+  dispatcherVerifiedEmail?: string | null;
   srcShippedAt: Date | null;
   srcSiteId: string | null;
   srcSiteCode: string | null;
@@ -686,6 +694,10 @@ function assembleDeliveryDto(
     // «Диспетчер» — то же условие видимости, что у отметки проверки.
     dispatcherCheckedAt: showReview ? (d.dispatcherCheckedAt?.toISOString() ?? null) : null,
     dispatcherCheckedByUserEmail: showReview ? r.dispatcherEmail : null,
+    // ② «Проверено» — то же условие видимости. «Изменено после проверки»
+    // (dispatcherVerifiedStale) считается только в списке, пачкой.
+    dispatcherVerifiedAt: showReview ? (d.dispatcherVerifiedAt?.toISOString() ?? null) : null,
+    dispatcherVerifiedByUserEmail: showReview ? (r.dispatcherVerifiedEmail ?? null) : null,
     pendingDeletionAt: d.pendingDeletionAt?.toISOString() ?? null,
     pendingDeletionByUserId: d.pendingDeletionByUserId,
     pendingDeletionByUserEmail: r.pendingEmail,
@@ -1093,7 +1105,11 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       filters.push(
         dispatcherCheck === 'none'
           ? isNull(deliveries.dispatcherCheckedAt)
-          : isNotNull(deliveries.dispatcherCheckedAt),
+          : dispatcherCheck === 'upd_present'
+            ? and(isNotNull(deliveries.dispatcherCheckedAt), isNull(deliveries.dispatcherVerifiedAt))!
+            : dispatcherCheck === 'verified'
+              ? isNotNull(deliveries.dispatcherVerifiedAt)
+              : isNotNull(deliveries.dispatcherCheckedAt),
       );
     }
     // inspector_kpp видит приёмки своего объекта (включая созданные другими).
@@ -1420,7 +1436,16 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       // Батч вместо Promise.all(buildDeliveryDto×N): ~5 запросов на страницу
       // вместо ~4×N (устранение N+1). Порядок страницы — по rows (displayId DESC).
       const ids = rows.map((r: { id: string }) => r.id);
-      const items = await buildDeliveryDtosBatch(app, ids, req.user?.role);
+      const built = await buildDeliveryDtosBatch(app, ids, req.user?.role);
+      // «Изменено после проверки» — только у строк страницы, где стоит ② (поле
+      // ② видно — значит и право есть): живой отпечаток по базе, пачкой.
+      const verifiedIds = built.filter((item) => item.dispatcherVerifiedAt).map((item) => item.id);
+      const stale = verifiedIds.length ? await verificationStaleness(app.db, verifiedIds) : new Map();
+      const items = verifiedIds.length
+        ? built.map((item) =>
+            item.dispatcherVerifiedAt ? { ...item, dispatcherVerifiedStale: stale.get(item.id) ?? false } : item,
+          )
+        : built;
       if (!grouped) return { items, total: count };
       const summaries = await loadDeliveryGroupSummaries(app.db, ids, {
         withEdo: await roleHasCapability(app, req.user?.role, 'operations.edit.link_source'),
@@ -1568,29 +1593,40 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         await resolveStatusId(app, 'confirmed_mol'),
       ];
       const checked = req.body.checked;
+      // Это ① «УПД есть» двух этапов диспетчера (domain/dispatcher/stages.ts).
       // Проверка и запись — одним условным UPDATE: между отдельными чтением и
-      // записью приёмку могли бы пометить на удаление.
-      const updated = await app.db
-        .update(deliveries)
-        .set({
-          dispatcherCheckedAt: checked ? new Date() : null,
-          dispatcherCheckedByUserId: checked ? (req.user?.id ?? null) : null,
-        })
-        .where(
-          and(
-            eq(deliveries.id, req.params.id),
-            isNull(deliveries.pendingDeletionAt),
-            inArray(deliveries.statusId, mature),
-          ),
-        )
-        .returning({ id: deliveries.id, siteId: deliveries.siteId });
-      const [d] = updated;
+      // записью приёмку могли бы пометить на удаление. Уже стоящую отметку не
+      // перезаписываем (автор и время — первого), снять ① нельзя при ②.
+      const d = await app.db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(deliveries)
+          .set({
+            dispatcherCheckedAt: checked ? new Date() : null,
+            dispatcherCheckedByUserId: checked ? (req.user?.id ?? null) : null,
+          })
+          .where(
+            and(
+              eq(deliveries.id, req.params.id),
+              isNull(deliveries.pendingDeletionAt),
+              inArray(deliveries.statusId, mature),
+              checked
+                ? isNull(deliveries.dispatcherCheckedAt)
+                : and(isNotNull(deliveries.dispatcherCheckedAt), isNull(deliveries.dispatcherVerifiedAt)),
+            ),
+          )
+          .returning({ id: deliveries.id, siteId: deliveries.siteId });
+        if (row) {
+          await recordDispatcherEvent(tx, row.id, 'upd_present', checked ? 'set' : 'unset', req.user?.id ?? null);
+        }
+        return row;
+      });
       if (!d) {
         // Ноль строк — разбираем причину перечиткой.
         const [cur] = await app.db
           .select({
             statusId: deliveries.statusId,
             pendingDeletionAt: deliveries.pendingDeletionAt,
+            dispatcherVerifiedAt: deliveries.dispatcherVerifiedAt,
           })
           .from(deliveries)
           .where(eq(deliveries.id, req.params.id))
@@ -1602,10 +1638,22 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             message: 'Документ помечен на удаление — отметка недоступна',
           });
         }
-        return reply.code(422).send({
-          error: 'not_reviewable',
-          message: 'Приёмка ещё не оформлена — отметка диспетчера недоступна',
-        });
+        if (!mature.includes(cur.statusId)) {
+          return reply.code(422).send({
+            error: 'not_reviewable',
+            message: 'Приёмка ещё не оформлена — отметка диспетчера недоступна',
+          });
+        }
+        if (!checked && cur.dispatcherVerifiedAt !== null) {
+          return reply.code(409).send({
+            error: 'verified_first',
+            message: 'Сначала снимите ② «Проверено»',
+          });
+        }
+        // Уже в нужном состоянии — повтор ничего не меняет.
+        const same = await buildDeliveryDto(app, req.params.id, req.user?.role);
+        if (!same) return reply.code(404).send({ error: 'not_found' });
+        return same;
       }
       publishEvent(app, {
         type: 'delivery_updated',
@@ -1639,23 +1687,30 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         await resolveStatusId(app, 'confirmed_mol'),
       ];
       const { ids, checked } = req.body;
-      const updated = await app.db
-        .update(deliveries)
-        .set({
-          dispatcherCheckedAt: checked ? new Date() : null,
-          dispatcherCheckedByUserId: checked ? (req.user?.id ?? null) : null,
-        })
-        .where(
-          and(
-            inArray(deliveries.id, ids),
-            isNull(deliveries.pendingDeletionAt),
-            inArray(deliveries.statusId, mature),
-            checked
-              ? isNull(deliveries.dispatcherCheckedAt)
-              : isNotNull(deliveries.dispatcherCheckedAt),
-          ),
-        )
-        .returning({ id: deliveries.id, siteId: deliveries.siteId });
+      // ① «УПД есть» разом. Снять ① у приёмки с ② нельзя — пропуск `verified`.
+      const updated = await app.db.transaction(async (tx) => {
+        const rows = await tx
+          .update(deliveries)
+          .set({
+            dispatcherCheckedAt: checked ? new Date() : null,
+            dispatcherCheckedByUserId: checked ? (req.user?.id ?? null) : null,
+          })
+          .where(
+            and(
+              inArray(deliveries.id, ids),
+              isNull(deliveries.pendingDeletionAt),
+              inArray(deliveries.statusId, mature),
+              checked
+                ? isNull(deliveries.dispatcherCheckedAt)
+                : and(isNotNull(deliveries.dispatcherCheckedAt), isNull(deliveries.dispatcherVerifiedAt)),
+            ),
+          )
+          .returning({ id: deliveries.id, siteId: deliveries.siteId });
+        for (const row of rows) {
+          await recordDispatcherEvent(tx, row.id, 'upd_present', checked ? 'set' : 'unset', req.user?.id ?? null);
+        }
+        return rows;
+      });
       const changed = new Set(updated.map((d) => d.id));
       const rest = ids.filter((id) => !changed.has(id));
       const skipped: DispatcherBulkCheckResponse['skipped'] = [];
@@ -1667,6 +1722,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             id: deliveries.id,
             statusId: deliveries.statusId,
             pendingDeletionAt: deliveries.pendingDeletionAt,
+            dispatcherVerifiedAt: deliveries.dispatcherVerifiedAt,
           })
           .from(deliveries)
           .where(inArray(deliveries.id, rest));
@@ -1681,7 +1737,9 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
                 ? 'pending_deletion'
                 : !mature.includes(row.statusId)
                   ? 'not_reviewable'
-                  : 'already',
+                  : !checked && row.dispatcherVerifiedAt !== null
+                    ? 'verified'
+                    : 'already',
           });
         }
       }
@@ -2618,6 +2676,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         const docContractor = alias(counterparties, 'doc_contractor');
         const docMol = alias(responsiblePersons, 'doc_mol');
         const dispatcherUser = alias(users, 'dispatcher_user');
+        const verifiedUser = alias(users, 'dispatcher_verified_user');
         // «Диспетчер» в выгрузке — тем же, кому он виден в DTO; остальным
         // колонка пустая, но на месте (формулы по выгрузке не сдвигаются).
         const showDispatcher = await canSeeReviewInMatrix(
@@ -2630,6 +2689,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             d: deliveries,
             statusCode: statuses.code,
             dispatcherEmail: dispatcherUser.email,
+            dispatcherVerifiedEmail: verifiedUser.email,
             // Тот же признак, что у фильтра и значка: выгрузка обязана помечать
             // ровно те строки, которые фильтр отобрал.
             docAttentionFlag: loadEnv().OPERATION_DOC_VALIDATION
@@ -2653,6 +2713,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           .leftJoin(responsiblePersons, eq(deliveries.recipientMolId, responsiblePersons.id))
           .leftJoin(sites, eq(deliveries.siteId, sites.id))
           .leftJoin(dispatcherUser, eq(deliveries.dispatcherCheckedByUserId, dispatcherUser.id))
+          .leftJoin(verifiedUser, eq(deliveries.dispatcherVerifiedByUserId, verifiedUser.id))
           .where(and(...conds))
           // Симметрия с list-роутом: displayId DESC даёт стабильный
           // порядок в Excel-выгрузке (не зависит от свежести правок).
@@ -2775,6 +2836,13 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         // машины из нескольких УПД выгрузка теряла строки, которые список
         // показывал.
         const filtered = resolved;
+        // «Изменено после проверки» — только у приёмок с ②, отпечаток по базе.
+        const verifiedStale = showDispatcher
+          ? await verificationStaleness(
+              app.db,
+              filtered.filter((r: { d: { dispatcherVerifiedAt: Date | null } }) => r.d.dispatcherVerifiedAt).map((r: { d: { id: string } }) => r.d.id),
+            )
+          : new Map<string, boolean>();
 
         const finalIds = filtered.map((r) => r.d.id);
         const itemsByDelivery = new Map<string, (typeof deliveryItems.$inferSelect)[]>();
@@ -2885,12 +2953,15 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           // колонки в середину сдвинула бы все ссылки.
           { header: 'Требует проверки', key: 'docAttention', width: 22 },
           { header: 'Признак', key: 'purpose', width: 24 },
-          { header: 'Диспетчер', key: 'dispatcher', width: 30 },
+          // ① этапов диспетчера (до двух этапов — «Диспетчер»).
+          { header: 'Диспетчер: УПД есть', key: 'dispatcher', width: 30 },
           { header: 'Получатель (по документу)', key: 'documentRecipient', width: 32 },
           { header: 'Ручной внос', key: 'manual', width: 12 },
           // Откуда сумма и строки: УПД из ЭДО или факт приёмки. Последней — по
           // той же причине, что колонки выше.
           { header: 'Источник', key: 'source', width: 34 },
+          // ② «Проверено» диспетчером — последней, по той же причине.
+          { header: 'Диспетчер: проверено', key: 'dispatcherVerified', width: 36 },
         ];
         const headerRow = ws.getRow(1);
         headerRow.font = { bold: true };
@@ -2968,6 +3039,10 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             dispatcher:
               showDispatcher && d.dispatcherCheckedAt
                 ? `${fmtDateTimeRu(d.dispatcherCheckedAt)}${r.dispatcherEmail ? ` · ${r.dispatcherEmail}` : ''}`
+                : '',
+            dispatcherVerified:
+              showDispatcher && d.dispatcherVerifiedAt
+                ? `${fmtDateTimeRu(d.dispatcherVerifiedAt)}${r.dispatcherVerifiedEmail ? ` · ${r.dispatcherVerifiedEmail}` : ''}${verifiedStale.get(d.id) ? ' · изменено после проверки' : ''}`
                 : '',
             documentRecipient: recipientFor(undefined),
             manual: d.isManual ? 'да' : '',
@@ -3343,6 +3418,8 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
   );
 
   registerDeliveryEdoRoutes(rawApp);
+  // Два этапа диспетчера: состояние и ② «Проверено» (① — dispatcher-check выше).
+  registerDeliveryDispatcherRoutes(rawApp);
   registerDeliveryRecipientRoutes(rawApp);
   registerDeliveryDocumentRecipientRoutes(rawApp, buildDeliveryDto);
   registerDeliveryGroupRoutes(rawApp, buildDeliveryDtosBatch);

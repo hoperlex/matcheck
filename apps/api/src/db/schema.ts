@@ -1980,6 +1980,18 @@ export const deliveries = pgTable(
     dispatcherCheckedByUserId: uuid('dispatcher_checked_by_user_id').references(() => users.id, {
       onDelete: 'set null',
     }),
+    // ② «Проверено» диспетчером (0166). ① «УПД есть» — колонки dispatcher_checked_*
+    // выше (до двух этапов — отметка «Диспетчер»). Текущая проверка со снимком —
+    // строка delivery_dispatcher_verifications; NULL — ② не стоит. Как и ①, не
+    // двигает version/updated_at и не уходит в /sync.
+    dispatcherVerifiedAt: timestamp('dispatcher_verified_at', { withTimezone: true }),
+    dispatcherVerifiedByUserId: uuid('dispatcher_verified_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    dispatcherVerificationId: uuid('dispatcher_verification_id').references(
+      (): AnyPgColumn => deliveryDispatcherVerifications.id,
+      { onDelete: 'set null' },
+    ),
     // МОЛ-получатель приёмки (физлицо собственной бригады). Альтернатива
     // contractor_id. CHECK не позволяет заполнить оба одновременно (миграция 0030).
     recipientMolId: uuid('recipient_mol_id').references(() => responsiblePersons.id, {
@@ -2046,6 +2058,57 @@ export const deliveries = pgTable(
       'deliveries_dispatcher_check_chk',
       sql`${t.dispatcherCheckedByUserId} is null OR ${t.dispatcherCheckedAt} is not null`,
     ),
+    check(
+      'deliveries_dispatcher_verified_chk',
+      sql`(${t.dispatcherVerifiedAt} is null) = (${t.dispatcherVerificationId} is null)`,
+    ),
+    index('deliveries_dispatcher_verified_idx')
+      .on(t.dispatcherVerifiedAt)
+      .where(sql`${t.dispatcherVerifiedAt} is not null`),
+  ],
+);
+
+// ② «Проверено» диспетчером (0166): снимок того, что уйдёт в 1С (тело версии 3),
+// его хеш и отпечаток. Отозванная или заменённая повторной ② — revoked_at.
+export const deliveryDispatcherVerifications = pgTable(
+  'delivery_dispatcher_verifications',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    deliveryId: uuid('delivery_id')
+      .notNull()
+      .references((): AnyPgColumn => deliveries.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+    createdByUserId: uuid('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    fingerprint: text('fingerprint').notNull(),
+    snapshot: jsonb('snapshot').$type<Record<string, unknown>>().notNull(),
+    snapshotHash: text('snapshot_hash').notNull(),
+    bodyVersion: integer('body_version').notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedByUserId: uuid('revoked_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [index('delivery_dispatcher_verifications_delivery_idx').on(t.deliveryId, t.createdAt)],
+);
+
+// Журнал этапов диспетчера (0166): кто и когда ставил и снимал ① и ②. Без FK на
+// приёмку — история переживает её удаление (как delivery_source_link_events).
+export const deliveryDispatcherEvents = pgTable(
+  'delivery_dispatcher_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    deliveryId: uuid('delivery_id').notNull(),
+    stage: text('stage').$type<'upd_present' | 'verified'>().notNull(),
+    action: text('action').$type<'set' | 'unset'>().notNull(),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    index('delivery_dispatcher_events_delivery_idx').on(t.deliveryId, t.id),
+    check('delivery_dispatcher_events_stage_check', sql`${t.stage} in ('upd_present', 'verified')`),
+    check('delivery_dispatcher_events_action_check', sql`${t.action} in ('set', 'unset')`),
   ],
 );
 

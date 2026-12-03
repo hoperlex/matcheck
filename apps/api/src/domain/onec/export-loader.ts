@@ -85,6 +85,12 @@ function groupBy<T extends { delivery_id: string }>(list: readonly T[]): Map<str
 export async function loadDeliveryBundles(
   ex: Executor,
   deliveryIds: readonly string[],
+  /**
+   * includeLegalUploads — и УПД, загруженные вручную вместо ЭДО (0165), с
+   * файлами всех УПД в `edoFiles`. Так читает тело версии 3 (снимок проверки
+   * диспетчера); тело версии 2 их не знает.
+   */
+  opts: { includeLegalUploads?: boolean } = {},
 ): Promise<Map<string, RawBundle>> {
   const out = new Map<string, RawBundle>();
   if (deliveryIds.length === 0) return out;
@@ -339,14 +345,20 @@ export async function loadDeliveryBundles(
     contract_number: string | null;
     contract_date: string | null;
     contract_name: string | null;
+    legal_upload: boolean;
+    file_sha256: string | null;
   }>(
     ex,
     sql`
       select m.delivery_id::text as delivery_id, m.id::text as match_id,
+             (isd.legal_upload_delivery_id is not null) as legal_upload,
+             COALESCE(x.content_sha256, isd.content_hash) as file_sha256,
              m.section_document_id::text as section_document_id,
              m.export_document_id::text as export_document_id,
              m.source_document_id::text as source_document_id,
-             CASE WHEN m.export_document_id IS NOT NULL THEN a.provider ELSE 'diadoc' END as operator,
+             CASE WHEN m.export_document_id IS NOT NULL THEN a.provider
+                  WHEN isd.legal_upload_delivery_id IS NOT NULL THEN 'manual'
+                  ELSE 'diadoc' END as operator,
              COALESCE(x.document_number, isd.doc_number) as number,
              COALESCE(to_char(x.document_date, 'YYYY-MM-DD'), to_char(isd.doc_date, 'YYYY-MM-DD')) as date,
              x.correction_number,
@@ -386,7 +398,7 @@ export async function loadDeliveryBundles(
        where m.delivery_id = any(${ids})
          -- УПД, загруженная вручную вместо ЭДО (0165), в тело версии 2 не входит:
          -- контракт 1С знает только ЭДО (Диадок/СБИС) и их XML.
-         and (isd.id is null or isd.legal_upload_delivery_id is null)`,
+         and (${opts.includeLegalUploads === true} or isd.id is null or isd.legal_upload_delivery_id is null)`,
   );
 
   const units = await rows<{ code: string; okei_code: string }>(
@@ -526,6 +538,16 @@ export async function loadDeliveryBundles(
       documents: myDocs,
       contracts: myContracts,
       edo: myEdo,
+      ...(opts.includeLegalUploads
+        ? {
+            edoFiles: new Map(
+              (edoBy.get(h.id) ?? []).map((e) => [
+                e.match_id,
+                { legalUpload: e.legal_upload, sha256: e.file_sha256 },
+              ]),
+            ),
+          }
+        : {}),
       sharedWith: sharedByDoc,
       duplicates: dupByDoc,
       okeiByUnit,

@@ -400,6 +400,11 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['PATCH /api/v1/deliveries/:id/edo-matches/:matchId/purpose', st('operations.deliveries', 'review')],
   ['PATCH /api/v1/deliveries/:id/dispatcher-check', st('operations.deliveries', 'review')],
   ['POST /api/v1/deliveries/bulk-dispatcher-check', st('operations.deliveries', 'review')],
+  // Два этапа диспетчера: ① — dispatcher-check выше, ② «Проверено» и состояние
+  // для карточки — то же действие «Проверка».
+  ['GET /api/v1/deliveries/:id/dispatcher', st('operations.deliveries', 'review')],
+  ['POST /api/v1/deliveries/:id/dispatcher-verify', st('operations.deliveries', 'review')],
+  ['DELETE /api/v1/deliveries/:id/dispatcher-verify', st('operations.deliveries', 'review')],
   // Группы приёмок (рейсы одной поставки): «Проверять», как «Диспетчер» —
   // по умолчанию менеджер и мониторинг. Привязка УПД к группе идёт прежним
   // POST …/edo-matches/batch со своим правом (link_source).
@@ -1079,6 +1084,11 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ],
   [
     'GET /api/v1/integration/1c/deliveries/:id/edo/:matchId/xml',
+    always(ONEC_CHANNEL, { matrixOnly: NO }),
+  ],
+  // Файл УПД, загруженной вручную вместо ЭДО (тело версии 3).
+  [
+    'GET /api/v1/integration/1c/deliveries/:id/legal-upd/:matchId/file',
     always(ONEC_CHANNEL, { matrixOnly: NO }),
   ],
   ['POST /api/v1/integration/1c/deliveries/ack', always(ONEC_CHANNEL, { matrixOnly: NO })],

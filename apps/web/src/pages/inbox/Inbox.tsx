@@ -180,7 +180,7 @@ function stubHint(code: Row['parseErrorCode']): string {
   return 'Тип документа определить не удалось — откройте файл и разберите вручную';
 }
 
-function StatusTag({
+export function StatusTag({
   row,
   onResolve,
   onOpen,
@@ -205,6 +205,20 @@ function StatusTag({
     return (
       <Tooltip title="Файл принят формой, но не сохранился в хранилище. Остальные файлы поставки приняты — попросите отправить этот ещё раз.">
         <Tag color="red">не загружен</Tag>
+      </Tooltip>
+    );
+  }
+  // УПД, загруженная диспетчером вместо ЭДО (0165), — юридическая УПД уже
+  // принятой приёмки. Получателя и даты поставки у неё нет по смыслу, и
+  // «Черновик» с просьбой дозаполнить её был бы неправдой. Распознаётся или не
+  // распозналась — общие теги ниже.
+  if (
+    row.legalUploadDeliveryDisplayId != null &&
+    (row.status === 'parsed' || row.status === 'needs_resolution')
+  ) {
+    return (
+      <Tooltip title="Загружена диспетчером вместо УПД из ЭДО. Строки — в карточке приёмки, сверху блока материалов.">
+        <Tag color="cyan">УПД приёмки № {row.legalUploadDeliveryDisplayId}</Tag>
       </Tooltip>
     );
   }

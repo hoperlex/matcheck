@@ -1,0 +1,294 @@
+/**
+ * Выгрузка в 1С, версия 3 (ONEC_PAYLOAD_VERSION=3): только приёмки с
+ * «② Проверено» диспетчером, и ровно в проверенном виде — снимок
+ * (domain/dispatcher/verified-body.ts).
+ *
+ * Отличия от версии 2:
+ *   - new — подтверждена, с даты начала, не перемещение, не в корзине, нет ack
+ *     И стоит свежая ②. sortAt — время ②;
+ *   - changed — только повторной ② с другим содержимым: фаза B сравнивает хеш
+ *     текущей проверки с подтверждённым (окно в 30 дней не нужно). pending_hash
+ *     держится равным хешу проверки: иначе changed от фазы A2 не снялся бы ack;
+ *   - при выдаче любая причина, кроме deleted, проходит только со свежей ②;
+ *     отсеянные строки курсор проходит;
+ *   - тело — снимок плюс живые состояние выгрузки, корзина и пути файлов.
+ */
+import { sql } from 'drizzle-orm';
+import type { OnecDeliveryV3, OnecExportState, OnecQueueItem, OnecVerifiedBody } from '@matcheck/contracts';
+import type { Db } from '../../db/client.js';
+import { isoUtc, readInSnapshot, uuidList, type Executor } from './export-loader.js';
+import { edoXmlPath } from './export-payload.js';
+import { loadExportRows, type ExportRow } from './export-read.js';
+import { decodeCursor, encodeCursor, type QueuePage } from './queue.js';
+import { buildVerifiedBodies } from '../dispatcher/verified-body.js';
+import { verificationStaleness } from '../dispatcher/stages.js';
+
+export const PAYLOAD_V3 = 3 as const;
+
+export function legalUpdFilePath(deliveryId: string, matchId: string): string {
+  return `/api/v1/integration/1c/deliveries/${deliveryId}/legal-upd/${matchId}/file`;
+}
+
+/** Свежая ② у приёмок: id → true. Нет ② или устарела — нет в наборе. */
+async function freshVerified(ex: Executor, ids: readonly string[]): Promise<Set<string>> {
+  const stale = await verificationStaleness(ex, ids);
+  return new Set([...stale.entries()].filter(([, isStale]) => !isStale).map(([id]) => id));
+}
+
+type QueueRow = {
+  id: string;
+  display_id: string | null;
+  reason: OnecQueueItem['reason'];
+  sort_at: string;
+  exported_hash: string | null;
+  detected_hash: string | null;
+  last_error: string | null;
+};
+
+/** Сколько раз дочитывать, если строки страницы отсеяны как непроверенные. */
+const MAX_ROUNDS = 10;
+
+export async function listQueueV3(
+  db: Db,
+  opts: { since: string; limit: number; cursor?: string; confirmedBefore?: string },
+): Promise<QueuePage> {
+  let after = opts.cursor ? decodeCursor(opts.cursor) : null;
+  const kept: QueueRow[] = [];
+  let lastSeen: QueueRow | null = null;
+  let exhausted = false;
+  for (let round = 0; round < MAX_ROUNDS && kept.length <= opts.limit && !exhausted; round++) {
+    const chunk = opts.limit + 1;
+    const rows = [
+      ...(await db.execute(sql`
+        with q as (
+          select d.id, d.display_id, 'new'::text as reason, d.dispatcher_verified_at as sort_ts,
+                 null::text as exported_hash, v.snapshot_hash as detected_hash, e.last_error
+            from deliveries d
+            join statuses s on s.id = d.status_id and s.entity_type = 'delivery' and s.code = 'confirmed_mol'
+            join delivery_dispatcher_verifications v on v.id = d.dispatcher_verification_id
+            left join delivery_onec_exports e on e.delivery_id = d.id
+           where d.pending_deletion_at is null
+             and d.source_shipment_id is null
+             and d.confirmed_by_mol_at >= ${opts.since}::timestamptz
+             and (${opts.confirmedBefore ?? null}::timestamptz is null
+                  or d.confirmed_by_mol_at < ${opts.confirmedBefore ?? null}::timestamptz)
+             and (e.delivery_id is null or e.content_hash is null)
+          union all
+          select e.delivery_id, e.display_id, e.queue_reason, e.queue_since,
+                 e.content_hash, e.pending_hash, e.last_error
+            from delivery_onec_exports e
+           where e.queue_reason is not null
+        )
+        select id::text as id, display_id::text as display_id, reason,
+               ${isoUtc('sort_ts')} as sort_at, exported_hash, detected_hash, last_error
+          from q
+         where (${after?.sortAt ?? null}::timestamptz is null
+                or (sort_ts, id) > (${after?.sortAt ?? null}::timestamptz, ${after?.id ?? null}::uuid))
+         order by sort_ts, id
+         limit ${chunk}`)),
+    ] as QueueRow[];
+    if (rows.length < chunk) exhausted = true;
+    const fresh = await freshVerified(
+      db,
+      rows.filter((r) => r.reason !== 'deleted').map((r) => r.id),
+    );
+    for (const row of rows) {
+      lastSeen = row;
+      // Удаление уходит всегда; остальное — только со свежей ②.
+      if (row.reason === 'deleted' || fresh.has(row.id)) kept.push(row);
+      if (kept.length > opts.limit) break;
+    }
+    if (lastSeen) after = { sortAt: lastSeen.sort_at, id: lastSeen.id };
+  }
+
+  const truncated = kept.length > opts.limit;
+  const page = truncated ? kept.slice(0, opts.limit) : kept;
+  const items: OnecQueueItem[] = page.map((r) => ({
+    id: r.id,
+    displayId: r.display_id === null ? null : Number(r.display_id),
+    reason: r.reason,
+    sortAt: r.sort_at,
+    exportedHash: r.exported_hash,
+    detectedHash: r.detected_hash,
+    lastError: r.last_error,
+  }));
+  const last = items[items.length - 1];
+  // Страница полная — продолжаем с последней выданной. Не полная, но строки не
+  // кончились (всё отсеяно за MAX_ROUNDS) — с последней просмотренной.
+  const nextCursor = truncated && last
+    ? encodeCursor(last.sortAt, last.id)
+    : !exhausted && lastSeen
+      ? encodeCursor(lastSeen.sort_at, lastSeen.id)
+      : null;
+  return { items, truncated: truncated || nextCursor !== null, nextCursor };
+}
+
+/**
+ * Фаза B версии 3: подтверждённые 1С приёмки с текущей ②, у которых хеш
+ * проверки не равен подтверждённому (или уже стоит changed). Свежая ② —
+ * changed и pending_hash = хеш проверки; совпала с подтверждённым при changed —
+ * только pending_hash (ack его снимет). Устаревшая — не трогаем: её не пустит
+ * выдача, пока диспетчер не отметит снова.
+ */
+export async function detectChangesV3(db: Db): Promise<{ checked: number; marked: number }> {
+  const candidates = [
+    ...(await db.execute(sql`
+      select e.delivery_id::text as id, e.content_hash as stored, v.snapshot_hash as current
+        from delivery_onec_exports e
+        join deliveries d on d.id = e.delivery_id and d.pending_deletion_at is null
+        join delivery_dispatcher_verifications v on v.id = d.dispatcher_verification_id
+       where e.content_hash is not null and e.content_hash <> 'deleted'
+         and (v.snapshot_hash <> e.content_hash or e.queue_reason = 'changed')`)),
+  ] as { id: string; stored: string; current: string }[];
+  if (candidates.length === 0) return { checked: 0, marked: 0 };
+  const fresh = await freshVerified(
+    db,
+    candidates.map((c) => c.id),
+  );
+  const computed = candidates.filter((c) => fresh.has(c.id));
+  if (computed.length === 0) return { checked: candidates.length, marked: 0 };
+  const [row] = [
+    ...(await db.execute(sql`
+      with v as (
+        select * from jsonb_to_recordset(${JSON.stringify(computed)}::jsonb)
+          as v(id uuid, stored text, current text)),
+      u as (
+        update delivery_onec_exports e
+           set queue_reason = 'changed',
+               queue_since = case when e.queue_reason = 'changed' then e.queue_since
+                                  else clock_timestamp() end,
+               pending_hash = v.current,
+               updated_at = now()
+          from v
+         where e.delivery_id = v.id
+           and e.content_hash = v.stored
+           and (e.queue_reason is null or e.queue_reason = 'changed')
+           and (v.current <> v.stored or e.queue_reason = 'changed')
+           and (e.queue_reason is null or e.pending_hash is distinct from v.current)
+        returning 1)
+      select count(*)::text as n from u`)),
+  ] as { n: string }[];
+  return { checked: candidates.length, marked: Number(row?.n ?? 0) };
+}
+
+type HeaderRow = {
+  id: string;
+  pending_since: string | null;
+  transfer: boolean;
+  upd_present_at: string | null;
+  verified_at: string | null;
+  verified_by: string | null;
+  snapshot: OnecVerifiedBody | null;
+  snapshot_hash: string | null;
+};
+
+function exportStateV3(row: ExportRow | undefined, currentHash: string | null): OnecExportState {
+  const base = {
+    exportedAt: row?.exportedAt ?? null,
+    exportedHash: row?.contentHash ?? null,
+    queueReason: row?.queueReason ?? null,
+    lastError: row?.lastError ?? null,
+    lastErrorAt: row?.lastErrorAt ?? null,
+  };
+  if (!row || row.contentHash === null) return { state: 'not_exported', ...base };
+  if (row.contentHash === 'deleted') return { state: 'deleted', ...base };
+  const same = row.hashVersion === PAYLOAD_V3 && row.contentHash === currentHash;
+  return { state: same ? 'exported' : 'changed', ...base };
+}
+
+/** Пути файлов УПД — при выдаче (в снимке их нет). */
+function withPaths(body: OnecVerifiedBody, deliveryId: string): OnecVerifiedBody {
+  return {
+    ...body,
+    documents: body.documents.map((d) => ({
+      ...d,
+      file: {
+        ...d.file,
+        path:
+          d.file.kind === 'original'
+            ? legalUpdFilePath(deliveryId, d.matchId)
+            : d.file.sha256
+              ? edoXmlPath(deliveryId, d.matchId)
+              : null,
+      },
+    })),
+  };
+}
+
+export type DeliveriesReadV3Result = {
+  snapshotAt: string;
+  items: OnecDeliveryV3[];
+  missing: { id: string; state: 'deleted' | 'not_found' }[];
+};
+
+/**
+ * Приёмки версии 3 по id. Проверенная — снимок ② (что видел диспетчер);
+ * непроверенная — предпросмотр по базе без строк XML реестра, `contentHash: null`.
+ */
+export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): Promise<DeliveriesReadV3Result> {
+  const unique = [...new Set(deliveryIds)];
+  return readInSnapshot(db, async (tx, snapshotAt) => {
+    const headers = [
+      ...(await tx.execute(sql`
+        select d.id::text as id,
+               ${isoUtc('d.pending_deletion_at')} as pending_since,
+               (d.source_shipment_id is not null) as transfer,
+               ${isoUtc('d.dispatcher_checked_at')} as upd_present_at,
+               ${isoUtc('d.dispatcher_verified_at')} as verified_at,
+               u.email as verified_by,
+               v.snapshot, v.snapshot_hash
+          from deliveries d
+          left join users u on u.id = d.dispatcher_verified_by_user_id
+          left join delivery_dispatcher_verifications v on v.id = d.dispatcher_verification_id
+         where d.id = any(${uuidList(unique)})`)),
+    ] as HeaderRow[];
+    const byId = new Map(headers.map((h) => [h.id, h]));
+    const unverified = headers.filter((h) => !h.snapshot).map((h) => h.id);
+    const previews = unverified.length ? await buildVerifiedBodies(tx, unverified) : new Map();
+    const stale = await verificationStaleness(
+      tx,
+      headers.filter((h) => h.snapshot).map((h) => h.id),
+    );
+    const exportRows = await loadExportRows(tx, unique);
+
+    const absent = unique.filter((id) => !byId.has(id));
+    const deleted = new Set<string>();
+    if (absent.length > 0) {
+      const rows = [
+        ...(await tx.execute(sql`
+          select distinct entity_id::text as id from entity_deletions
+           where entity_type = 'delivery' and entity_id = any(${uuidList(absent)})`)),
+      ] as { id: string }[];
+      for (const r of rows) deleted.add(r.id);
+    }
+
+    const items: OnecDeliveryV3[] = [];
+    for (const id of unique) {
+      const h = byId.get(id);
+      if (!h) continue;
+      const body = h.snapshot ?? previews.get(id)?.body;
+      if (!body) continue;
+      const contentHash = h.snapshot ? h.snapshot_hash : null;
+      items.push({
+        ...withPaths(body, id),
+        snapshotAt,
+        deletion: h.pending_since ? { pendingSince: h.pending_since } : null,
+        operation: h.transfer ? 'transfer' : 'supply',
+        dispatcher: {
+          updPresentAt: h.upd_present_at,
+          verifiedAt: h.snapshot ? h.verified_at : null,
+          verifiedBy: h.snapshot ? (h.verified_by ?? null) : null,
+          stale: h.snapshot ? (stale.get(id) ?? false) : false,
+        },
+        contentHash,
+        hashVersion: PAYLOAD_V3,
+        export: exportStateV3(exportRows.get(id), contentHash),
+      });
+    }
+    return {
+      snapshotAt,
+      items,
+      missing: absent.map((id) => ({ id, state: deleted.has(id) ? 'deleted' : 'not_found' })),
+    };
+  });
+}

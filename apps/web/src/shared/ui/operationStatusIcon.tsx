@@ -8,6 +8,7 @@ import {
   FileExclamationOutlined,
   TagOutlined,
   SafetyCertificateOutlined,
+  CheckSquareFilled,
   CheckSquareOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
@@ -33,9 +34,11 @@ export const NO_DOC_COLOR = '#faad14';
 // красный «Есть замечания». Совпадают с текстовым ReviewBadge в модалках.
 export const REVIEW_APPROVED_COLOR = '#52c41a';
 export const REVIEW_ISSUES_COLOR = '#ff4d4f';
-// Отметка «Диспетчер» — фиолетовая: синий занят «Подтверждено МОЛ», зелёный и
-// красный — отметкой проверки.
+// Этапы диспетчера — фиолетовые: синий занят «Подтверждено МОЛ», зелёный и
+// красный — отметкой проверки. ① «УПД есть» — контур, ② «Проверено» —
+// заливка; ② устарела (изменено после проверки) — оранжевая.
 export const DISPATCHER_COLOR = '#722ed1';
+export const DISPATCHER_STALE_COLOR = '#fa8c16';
 const ICON_SIZE = 18;
 
 /**
@@ -66,16 +69,43 @@ export function ReviewStatusIcon({
   return null;
 }
 
-/** Значок отметки «Диспетчер» в столбце «Статус»; нет отметки — ничего. */
+/**
+ * Значок этапов диспетчера в столбце «Статус»: ① «УПД есть» — контур,
+ * ② «Проверено» — заливка, ② устарела — оранжевая заливка. Нет ни одного —
+ * ничего.
+ */
 export function DispatcherStatusIcon({
   checkedAt,
+  verifiedAt,
+  verifiedStale,
 }: {
   checkedAt: string | null | undefined;
+  verifiedAt?: string | null;
+  verifiedStale?: boolean | null;
 }): JSX.Element | null {
+  if (verifiedAt) {
+    return (
+      <Tooltip
+        title={
+          verifiedStale
+            ? 'Диспетчер: проверено, но после проверки изменено — нужна повторная проверка'
+            : 'Диспетчер: проверено — уйдёт в 1С'
+        }
+      >
+        <CheckSquareFilled
+          aria-label={verifiedStale ? 'Диспетчер: изменено после проверки' : 'Диспетчер: проверено'}
+          style={{ color: verifiedStale ? DISPATCHER_STALE_COLOR : DISPATCHER_COLOR, fontSize: ICON_SIZE }}
+        />
+      </Tooltip>
+    );
+  }
   if (!checkedAt) return null;
   return (
-    <Tooltip title="Диспетчер отметил">
-      <CheckSquareOutlined style={{ color: DISPATCHER_COLOR, fontSize: ICON_SIZE }} />
+    <Tooltip title="Диспетчер: УПД есть">
+      <CheckSquareOutlined
+        aria-label="Диспетчер: УПД есть"
+        style={{ color: DISPATCHER_COLOR, fontSize: ICON_SIZE }}
+      />
     </Tooltip>
   );
 }
@@ -183,7 +213,15 @@ export function StatusLegend({
             <Space size={4}>
               <CheckSquareOutlined style={{ color: DISPATCHER_COLOR, fontSize: 15 }} />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                Диспетчер
+                УПД есть
+              </Typography.Text>
+            </Space>
+          )}
+          {showDispatcher && (
+            <Space size={4}>
+              <CheckSquareFilled style={{ color: DISPATCHER_COLOR, fontSize: 15 }} />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                Проверено диспетчером
               </Typography.Text>
             </Space>
           )}

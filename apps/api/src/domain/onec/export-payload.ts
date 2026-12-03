@@ -106,6 +106,11 @@ export type RawBundle = {
   sharedWith: Map<string, { id: string; displayId: number }[]>;
   duplicates: Map<string, string[]>;
   okeiByUnit: Map<string, string>;
+  /**
+   * Только при loadDeliveryBundles(…, { includeLegalUploads }): по id привязки —
+   * загружена ли УПД вручную (0165) и sha256 её файла. Тело версии 2 не читает.
+   */
+  edoFiles?: Map<string, { legalUpload: boolean; sha256: string | null }>;
 };
 
 /** Всё, кроме блоков, зависящих от состояния выгрузки и хеша. */
@@ -217,7 +222,7 @@ export function buildTotals(lines: readonly OnecLine[]): OnecTotals {
 
 // ─────────────────────────── Стороны ─────────────────────────────────────
 
-function recipientOf(contractor: RawCounterparty | null, mol: RawMol | null): OnecRecipient {
+export function recipientOf(contractor: RawCounterparty | null, mol: RawMol | null): OnecRecipient {
   if (contractor) {
     return { kind: 'contractor', inn: contractor.inn, kpp: contractor.kpp, name: contractor.name, molId: null };
   }
@@ -225,11 +230,11 @@ function recipientOf(contractor: RawCounterparty | null, mol: RawMol | null): On
   return { kind: 'none', inn: null, kpp: null, name: null, molId: null };
 }
 
-function partyOf(cp: RawCounterparty | null): OnecParty | null {
+export function partyOf(cp: RawCounterparty | null): OnecParty | null {
   return cp ? { inn: cp.inn, kpp: cp.kpp, name: cp.name } : null;
 }
 
-function toContract(c: RawContract): OnecContract {
+export function toContract(c: RawContract): OnecContract {
   return {
     onecId: c.onecId,
     counterpartyOnecId: c.counterpartyOnecId,
@@ -244,7 +249,7 @@ function toContract(c: RawContract): OnecContract {
  * (effectiveDocumentRecipient): собственные значения документа, иначе общие.
  * Документ, оставшийся только в происхождении строк (отвязан), наследует общие.
  */
-function documentRecipient(
+export function documentRecipient(
   header: RawHeader,
   link: RawOwnRecipient | undefined,
 ): { recipient: OnecRecipient; purpose: string | null } {

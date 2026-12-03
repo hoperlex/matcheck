@@ -100,6 +100,7 @@ export default fp(async (app) => {
   '/api/v1/deliveries/:id/edo-matches/:matchId/purpose',
     '/api/v1/deliveries/:id/dispatcher-check',
     '/api/v1/deliveries/bulk-dispatcher-check',
+    '/api/v1/deliveries/:id/dispatcher-verify',
     // Группы приёмок — тоже действие «Проверять» (менеджер и мониторинг).
     '/api/v1/delivery-groups',
     '/api/v1/delivery-groups/leave',

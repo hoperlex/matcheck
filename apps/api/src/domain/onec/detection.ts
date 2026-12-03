@@ -17,6 +17,7 @@
  * теряет изменения. Найденное изменение (queue_reason='changed') проверяется
  * каждым проходом независимо от окна, пока 1С его не подтвердит.
  */
+import { detectChangesV3 } from './v3.js';
 import { sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { buildBodies } from './export-read.js';
@@ -47,7 +48,8 @@ const ALIVE = sql.raw(
 
 export async function runDetectionPass(
   db: Db,
-  opts: { windowDays: number },
+  /** payloadVersion 3 — фаза B по снимкам ② (v3.ts), а не пересчётом тел. */
+  opts: { windowDays: number; payloadVersion?: 2 | 3 },
 ): Promise<DetectionResult> {
   const t = Date.now();
   const [start] = [
@@ -108,6 +110,21 @@ export async function runDetectionPass(
       select count(*)::text as n from u`);
     return { deleted, undeleted, restored, unrestored };
   });
+
+  // ── Фаза B, версия 3: изменения доходят до 1С только повторной ② ──
+  if (opts.payloadVersion === 3) {
+    const v3 = await detectChangesV3(db);
+    const ms3 = Date.now() - t;
+    await db.execute(sql`
+      insert into onec_detection_state (id, last_pass_started_at, last_pass_finished_at, last_pass_rows, last_pass_ms)
+      values (1, ${t0}::timestamptz, clock_timestamp(), ${v3.checked}, ${ms3})
+      on conflict (id) do update
+         set last_pass_started_at = greatest(onec_detection_state.last_pass_started_at, excluded.last_pass_started_at),
+             last_pass_finished_at = excluded.last_pass_finished_at,
+             last_pass_rows = excluded.last_pass_rows,
+             last_pass_ms = excluded.last_pass_ms`);
+    return { startedAt: t0, phaseA, checked: v3.checked, marked: v3.marked, ms: ms3 };
+  }
 
   // ── Фаза B: хеши в одном снимке ──
   const computed = await readInSnapshot(db, async (tx, snapshotAt) => {

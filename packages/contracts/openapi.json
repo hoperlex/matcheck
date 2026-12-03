@@ -1009,6 +1009,24 @@
               "null"
             ]
           },
+          "dispatcherVerifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dispatcherVerifiedByUserEmail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dispatcherVerifiedStale": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pendingDeletionAt": {
             "type": [
               "string",
@@ -1954,6 +1972,9 @@
                   },
                   "eligible": {
                     "type": "integer"
+                  },
+                  "verified": {
+                    "type": "integer"
                   }
                 },
                 "required": [
@@ -2689,6 +2710,24 @@
                 "dispatcherCheckedByUserEmail": {
                   "type": [
                     "string",
+                    "null"
+                  ]
+                },
+                "dispatcherVerifiedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dispatcherVerifiedByUserEmail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dispatcherVerifiedStale": {
+                  "type": [
+                    "boolean",
                     "null"
                   ]
                 },
@@ -3637,6 +3676,9 @@
                         },
                         "eligible": {
                           "type": "integer"
+                        },
+                        "verified": {
+                          "type": "integer"
                         }
                       },
                       "required": [
@@ -4130,6 +4172,24 @@
               "dispatcherCheckedByUserEmail": {
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "dispatcherVerifiedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dispatcherVerifiedByUserEmail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dispatcherVerifiedStale": {
+                "type": [
+                  "boolean",
                   "null"
                 ]
               },
@@ -5077,6 +5137,9 @@
                         "type": "integer"
                       },
                       "eligible": {
+                        "type": "integer"
+                      },
+                      "verified": {
                         "type": "integer"
                       }
                     },
@@ -9080,6 +9143,12 @@
               "null"
             ]
           },
+          "legalUploadDeliveryDisplayId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "machine": {
             "type": [
               "object",
@@ -9725,6 +9794,12 @@
             "format": "uuid"
           },
           "portalGroupSize": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "legalUploadDeliveryDisplayId": {
             "type": [
               "integer",
               "null"
@@ -10808,6 +10883,12 @@
                   "format": "uuid"
                 },
                 "portalGroupSize": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "legalUploadDeliveryDisplayId": {
                   "type": [
                     "integer",
                     "null"
@@ -12162,6 +12243,24 @@
                     "null"
                   ]
                 },
+                "dispatcherVerifiedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dispatcherVerifiedByUserEmail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "dispatcherVerifiedStale": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pendingDeletionAt": {
                   "type": [
                     "string",
@@ -13106,6 +13205,9 @@
                           "type": "integer"
                         },
                         "eligible": {
+                          "type": "integer"
+                        },
+                        "verified": {
                           "type": "integer"
                         }
                       },
@@ -14615,6 +14717,12 @@
                   "format": "uuid"
                 },
                 "portalGroupSize": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "legalUploadDeliveryDisplayId": {
                   "type": [
                     "integer",
                     "null"

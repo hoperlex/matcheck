@@ -459,6 +459,7 @@ export async function loadDeliveryGroupSummaries(
         // вместо ЭДО (0165), сюда не считается.
         hasEdo: drSql<boolean>`exists (select 1 from ${deliveryEdoMatches} left join source_documents sd_e on sd_e.id = ${deliveryEdoMatches.sourceDocumentId} where ${deliveryEdoMatches.deliveryId} = ${deliveries.id} and sd_e.legal_upload_delivery_id is null)`,
         dispatcherChecked: drSql<boolean>`${deliveries.dispatcherCheckedAt} is not null`,
+        dispatcherVerified: drSql<boolean>`${deliveries.dispatcherVerifiedAt} is not null`,
         // Гейт зрелости отметки «Диспетчер» — как у PATCH .../dispatcher-check.
         mature: drSql<boolean>`exists (select 1 from ${statuses} where ${statuses.id} = ${deliveries.statusId} and ${statuses.code} in ('filled', 'confirmed_mol'))`,
       })
@@ -479,6 +480,8 @@ export async function loadDeliveryGroupSummaries(
         ? {
             dispatcher: {
               checked: members.filter((row) => row.mature && row.dispatcherChecked).length,
+              // ② «Проверено» — у скольких участников группы.
+              verified: members.filter((row) => row.dispatcherVerified).length,
               eligible: members.filter((row) => row.mature).length,
             },
           }

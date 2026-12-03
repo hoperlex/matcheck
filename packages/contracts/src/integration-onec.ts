@@ -212,6 +212,99 @@ export const OnecDeliverySchema = z.object({
 });
 export type OnecDelivery = z.infer<typeof OnecDeliverySchema>;
 
+/**
+ * Версия 3 тела приёмки (ONEC_PAYLOAD_VERSION=3): в 1С уходит только то, что
+ * диспетчер отметил «② Проверено», и ровно в том виде, в каком отметил (снимок).
+ * Строки — из юридической УПД приёмки: УПД из ЭДО (Диадок/СБИС) или УПД,
+ * загруженной вручную вместо ЭДО. Факт со сканов из «Документов» не уходит.
+ */
+export const OnecUpdDocumentSchema = z.object({
+  /** Ключ документа 1С: edo:<строка реестра> | edo-import:<карточка> | manual:<документ>. */
+  key: z.string(),
+  matchId: z.string(),
+  /** diadoc | sbis | manual (загружена вручную вместо ЭДО). */
+  operator: z.string(),
+  number: z.string().nullable(),
+  date: z.string().nullable(),
+  correctionNumber: z.string().nullable(),
+  supplier: OnecPartySchema,
+  printedTotals: z.object({ totalSum: MoneyString.nullable(), vatSum: MoneyString.nullable() }),
+  /** Блок материалов приёмки (документ скана); null — УПД ко всей приёмке. */
+  sectionDocumentId: z.string().nullable(),
+  recipient: OnecRecipientSchema,
+  purpose: z.string().nullable(),
+  purposeLabel: z.string().nullable(),
+  contract: OnecContractSchema.nullable(),
+  /** xml — XML ЭДО; original — загруженный файл (PDF, скан, Excel, XML). */
+  file: z.object({
+    kind: z.enum(['xml', 'original']),
+    sha256: z.string().nullable(),
+    sizeBytes: z.number().int().nullable(),
+    /** GET с тем же Bearer-токеном; заполняется при выдаче, в снимке его нет. */
+    path: z.string().nullable().optional(),
+  }),
+  /**
+   * Одна УПД на несколько машин: строки уходят один раз — с приёмкой с
+   * наименьшим номером. У остальных `lines: []` и ссылка, где строки.
+   */
+  linesIn: z.object({ id: z.string(), displayId: z.number().int() }).nullable(),
+  lines: z.array(OnecLineSchema),
+  totals: OnecTotalsSchema,
+});
+export type OnecUpdDocument = z.infer<typeof OnecUpdDocumentSchema>;
+
+/** Тело версии 3 без полей состояния выгрузки — то, что хранит снимок проверки. */
+export const OnecVerifiedBodySchema = z.object({
+  bodyVersion: z.literal(3),
+  id: z.string(),
+  displayId: z.number().int(),
+  status: z.string(),
+  confirmedAt: z.string().nullable(),
+  arrivedAt: z.string().nullable(),
+  site: z.object({ code: z.string(), name: z.string(), fotSiteId: z.number().int().nullable() }),
+  purpose: z.string().nullable(),
+  purposeLabel: z.string().nullable(),
+  supplier: OnecPartySchema.nullable(),
+  recipient: OnecRecipientSchema,
+  contract: OnecContractSchema.nullable(),
+  documents: z.array(OnecUpdDocumentSchema),
+  /** Итоги по строкам этой приёмки (без документов, чьи строки в другой). */
+  totals: OnecTotalsSchema,
+});
+export type OnecVerifiedBody = z.infer<typeof OnecVerifiedBodySchema>;
+
+/**
+ * Приёмка в теле версии 3: снимок ② «Проверено» плюс живое состояние выгрузки.
+ * Непроверенная приёмка (по номеру, для отладки) — предпросмотр без строк XML
+ * реестра, `contentHash: null`; в очередь такие не попадают.
+ */
+export const OnecDeliveryV3Schema = OnecVerifiedBodySchema.extend({
+  snapshotAt: z.string(),
+  deletion: z.object({ pendingSince: z.string() }).nullable(),
+  operation: z.enum(['supply', 'transfer']),
+  dispatcher: z.object({
+    /** ① «УПД есть». */
+    updPresentAt: z.string().nullable(),
+    /** ② «Проверено»; null — не проверена. */
+    verifiedAt: z.string().nullable(),
+    verifiedBy: z.string().nullable(),
+    /** После ② поменялось то, что уходит в 1С: 1С ждёт повторной ②. */
+    stale: z.boolean(),
+  }),
+  /** Хеш снимка — подтверждать в ack; null — не проверена. */
+  contentHash: z.string().nullable(),
+  hashVersion: z.literal(3),
+  export: OnecExportStateSchema,
+});
+export type OnecDeliveryV3 = z.infer<typeof OnecDeliveryV3Schema>;
+
+export const OnecDeliveryV3BatchResponseSchema = z.object({
+  snapshotAt: z.string(),
+  items: z.array(OnecDeliveryV3Schema),
+  missing: z.array(z.object({ id: z.string(), state: z.enum(['deleted', 'not_found']) })),
+});
+export type OnecDeliveryV3BatchResponse = z.infer<typeof OnecDeliveryV3BatchResponseSchema>;
+
 export const OnecDeliveryBatchResponseSchema = z.object({
   snapshotAt: z.string(),
   items: z.array(OnecDeliverySchema),

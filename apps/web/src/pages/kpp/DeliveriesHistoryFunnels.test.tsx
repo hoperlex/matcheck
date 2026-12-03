@@ -210,10 +210,10 @@ describe('Принятые (приёмка): воронки в шапке', () =
     await renderHistory();
     const select = (await screen.findByText('Диспетчер: все')).closest('.ant-select')!;
     fireEvent.mouseDown(select.querySelector('.ant-select-selector')!);
-    fireEvent.click(await screen.findByTitle('Диспетчер не отметил'));
+    fireEvent.click(await screen.findByTitle('Диспетчер: проверено'));
 
-    await waitFor(() => expect(search).toContain('dispatcher=none'));
-    await expectListRequest({ dispatcherCheck: 'none' });
+    await waitFor(() => expect(search).toContain('dispatcher=verified'));
+    await expectListRequest({ dispatcherCheck: 'verified' });
   });
 
   it('«Вид: Ручной внос» из панели — ?entry в адресе и entry на сервер', async () => {

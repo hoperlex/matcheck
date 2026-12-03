@@ -46,6 +46,7 @@ vi.mock('../../src/domain/storage/s3.signer.js', async (importOriginal) => ({
 
 const { deliveryRoutes } = await import('../../src/routes/deliveries.js');
 const { syncRoutes } = await import('../../src/routes/sync.js');
+const { sourceDocumentRoutes } = await import('../../src/routes/source-documents.js');
 const { deleteObject } = await import('../../src/domain/storage/s3.signer.js');
 const { resolveEdoMatchFile } = await import('../../src/domain/edo/edo-match-file.js');
 const { loadDeliveryBundles } = await import('../../src/domain/onec/export-loader.js');
@@ -189,6 +190,7 @@ suite('УПД вручную вместо ЭДО (реальный PostgreSQL)',
     await app.register(multipart, { limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
     await app.register(deliveryRoutes);
     await app.register(syncRoutes);
+    await app.register(sourceDocumentRoutes);
     await app.ready();
 
     await sql`INSERT INTO sites (id, code, name) VALUES
@@ -301,6 +303,29 @@ suite('УПД вручную вместо ЭДО (реальный PostgreSQL)',
     expect(ready.state).toBe('ready');
     expect(ready.label).toMatchObject({ operator: 'manual', docNumber: `153-${RUN}` });
     expect(ready.items).toEqual([expect.objectContaining({ nameRaw: 'Газобетонный блок D500', qty: 12.5 })]);
+  });
+
+  it('«Документы»: номер приёмки у ручной УПД в списке и карточке; в «непринятых» её нет', async () => {
+    const [d] = await sql<{ display_id: number }[]>`SELECT display_id::int AS display_id FROM deliveries WHERE id = ${deliveryId}`;
+    const list = await app.inject({
+      method: 'GET',
+      url: `/api/v1/source-documents?siteIds=${siteId}&limit=200`,
+    });
+    expect(list.statusCode, list.body).toBe(200);
+    const rows = (list.json() as { items: { id: string; legalUploadDeliveryDisplayId?: number | null }[] }).items;
+    expect(rows.find((r) => r.id === pdfDocumentId)?.legalUploadDeliveryDisplayId).toBe(d!.display_id);
+    expect(rows.find((r) => r.id === strayScanId)?.legalUploadDeliveryDisplayId).toBeNull();
+    const detail = await app.inject({ method: 'GET', url: `/api/v1/source-documents/${pdfDocumentId}` });
+    expect(detail.statusCode, detail.body).toBe(200);
+    expect(detail.json()).toMatchObject({ legalUploadDeliveryDisplayId: d!.display_id });
+    const unaccepted = await app.inject({
+      method: 'GET',
+      url: `/api/v1/source-documents?siteIds=${siteId}&limit=200&unaccepted=true`,
+    });
+    expect(unaccepted.statusCode, unaccepted.body).toBe(200);
+    const ids = (unaccepted.json() as { items: { id: string }[] }).items.map((r) => r.id);
+    expect(ids).toContain(strayScanId);
+    expect(ids).not.toContain(pdfDocumentId);
   });
 
   it('не распознана — parse_failed с причиной, а не пустая УПД', async () => {
@@ -449,6 +474,34 @@ suite('УПД вручную вместо ЭДО (реальный PostgreSQL)',
     // Портал файл открывает.
     const forPortal = await resolveEdoMatchFile(db, deliveryId, pdfMatchId);
     expect(forPortal.kind).toBe('ok');
+  });
+
+  it('гонка: отвязка и «К другим приёмкам» одновременно — в архиве только УПД без привязок', async () => {
+    for (let round = 0; round < 10; round++) {
+      const up = await upload(
+        { filename: `race-${round}.pdf`, mime: 'application/pdf', content: pdf(`race-${RUN}-${round}`) },
+        {},
+      );
+      expect(up.statusCode).toBe(201);
+      const { matchId, documentId } = up.json() as { matchId: string; documentId: string };
+      await sql`UPDATE source_documents SET status = 'parsed', doc_number = ${`R${round}-${RUN}`} WHERE id = ${documentId}`;
+      const [unlink, share] = await Promise.all([
+        app.inject({ method: 'DELETE', url: `/api/v1/deliveries/${deliveryId}/edo-matches/${matchId}` }),
+        app.inject({
+          method: 'POST',
+          url: `/api/v1/deliveries/${neighbourId}/edo-matches`,
+          payload: { documentId, source: 'import' },
+        }),
+      ]);
+      expect(unlink.statusCode).toBe(200);
+      expect([200, 404]).toContain(share.statusCode);
+      const [doc] = await sql<{ status: string }[]>`SELECT status FROM source_documents WHERE id = ${documentId}`;
+      const links = await sql`SELECT 1 FROM delivery_edo_matches WHERE source_document_id = ${documentId}`;
+      // Инвариант: в архиве ⇔ привязок не осталось.
+      expect(doc!.status === 'archived').toBe(links.length === 0);
+      expect(share.statusCode === 200).toBe(links.length === 1);
+      await sql`DELETE FROM delivery_edo_matches WHERE source_document_id = ${documentId}`;
+    }
   });
 
   it('отвязка: пока УПД стоит в другой приёмке — жива, отвязана отовсюду — в архиве', async () => {

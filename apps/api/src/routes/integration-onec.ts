@@ -17,6 +17,8 @@ import {
   OnecDeliverySchema,
   OnecQueueQuerySchema,
   OnecQueueResponseSchema,
+  OnecDeliveryV3BatchResponseSchema,
+  OnecDeliveryV3Schema,
 } from '@matcheck/contracts';
 import { SCOPE_ONEC_ACK, SCOPE_ONEC_READ } from '../domain/auth/service-accounts.js';
 import { applyAcks } from '../domain/onec/ack.js';
@@ -24,6 +26,10 @@ import { runDetectionPass } from '../domain/onec/detection.js';
 import { readEdoXml } from '../domain/onec/edo-xml.js';
 import { deliveryIdByDisplayId, readDeliveries } from '../domain/onec/export-read.js';
 import { listQueue, parseExportSince, QueueCursorError } from '../domain/onec/queue.js';
+import { listQueueV3, readDeliveriesV3 } from '../domain/onec/v3.js';
+import { sql as drSql } from 'drizzle-orm';
+import { resolveEdoMatchFile } from '../domain/edo/edo-match-file.js';
+import { getObject } from '../domain/storage/s3.signer.js';
 import { clientIpOf } from '../lib/client-ip.js';
 import { loadEnv } from '../lib/env.js';
 import { asZod } from '../lib/fastify.js';
@@ -34,9 +40,14 @@ export type OnecRoutesOptions = {
   windowDays?: () => number;
   /** Чтение объекта S3 — для тестов отказа хранилища. */
   readObject?: (key: string, signal: AbortSignal) => Promise<Buffer>;
+  /** Версия тела (ONEC_PAYLOAD_VERSION); параметр для тестов. */
+  payloadVersion?: () => 2 | 3;
 };
 
 const BATCH_MAX = 50;
+/** Файл ручной УПД: загрузка ограничена 10 МБ (server.ts), с запасом. */
+const LEGAL_FILE_MAX_BYTES = 20 * 1024 * 1024;
+const LEGAL_FILE_READ_DEADLINE_MS = 15_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const principalKey = (req: FastifyRequest): string => req.serviceAccount?.id ?? clientIpOf(req);
@@ -48,6 +59,7 @@ export async function integrationOnecRoutes(
   const app = asZod(rawApp);
   const exportSince = opts.exportSince ?? (() => loadEnv().ONEC_EXPORT_SINCE);
   const windowDays = opts.windowDays ?? (() => loadEnv().ONEC_CHANGE_WINDOW_DAYS);
+  const payloadVersion = opts.payloadVersion ?? (() => loadEnv().ONEC_PAYLOAD_VERSION);
   const read = app.requireScope(SCOPE_ONEC_READ);
   const ack = app.requireScope(SCOPE_ONEC_ACK);
 
@@ -76,12 +88,14 @@ export async function integrationOnecRoutes(
       }
       // Проход поиска изменений — только на первой странице: следующие страницы
       // читают сохранённое состояние, иначе порядок плыл бы прямо под обходом.
+      const version = payloadVersion();
       if (!req.query.cursor) {
-        const pass = await runDetectionPass(app.db, { windowDays: windowDays() });
+        const pass = await runDetectionPass(app.db, { windowDays: windowDays(), payloadVersion: version });
         req.log.info({ onecDetection: pass, clientId: req.serviceAccount?.clientId }, 'onec detection pass');
       }
       try {
-        const page = await listQueue(app.db, {
+        // Версия 3 — только приёмки с ② «Проверено» диспетчером (domain/onec/v3.ts).
+        const page = await (version === 3 ? listQueueV3 : listQueue)(app.db, {
           since,
           limit: req.query.limit,
           cursor: req.query.cursor,
@@ -105,7 +119,10 @@ export async function integrationOnecRoutes(
       config: { rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: principalKey } },
       schema: {
         querystring: z.object({ ids: z.string().min(1).max(BATCH_MAX * 37) }),
-        response: { 200: OnecDeliveryBatchResponseSchema, 400: ErrorResponseSchema },
+        response: {
+          200: z.union([OnecDeliveryBatchResponseSchema, OnecDeliveryV3BatchResponseSchema]),
+          400: ErrorResponseSchema,
+        },
       },
     },
     async (req, reply) => {
@@ -119,13 +136,14 @@ export async function integrationOnecRoutes(
           message: `ids — от 1 до ${BATCH_MAX} uuid через запятую`,
         });
       }
-      return readDeliveries(app.db, ids);
+      return payloadVersion() === 3 ? readDeliveriesV3(app.db, ids) : readDeliveries(app.db, ids);
     },
   );
 
   // ── Одна приёмка ──
   const readOne = async (id: string) => {
-    const result = await readDeliveries(app.db, [id]);
+    const result =
+      payloadVersion() === 3 ? await readDeliveriesV3(app.db, [id]) : await readDeliveries(app.db, [id]);
     return { item: result.items[0] ?? null, state: result.missing[0]?.state ?? 'not_found' };
   };
 
@@ -136,7 +154,7 @@ export async function integrationOnecRoutes(
       config: { rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: principalKey } },
       schema: {
         params: z.object({ id: z.string().uuid() }),
-        response: { 200: OnecDeliverySchema, 404: ErrorResponseSchema },
+        response: { 200: z.union([OnecDeliverySchema, OnecDeliveryV3Schema]), 404: ErrorResponseSchema },
       },
     },
     async (req, reply) => {
@@ -153,7 +171,7 @@ export async function integrationOnecRoutes(
       config: { rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: principalKey } },
       schema: {
         params: z.object({ displayId: z.coerce.number().int().positive() }),
-        response: { 200: OnecDeliverySchema, 404: ErrorResponseSchema },
+        response: { 200: z.union([OnecDeliverySchema, OnecDeliveryV3Schema]), 404: ErrorResponseSchema },
       },
     },
     async (req, reply) => {
@@ -162,6 +180,58 @@ export async function integrationOnecRoutes(
       const { item, state } = await readOne(id);
       if (!item) return reply.code(404).send({ error: state });
       return item;
+    },
+  );
+
+  // ── Файл УПД, загруженной вручную вместо ЭДО (версия 3) ──
+  // Оригинал как загрузили: PDF, скан, фото, Excel или XML. Только юридические
+  // УПД, загруженные вручную (0165); УПД ЭДО — маршрутом XML ниже.
+  app.get(
+    '/api/v1/integration/1c/deliveries/:id/legal-upd/:matchId/file',
+    {
+      preHandler: [read],
+      config: { rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: principalKey } },
+      schema: {
+        params: z.object({ id: z.string().uuid(), matchId: z.string().uuid() }),
+        response: {
+          200: z.custom<Buffer>((value) => Buffer.isBuffer(value)),
+          404: ErrorResponseSchema,
+          413: ErrorResponseSchema,
+          503: ErrorResponseSchema,
+        },
+      },
+    },
+    async (req, reply) => {
+      const [legal] = [
+        ...(await app.db.execute(drSql`
+          select 1 as ok from delivery_edo_matches m
+            join source_documents sd on sd.id = m.source_document_id
+           where m.id = ${req.params.matchId} and m.delivery_id = ${req.params.id}
+             and sd.legal_upload_delivery_id is not null`)),
+      ];
+      if (!legal) return reply.code(404).send({ error: 'not_found' });
+      const resolved = await resolveEdoMatchFile(app.db, req.params.id, req.params.matchId);
+      if (resolved.kind !== 'ok') return reply.code(404).send({ error: resolved.kind });
+      const { file } = resolved;
+      // Файл держится в памяти целиком — размер до чтения; загрузка ограничена 10 МБ.
+      if (file.sizeBytes !== null && file.sizeBytes > LEGAL_FILE_MAX_BYTES) {
+        return reply.code(413).send({ error: 'too_large' });
+      }
+      let buffer: Buffer;
+      try {
+        const readFile = opts.readObject ?? ((key, signal) => getObject(key, { signal }));
+        buffer = await readFile(file.s3Key, AbortSignal.timeout(LEGAL_FILE_READ_DEADLINE_MS));
+      } catch {
+        reply.header('retry-after', '30');
+        return reply.code(503).send({ error: 'storage_failed', message: 'Хранилище недоступно, повторите позже' });
+      }
+      reply
+        .code(200)
+        .header('content-type', file.mimeType || 'application/octet-stream')
+        .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`)
+        .header('x-content-sha256', createHash('sha256').update(buffer).digest('hex'))
+        .header('x-content-type-options', 'nosniff');
+      return reply.send(buffer);
     },
   );
 
