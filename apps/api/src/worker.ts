@@ -151,6 +151,7 @@ import {
 } from './domain/edo/qty-scale.js';
 import { operationTrace } from './domain/sourceDocuments/operation-trace.js';
 import { verdictForDuplicate, type DuplicateVerdict } from './domain/edo/duplicate-verdict.js';
+import { isLegalUpload, legalUpdDeliveries } from './domain/edo/legal-upd.js';
 import { normalizeUpdNoPricingTotals } from './domain/edo/upd-no-pricing-normalize.js';
 import {
   getExcelVisionFallbackReasons,
@@ -278,6 +279,15 @@ async function notifySourceDocumentUpdated(sourceDocumentId: string): Promise<vo
     ...(doc?.siteId ? { siteId: doc.siteId } : {}),
     ts: new Date().toISOString(),
   });
+  // Юридическая УПД приёмки (0165): карточка приёмки ждёт строки — сообщаем ей.
+  for (const link of await legalUpdDeliveries(db, sourceDocumentId)) {
+    await publishSseEvent({
+      type: 'delivery_updated',
+      entityId: link.deliveryId,
+      siteId: link.siteId,
+      ts: new Date().toISOString(),
+    });
+  }
 }
 
 // 1, не 2: распознавание PDF временно раздувает память (PDF→PNG растры,
@@ -2203,7 +2213,11 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
   // partial_parse, пользователь может проверить распознанное и дополнить.
   const docDate = parsed.docDate ? new Date(parsed.docDate) : null;
   const confidence = parsed.confidence ?? 0;
-  const canDedup = confidence >= MIN_DEDUP_CONFIDENCE;
+  // УПД, загруженная диспетчером вместо УПД из ЭДО (0165), — юридическая УПД
+  // приёмки, а не новая загрузка: её скан той же УПД почти всегда уже лежит в
+  // «Документах», и проверка дублей пометила бы её копией (needs_resolution).
+  const legalUpload = await isLegalUpload(db, sourceDocumentId);
+  const canDedup = confidence >= MIN_DEDUP_CONFIDENCE && !legalUpload;
 
   // Сегменты ЭТОГО поколения не являются повторными загрузками друг для
   // друга. После разбора их строгие совпадения склеит tryFinalizeUpdAssembly;
@@ -2395,7 +2409,7 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
       // Уведомление НЕ здесь: документ ещё не сохранён. Общий путь пошлёт его
       // после транзакции, как для всех прочих документов.
     }
-  } else if (!canDedup && supplierDirectoryId && parsed.docNumber && docDate) {
+  } else if (!canDedup && !legalUpload && supplierDirectoryId && parsed.docNumber && docDate) {
     // Диагностика: distinguishable fields есть, но confidence низкая.
     // Логируем для аудита частоты срабатывания confidence-guard'а.
     log.warn(

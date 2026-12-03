@@ -465,6 +465,15 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
       expandableBy: UNSCOPED,
     }),
   ],
+  // «Загрузить УПД» в окне «+ ЭДО»: УПД вручную, когда её нет в ЭДО. Итог —
+  // та же связь, что у привязки из реестра, поэтому и право то же.
+  [
+    'POST /api/v1/deliveries/:id/legal-upd',
+    st('operations.deliveries', 'edit', {
+      capability: 'operations.edit.link_source',
+      expandableBy: UNSCOPED,
+    }),
+  ],
   [
     'DELETE /api/v1/deliveries/:id/edo-matches/:matchId',
     st('operations.deliveries', 'edit', {

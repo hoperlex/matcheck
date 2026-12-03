@@ -42,6 +42,30 @@ describe('edoSummaryView', () => {
     expect(plain(edoListHint(base, FACT))).toContain('Факт приёмки: без НДС 156 335,40');
   });
 
+  it('все УПД загружены вручную вместо ЭДО — «УПД вручную», а не «ЭДО»', () => {
+    const doc = (operator: string) => ({
+      matchId: '00000000-0000-4000-8000-000000000001',
+      source: 'import' as const,
+      documentId: '00000000-0000-4000-8000-000000000002',
+      operator,
+      docNumber: '153',
+      docDate: '2026-12-02',
+      totalSum: 1597698,
+      vatSum: null,
+      sectionDocumentId: null,
+      pairedSourceDocumentId: null,
+      pairedBy: null,
+      deliveryCount: 1,
+      replacesFact: true,
+    });
+    const manual: EdoSummary = { ...base, documents: [doc('manual')] };
+    expect(edoListSourceLabel(manual)).toBe('УПД вручную');
+    const mixed: EdoSummary = { ...manual, list: { ...manual.list, source: 'mixed' } };
+    expect(edoListSourceLabel(mixed)).toBe('УПД вручную + факт');
+    // Хоть одна УПД из ЭДО — подпись «ЭДО».
+    expect(edoListSourceLabel({ ...base, documents: [doc('manual'), doc('sbis')] })).toBe('ЭДО');
+  });
+
   it('УПД не заменила факт (нет НДС) — список на факте', () => {
     const fact: EdoSummary = { ...base, list: { ...base.list, source: 'fact', edoMissing: 1 } };
     expect(listSums(fact, FACT)).toEqual(FACT);

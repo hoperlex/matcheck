@@ -1333,6 +1333,15 @@ export const sourceDocuments = pgTable(
     bundleId: uuid('bundle_id').references((): AnyPgColumn => sourceBundles.id, {
       onDelete: 'set null',
     }),
+    // УПД, загруженная диспетчером в карточке приёмки вместо УПД из ЭДО (0165):
+    // приёмка, куда её загрузили. Такой документ — юридическая УПД приёмки,
+    // а не обычный скан: связан с приёмкой через delivery_edo_matches, не уходит
+    // на планшет, не привязывается через «Привязать УПД» и не проверяется на
+    // дубликаты. NULL — обычный документ.
+    legalUploadDeliveryId: uuid('legal_upload_delivery_id').references(
+      (): AnyPgColumn => deliveries.id,
+      { onDelete: 'set null' },
+    ),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -1381,6 +1390,9 @@ export const sourceDocuments = pgTable(
     index('source_documents_bundle_idx')
       .on(t.bundleId)
       .where(sql`${t.bundleId} is not null`),
+    index('source_documents_legal_upload_idx')
+      .on(t.legalUploadDeliveryId)
+      .where(sql`${t.legalUploadDeliveryId} is not null`),
     // Готовность УПД к приёмке стережёт код (domain/edo/upd-outcome.ts), а не
     // база: там же проверяется полнота списка позиций, которую CHECK выразить
     // не может. Базе остаётся единственный реквизит, без которого документ не

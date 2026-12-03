@@ -455,7 +455,9 @@ export async function loadDeliveryGroupSummaries(
         groupId: deliveryGroupMembers.groupId,
         deliveryId: deliveries.id,
         displayId: deliveries.displayId,
-        hasEdo: drSql<boolean>`exists (select 1 from ${deliveryEdoMatches} where ${deliveryEdoMatches.deliveryId} = ${deliveries.id})`,
+        // «УПД из ЭДО: у X из Y» — только ЭДО/СБИС; УПД, загруженная вручную
+        // вместо ЭДО (0165), сюда не считается.
+        hasEdo: drSql<boolean>`exists (select 1 from ${deliveryEdoMatches} left join source_documents sd_e on sd_e.id = ${deliveryEdoMatches.sourceDocumentId} where ${deliveryEdoMatches.deliveryId} = ${deliveries.id} and sd_e.legal_upload_delivery_id is null)`,
         dispatcherChecked: drSql<boolean>`${deliveries.dispatcherCheckedAt} is not null`,
         // Гейт зрелости отметки «Диспетчер» — как у PATCH .../dispatcher-check.
         mature: drSql<boolean>`exists (select 1 from ${statuses} where ${statuses.id} = ${deliveries.statusId} and ${statuses.code} in ('filled', 'confirmed_mol'))`,

@@ -47,6 +47,8 @@ suite('признак «УПД из ЭДО/СБИС» (реальный PostgreS
     edoSbisWithPaper: randomUUID(),
     paperOnly: randomUUID(),
     plain: randomUUID(),
+    // УПД, загруженная вручную вместо ЭДО (0165): не «из ЭДО», свой признак.
+    manual: randomUUID(),
   };
   const ALL = Object.values(d).sort();
   const WITH_EDO = [d.edoCopy, d.edoDiadoc, d.edoSbisWithPaper].sort();
@@ -116,6 +118,14 @@ suite('признак «УПД из ЭДО/СБИС» (реальный PostgreS
       (${d.edoDiadoc}, ${diadocExportId}),
       (${d.edoSbisWithPaper}, ${sbisExportId})`;
 
+    const manualId = randomUUID();
+    docIds.push(manualId);
+    await sql`INSERT INTO source_documents
+        (id, kind, direction, status, origin, site_id, doc_number, legal_upload_delivery_id)
+      VALUES (${manualId}, 'upd', 'inbound', 'parsed', 'manual_pdf', ${siteId}, ${`РУЧ-${RUN}`}, ${d.manual})`;
+    await sql`INSERT INTO delivery_edo_matches (delivery_id, source_document_id)
+      VALUES (${d.manual}, ${manualId})`;
+
     await linkPaper(d.edoSbisWithPaper, `БУМ-1-${RUN}`);
     await linkPaper(d.paperOnly, `БУМ-2-${RUN}`);
   });
@@ -165,6 +175,16 @@ suite('признак «УПД из ЭДО/СБИС» (реальный PostgreS
     expect(await listIds({})).toEqual(ALL);
     expect(await listIds({ features: 'edo' })).toEqual(WITH_EDO);
     expect(await exportCount({ features: 'edo' })).toBe(WITH_EDO.length);
+  });
+
+  it('УПД вручную вместо ЭДО — не «из ЭДО», а свой признак; выгрузка — то же', async () => {
+    currentUser = as('manager', managerId);
+    expect(await listIds({ features: 'edo' })).not.toContain(d.manual);
+    expect(await listIds({ features: 'legal_manual' })).toEqual([d.manual]);
+    expect(await exportCount({ features: 'legal_manual' })).toBe(1);
+    // Без права на привязки ЭДО параметр игнорируется, как у «edo».
+    currentUser = as('monitor');
+    expect(await listIds({ features: 'legal_manual' })).toEqual(ALL);
   });
 
   it('с другими признаками — И', async () => {

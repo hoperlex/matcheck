@@ -3,7 +3,7 @@ import { Popconfirm, Tooltip } from 'antd';
 import { CloseOutlined, ShareAltOutlined } from '@ant-design/icons';
 import { HeaderChip, HeaderChipAction } from '../../shared/ui/HeaderChip';
 import { formatIsoDayRu } from '../../shared/utils/formatRu';
-import { edoOperatorLabel } from '../shared/edoOperator';
+import { edoOperatorLabel, isManualUpd } from '../shared/edoOperator';
 import { EdoCompareDrawer, type ComparePhoto } from './EdoCompareDrawer';
 
 /** УПД из ЭДО, привязанная к приёмке (`GET /deliveries/:id/edo-matches`). */
@@ -97,7 +97,11 @@ export function LinkedEdoChips({
         <HeaderChip
           key={document.id}
           color="green"
-          label={`ЭДО${document.operator ? ` · ${edoOperatorLabel(document.operator)}` : ''}`}
+          label={
+            isManualUpd(document.operator)
+              ? 'УПД вручную'
+              : `ЭДО${document.operator ? ` · ${edoOperatorLabel(document.operator)}` : ''}`
+          }
           value={
             <>
               {document.docNumber ?? 'без номера'}
@@ -133,7 +137,9 @@ export function LinkedEdoChips({
                 title={
                   document.alsoInCount > 0
                     ? `Отвязать от этой приёмки? В ${deliveryNumbersText(document.alsoIn, document.alsoInCount)} УПД останется.`
-                    : 'Убрать связь с УПД из ЭДО?'
+                    : isManualUpd(document.operator)
+                      ? 'Убрать УПД, загруженную вручную? Файл уйдёт в архив'
+                      : 'Убрать связь с УПД из ЭДО?'
                 }
                 onConfirm={() => onUnlink(document)}
                 okText="Убрать"

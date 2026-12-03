@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { desc, eq, getTableColumns, gte, or, sql as drSql } from 'drizzle-orm';
+import { desc, eq, getTableColumns, gte, isNull, or, sql as drSql } from 'drizzle-orm';
 import { z } from 'zod';
 import { asZod } from '../lib/fastify.js';
 import {
@@ -302,6 +302,10 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
       const sdWhereParts = [
         gte(sourceDocuments.updatedAt, effectiveSince),
         eq(sourceDocuments.isTechnical, false),
+        // УПД, загруженная диспетчером вместо ЭДО (0165), — юридическая УПД уже
+        // принятой приёмки. На планшете она встала бы в «Ожидаемые» как
+        // непринятая, и по ней приняли бы вторую машину.
+        isNull(sourceDocuments.legalUploadDeliveryId),
         // Документы-заглушки (файл принят, распознать не удалось: тип не
         // определён, накладная не читается, сертификат, технический сбой)
         // существуют только ради того, чтобы файл не исчез из виду у менеджера.

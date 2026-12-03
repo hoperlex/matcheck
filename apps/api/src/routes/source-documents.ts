@@ -273,7 +273,7 @@ function mimeByFilename(filename: string): string {
   return 'application/octet-stream';
 }
 
-function detectUpdFileFormat(mime: string, filename: string): UpdFileFormat | null {
+export function detectUpdFileFormat(mime: string, filename: string): UpdFileFormat | null {
   const m = (mime ?? '').toLowerCase();
   const f = (filename ?? '').toLowerCase();
   if (m.includes('pdf') || f.endsWith('.pdf')) {

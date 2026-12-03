@@ -96,6 +96,7 @@ import { DispatcherCheckControl } from '../../shared/ui/DispatcherCheckControl';
 import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { DeliveriesHistory } from './DeliveriesHistory';
 import { SourceDocumentOriginalModal } from '../shared/SourceDocumentOriginalModal';
+import { isManualUpd } from '../shared/edoOperator';
 import { DeliverySourceLinkHistory } from './DeliverySourceLinkHistory';
 import { ExpectedUpds } from './ExpectedUpds';
 import { PhotoGallery, type GalleryPhoto } from './PhotoGallery';
@@ -2915,6 +2916,13 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
           }
           deliveryPhotos={loadedDelivery?.photos ?? []}
           section={linkEdoSection}
+          onLegalUpdUploaded={() => {
+            setLinkEdoOpen(false);
+            setLinkEdoError(null);
+            void queryClient.invalidateQueries({ queryKey: ['delivery-edo-matches', deliveryId] });
+            void queryClient.invalidateQueries({ queryKey: ['deliveries', deliveryId] });
+            void queryClient.invalidateQueries({ queryKey: ['deliveries'] });
+          }}
           onCancel={() => {
             if (!linkEdo.isPending) setLinkEdoOpen(false);
           }}
@@ -3107,7 +3115,11 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
             const doc = section.document;
             const entries = sectionEdoEntries(doc);
             if (!doc || entries.length === 0) return defaultLabel;
-            return `Материалы · ${sourceKindLabel(doc.kind)} № ${doc.docNumber ?? 'без номера'} · ЭДО${edoCountLabel(entries)}`;
+            // УПД, загруженная вручную вместо ЭДО, — «вручную»; хоть одна из ЭДО — «ЭДО».
+            const source = entries.every((entry) => isManualUpd(entry.match.operator))
+              ? 'вручную'
+              : 'ЭДО';
+            return `Материалы · ${sourceKindLabel(doc.kind)} № ${doc.docNumber ?? 'без номера'} · ${source}${edoCountLabel(entries)}`;
           }}
           renderSectionBody={(section, table) => {
             const doc = section.document;
@@ -3230,7 +3242,9 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
             extra={(match) => {
               if (!loadedDelivery.recipientsPerDocument) return null;
               if (!edoDocuments.some((x) => x.matchId === match.id)) return null;
-              const label = `УПД № ${match.docNumber ?? 'без номера'} из ЭДО`;
+              const label = isManualUpd(match.operator)
+                ? `УПД № ${match.docNumber ?? 'без номера'} (вручную)`
+                : `УПД № ${match.docNumber ?? 'без номера'} из ЭДО`;
               return (
                 <>
                   <DocumentRecipientChips

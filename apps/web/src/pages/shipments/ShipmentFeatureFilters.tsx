@@ -29,8 +29,10 @@ export type ShipmentPurpose = (typeof PURPOSE_VALUES)[number];
 //   edo     — только у приёмки: привязана УПД из Диадока или СБИС
 //             (delivery_edo_matches). У отгрузок таких привязок нет, поэтому
 //             общий набор FEATURE_VALUES её не содержит.
+//   legal_manual — только у приёмки: УПД загружена вручную вместо ЭДО
+//             («Загрузить УПД» в окне «+ ЭДО»). В «edo» такие не входят.
 export const FEATURE_VALUES = ['assets', 'waybill', 'upd', 'transit', 'doc_attention'] as const;
-export const DELIVERY_FEATURE_VALUES = [...FEATURE_VALUES, 'edo'] as const;
+export const DELIVERY_FEATURE_VALUES = [...FEATURE_VALUES, 'edo', 'legal_manual'] as const;
 export type OperationFeature = (typeof DELIVERY_FEATURE_VALUES)[number];
 // Обратно-совместимое имя для существующих импортов в ShipmentsHistory.
 export type ShipmentFeature = OperationFeature;
@@ -44,6 +46,7 @@ const FEATURE_LABELS: Record<OperationFeature, string> = {
   // сошлась. Название обещает ровно то, что фильтр отбирает.
   doc_attention: 'Требует проверки',
   edo: 'УПД из ЭДО/СБИС',
+  legal_manual: 'УПД вручную',
 };
 
 export interface ShipmentFeatureFiltersValue {

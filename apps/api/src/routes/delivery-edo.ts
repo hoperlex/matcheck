@@ -41,6 +41,7 @@ import { getObject, presign } from '../domain/storage/s3.signer.js';
 import { createBoundedLimiter, LimiterBusyError } from '../lib/bounded-limiter.js';
 import { publishEvent } from './events.js';
 import { resolveEdoMatchFile } from '../domain/edo/edo-match-file.js';
+import { registerDeliveryLegalUpdRoutes } from './delivery-legal-upd.js';
 
 const FoundBySchema = z.enum(['number', 'inn', 'name', 'date', 'search']);
 
@@ -214,7 +215,7 @@ const LinkedEdoDocumentSchema = z.object({
   id: z.string().uuid(),
   documentId: z.string().uuid(),
   source: z.enum(['import', 'export']),
-  /** Оператор ЭДО: 'diadoc' | 'sbis'. */
+  /** Оператор ЭДО: 'diadoc' | 'sbis'; 'manual' — УПД загружена вручную (0165). */
   operator: z.string(),
   docNumber: z.string().nullable(),
   docDate: z.string().nullable(),
@@ -245,7 +246,8 @@ const LinkedEdoItemsSchema = z.object({
     docDate: z.string().nullable(),
     correctionNumber: z.string().nullable(),
   }),
-  state: z.enum(['ready', 'incomplete', 'storage_failed', 'parse_failed', 'too_large']),
+  // processing — УПД, загруженная вручную, ещё распознаётся (строк пока нет).
+  state: z.enum(['ready', 'incomplete', 'storage_failed', 'parse_failed', 'too_large', 'processing']),
   totals: z
     .object({ totalSum: nullableNumber, totalExVat: nullableNumber, vatSum: nullableNumber })
     .nullable(),
@@ -416,6 +418,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           totalSum: sourceDocuments.totalSum,
           linkedAt: deliveryEdoMatches.linkedAt,
           sectionDocumentId: deliveryEdoMatches.sectionDocumentId,
+          legalUpload: drSql<boolean>`${sourceDocuments.legalUploadDeliveryId} is not null`,
         })
         .from(deliveryEdoMatches)
         .innerJoin(sourceDocuments, eq(deliveryEdoMatches.sourceDocumentId, sourceDocuments.id))
@@ -444,10 +447,10 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
         .innerJoin(edoAccounts, eq(edoAccounts.id, edoExportDocuments.edoAccountId))
         .where(eq(deliveryEdoMatches.deliveryId, delivery.id));
       const linked = [
-        ...rows.map((row: (typeof rows)[number]) => ({
+        ...rows.map(({ legalUpload, ...row }: (typeof rows)[number]) => ({
           ...row,
           source: 'import' as const,
-          operator: 'diadoc',
+          operator: legalUpload ? 'manual' : 'diadoc',
         })),
         ...exportedRows.map((row: (typeof exportedRows)[number]) => ({
           ...row,
@@ -577,17 +580,32 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           docDate: sourceDocuments.docDate,
           totalSum: sourceDocuments.totalSum,
           vatSum: sourceDocuments.vatSum,
+          status: sourceDocuments.status,
+          legalUploadDeliveryId: sourceDocuments.legalUploadDeliveryId,
         })
         .from(sourceDocuments)
         .where(eq(sourceDocuments.id, match.sourceDocumentId))
         .limit(1);
       if (!card) return reply.code(404).send({ error: 'not_found' });
-      const result = await readImportedItems(app.db, match.sourceDocumentId, card);
+      const legal = card.legalUploadDeliveryId !== null;
+      // УПД, загруженная вручную (0165): пока распознаётся — строк нет; не
+      // распозналась — так и говорим, а не показываем пустую УПД.
+      const result =
+        legal && (card.status === 'queued' || card.status === 'processing')
+          ? { state: 'processing' as const, totals: null, reasons: [], items: [] }
+          : legal && card.status === 'parse_failed'
+            ? {
+                state: 'parse_failed' as const,
+                totals: null,
+                reasons: ['УПД не распознана — загрузите файл получше'],
+                items: [],
+              }
+            : await readImportedItems(app.db, match.sourceDocumentId, card);
       return {
         matchId: match.id,
         source: 'import' as const,
         label: {
-          operator: 'diadoc',
+          operator: legal ? 'manual' : 'diadoc',
           docNumber: card.docNumber,
           docDate: card.docDate?.toISOString().slice(0, 10) ?? null,
           correctionNumber: null,
@@ -930,6 +948,21 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           )
           .returning({ id: deliveryEdoMatches.sourceDocumentId });
         if (!removed) return { status: 'not_found' as const };
+        // УПД, загруженная вручную (0165), без других привязок никому не нужна:
+        // в архив, чтобы не висела в «Документах» живой. Общая (через «К другим
+        // приёмкам») остаётся, пока привязана хоть к одной приёмке.
+        if (removed.id) {
+          await tx
+            .update(sourceDocuments)
+            .set({ status: 'archived', updatedAt: new Date() })
+            .where(
+              and(
+                eq(sourceDocuments.id, removed.id),
+                isNotNull(sourceDocuments.legalUploadDeliveryId),
+                drSql`not exists (select 1 from delivery_edo_matches m where m.source_document_id = ${removed.id})`,
+              ),
+            );
+        }
         return { status: 'ok' as const, siteId: delivery.siteId };
       });
       if (result.status === 'not_found') return reply.code(404).send({ error: 'not_found' });
@@ -1256,4 +1289,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
       })),
     };
   }
+
+  // «Загрузить УПД» в окне «+ ЭДО» — УПД вручную, когда её нет в ЭДО.
+  registerDeliveryLegalUpdRoutes(rawApp);
 }

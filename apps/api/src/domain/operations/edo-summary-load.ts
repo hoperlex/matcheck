@@ -41,7 +41,7 @@ export async function loadEdoSummaryInputs(
       sectionDocumentId: deliveryEdoMatches.sectionDocumentId,
       operator: drSql<
         string | null
-      >`case when ${deliveryEdoMatches.exportDocumentId} is not null then ${edoAccounts.provider} else 'diadoc' end`,
+      >`case when ${deliveryEdoMatches.exportDocumentId} is not null then ${edoAccounts.provider} when ${sourceDocuments.legalUploadDeliveryId} is not null then 'manual' else 'diadoc' end`,
       docNumber: drSql<
         string | null
       >`coalesce(${edoExportDocuments.documentNumber}, ${sourceDocuments.docNumber})`,

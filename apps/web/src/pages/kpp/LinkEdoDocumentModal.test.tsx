@@ -653,3 +653,16 @@ describe('учётки реестра без замечаний', () => {
     expect(screen.queryByText(/Диадок_СУ10/)).toBeNull();
   });
 });
+
+describe('LinkEdoDocumentModal: «Загрузить УПД»', () => {
+  it('кнопка рядом с «Фото приёмки» — только когда окно ждёт загрузку', async () => {
+    show({ onLegalUpdUploaded: vi.fn() });
+    await screen.findByText('EXP-1');
+    expect(screen.getByRole('button', { name: /Загрузить УПД/ })).toBeTruthy();
+    cleanup();
+    // Групповая привязка (BulkEdoLinkFlow) колбэк не передаёт — кнопки нет.
+    show();
+    await screen.findByText('EXP-1');
+    expect(screen.queryByRole('button', { name: /Загрузить УПД/ })).toBeNull();
+  });
+});

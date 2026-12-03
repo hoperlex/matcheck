@@ -383,7 +383,10 @@ export async function loadDeliveryBundles(
            order by sda.created_at desc
            limit 1
         ) att on true
-       where m.delivery_id = any(${ids})`,
+       where m.delivery_id = any(${ids})
+         -- УПД, загруженная вручную вместо ЭДО (0165), в тело версии 2 не входит:
+         -- контракт 1С знает только ЭДО (Диадок/СБИС) и их XML.
+         and (isd.id is null or isd.legal_upload_delivery_id is null)`,
   );
 
   const units = await rows<{ code: string; okei_code: string }>(

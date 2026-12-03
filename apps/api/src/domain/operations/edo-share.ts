@@ -132,9 +132,17 @@ export async function lockLinkableEdoDocument(
           eq(sourceDocuments.id, ref.id),
           eq(sourceDocuments.kind, 'upd'),
           eq(sourceDocuments.direction, 'inbound'),
-          eq(sourceDocuments.origin, 'edo_diadoc'),
-          eq(sourceDocuments.status, 'parsed'),
           eq(sourceDocuments.isTechnical, false),
+          or(
+            and(eq(sourceDocuments.origin, 'edo_diadoc'), eq(sourceDocuments.status, 'parsed')),
+            // УПД, загруженная вручную вместо ЭДО (0165), — к другим приёмкам
+            // через «К другим приёмкам», когда одна бумажная УПД на несколько
+            // машин. Обычный скан из «Документов» сюда не попадает.
+            and(
+              isNotNull(sourceDocuments.legalUploadDeliveryId),
+              inArray(sourceDocuments.status, ['parsed', 'needs_resolution']),
+            ),
+          ),
         ),
       )
       .for('update')
@@ -199,7 +207,16 @@ async function loadHeader(db: Db, ref: EdoDocRef): Promise<EdoHeader | null> {
     .from(sourceDocuments)
     .leftJoin(directory, eq(sourceDocuments.supplierDirectoryId, directory.id))
     .leftJoin(supplier, eq(sourceDocuments.supplierId, supplier.id))
-    .where(and(eq(sourceDocuments.id, ref.id), eq(sourceDocuments.origin, 'edo_diadoc')))
+    .where(
+      and(
+        eq(sourceDocuments.id, ref.id),
+        // Карточка Диадока или УПД, загруженная вручную вместо ЭДО (0165).
+        or(
+          eq(sourceDocuments.origin, 'edo_diadoc'),
+          isNotNull(sourceDocuments.legalUploadDeliveryId),
+        ),
+      ),
+    )
     .limit(1);
   if (!row) return null;
   return { ...row, docDate: isoDate(row.docDate), sellerInns: [] };

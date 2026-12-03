@@ -599,6 +599,19 @@ suite('группы приёмок (реальный PostgreSQL)', { timeout: 24
         withDispatcher: false,
       });
       expect(withEdo.get(d1!)).toMatchObject({ edoLinkedCount: 2 });
+      // УПД, загруженная вручную вместо ЭДО (0165), в «УПД из ЭДО» не считается.
+      const manualId = randomUUID();
+      await sql`INSERT INTO source_documents
+                  (id, kind, direction, status, origin, site_id, doc_number, legal_upload_delivery_id)
+                VALUES (${manualId}, 'upd', 'inbound', 'parsed', 'manual_pdf', ${siteA}, 'РУЧ-1', ${d3!})`;
+      await sql`INSERT INTO delivery_edo_matches (delivery_id, source_document_id) VALUES (${d3!}, ${manualId})`;
+      const withManual = await loadDeliveryGroupSummaries(db, [d1!], {
+        withEdo: true,
+        withDispatcher: false,
+      });
+      expect(withManual.get(d1!)).toMatchObject({ edoLinkedCount: 2 });
+      await sql`DELETE FROM delivery_edo_matches WHERE source_document_id = ${manualId}`;
+      await sql`DELETE FROM source_documents WHERE id = ${manualId}`;
       const without = await loadDeliveryGroupSummaries(db, [d1!], {
         withEdo: false,
         withDispatcher: false,

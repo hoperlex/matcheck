@@ -22,7 +22,7 @@ export async function readEdoXml(
   matchId: string,
   opts: { maxBytes?: number; read?: (key: string, signal: AbortSignal) => Promise<Buffer> } = {},
 ): Promise<EdoXmlResult> {
-  const resolved = await resolveEdoMatchFile(db, deliveryId, matchId);
+  const resolved = await resolveEdoMatchFile(db, deliveryId, matchId, { edoOnly: true });
   if (resolved.kind !== 'ok') return { kind: resolved.kind };
   const { file } = resolved;
   const maxBytes = opts.maxBytes ?? loadEnv().EDO_XML_MAX_BYTES;

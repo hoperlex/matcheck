@@ -22,6 +22,7 @@ import { edoOperatorGenitive, edoOperatorLabel } from '../shared/edoOperator';
 import { EdoCompareDrawer, type ComparePhoto } from './EdoCompareDrawer';
 import { candidateKey, possibleTwins } from './edoPossibleTwins';
 import { deliveryNumbersText } from './LinkedEdoChips';
+import { UploadLegalUpdButton } from './UploadLegalUpdButton';
 
 type FoundBy = 'number' | 'inn' | 'name' | 'date' | 'search';
 
@@ -301,6 +302,7 @@ export function LinkEdoDocumentModal({
   deliveryPhotos,
   section = null,
   headerExtra = null,
+  onLegalUpdUploaded,
   onCancel,
   onPick,
 }: {
@@ -316,6 +318,11 @@ export function LinkEdoDocumentModal({
   section?: EdoSection | null;
   /** Строка над окном — например, выбор приёмки-эталона в групповой привязке. */
   headerExtra?: ReactNode;
+  /**
+   * Есть — в окне кнопка «Загрузить УПД» (УПД вручную, когда её нет в ЭДО), и
+   * это вызывается после загрузки. Нет — кнопки нет (групповая привязка).
+   */
+  onLegalUpdUploaded?: () => void;
   onCancel: () => void;
   onPick: (candidate: Candidate) => void;
 }) {
@@ -616,9 +623,18 @@ export function LinkEdoDocumentModal({
                 ? ` Самая поздняя полученная УПД в реестре — ${formatDateTimeRu(diagnostics.registryReceivedUntil)}; полнота загрузки не подтверждена.`
                 : ''}
           </Typography.Text>
-          <Button onClick={() => openCompare(null)} disabled={uploadedPhotos === 0}>
-            Фото приёмки ({uploadedPhotos})
-          </Button>
+          <Space size={8} wrap={false}>
+            {deliveryId && onLegalUpdUploaded && (
+              <UploadLegalUpdButton
+                deliveryId={deliveryId}
+                section={section}
+                onUploaded={onLegalUpdUploaded}
+              />
+            )}
+            <Button onClick={() => openCompare(null)} disabled={uploadedPhotos === 0}>
+              Фото приёмки ({uploadedPhotos})
+            </Button>
+          </Space>
         </div>
         {error && <Alert type="error" message={error} showIcon />}
         {candidates.isError && (

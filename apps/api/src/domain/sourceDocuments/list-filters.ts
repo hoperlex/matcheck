@@ -149,6 +149,9 @@ export async function buildSourceDocumentFilters(
     // «Ожидаемые» — очередь на приёмку. Заглушке ручного разбора там не место:
     // документа по ней не будет, а висеть в ожидании она может вечно.
     conditions.push(notStubDocumentSql());
+    // УПД, загруженная диспетчером вместо ЭДО (0165), уже стоит в своей
+    // приёмке (как УПД ЭДО) — принимать по ней нечего.
+    conditions.push(drSql`${sourceDocuments.legalUploadDeliveryId} is null`);
   }
 
   const contractorDirIds = parseUuidCsv(contractorIds);

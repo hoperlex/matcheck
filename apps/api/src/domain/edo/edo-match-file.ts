@@ -14,6 +14,7 @@ import {
   deliveryEdoMatches,
   edoExportDocuments,
   sourceDocumentAttachments,
+  sourceDocuments,
 } from '../../db/schema.js';
 
 export type EdoMatchFile = {
@@ -34,16 +35,24 @@ export async function resolveEdoMatchFile(
   db: Db,
   deliveryId: string,
   matchId: string,
+  /**
+   * edoOnly — только УПД из ЭДО: УПД, загруженная вручную (0165), считается
+   * ненайденной. Так читает канал 1С версии 2, который знает лишь XML ЭДО.
+   */
+  opts: { edoOnly?: boolean } = {},
 ): Promise<EdoMatchFileResult> {
   const [match] = await db
     .select({
       sourceDocumentId: deliveryEdoMatches.sourceDocumentId,
       exportDocumentId: deliveryEdoMatches.exportDocumentId,
+      legalUploadDeliveryId: sourceDocuments.legalUploadDeliveryId,
     })
     .from(deliveryEdoMatches)
+    .leftJoin(sourceDocuments, eq(sourceDocuments.id, deliveryEdoMatches.sourceDocumentId))
     .where(and(eq(deliveryEdoMatches.id, matchId), eq(deliveryEdoMatches.deliveryId, deliveryId)))
     .limit(1);
   if (!match) return { kind: 'not_found' };
+  if (opts.edoOnly && match.legalUploadDeliveryId) return { kind: 'not_found' };
 
   if (match.exportDocumentId) {
     const [record] = await db

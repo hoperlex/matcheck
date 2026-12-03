@@ -126,6 +126,46 @@ function renderBody(props: Partial<ComponentProps<typeof DeliveryEdoSectionBody>
 
 afterEach(cleanup);
 
+describe('DeliveryEdoSectionBody: УПД, загруженная вручную вместо ЭДО', () => {
+  const manualMatch: Entry['match'] = { ...match, id: 'm-153', source: 'import', operator: 'manual', docNumber: '153' };
+  const manualLabel = { operator: 'manual', docNumber: '153', docDate: '2026-12-02', correctionNumber: null };
+
+  it('подпись — «загруженной вручную», не «из ЭДО»; оригинал — «Открыть файл»', () => {
+    renderBody({
+      entries: [entry({ match: manualMatch, data: { ...readyData, source: 'import', label: manualLabel } })],
+    });
+    expect(screen.getByText('По УПД, загруженной вручную, № 153 от 02.12.2026')).toBeTruthy();
+    expect(screen.queryByText(/из ЭДО/)).toBeNull();
+  });
+
+  it('распознаётся — «Распознаём УПД», факт под рукой', () => {
+    renderBody({
+      entries: [
+        entry({
+          match: manualMatch,
+          data: { ...failedData('processing'), source: 'import', label: manualLabel },
+        }),
+      ],
+    });
+    expect(screen.getByText(/Распознаём УПД/)).toBeTruthy();
+    expect(screen.getByText('Факт приёмки — распознано со скана (1)')).toBeTruthy();
+  });
+
+  it('не распозналась — совет загрузить заново и кнопка «Открыть файл»', () => {
+    const { onOpenXml } = renderBody({
+      entries: [
+        entry({
+          match: manualMatch,
+          data: { ...failedData('parse_failed'), source: 'import', label: manualLabel },
+        }),
+      ],
+    });
+    expect(screen.getByText('УПД не распозналась')).toBeTruthy();
+    fireEvent.click(screen.getByText('Открыть файл'));
+    expect(onOpenXml).toHaveBeenCalledWith(manualMatch);
+  });
+});
+
 describe('DeliveryEdoSectionBody', () => {
   it('строки ЭДО сверху: подпись с оператором и исправлением, метка услуги, нет количества — «—»', () => {
     renderBody();

@@ -17,7 +17,7 @@ import { OperationDocumentValidationAlert } from '../shared/OperationDocumentVal
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { sourceKindLabel } from '../../shared/utils/sourceKindLabel';
 import { DocumentRecipientChips } from './DocumentRecipientChips';
-import { edoOperatorLabel } from '../shared/edoOperator';
+import { edoOperatorLabel, isManualUpd } from '../shared/edoOperator';
 import {
   edoHeaderSumHint,
   edoScanMismatch,
@@ -400,7 +400,9 @@ export function DeliveryViewModal({
                   // УПД нет (они в блоке «без документа»), поэтому строка-заголовок.
                   ...(d.edoDocuments ?? []).map((edo) => ({
                     key: `edo:${edo.matchId}`,
-                    label: `Материалы · УПД № ${edo.docNumber ?? 'без номера'} из ЭДО · ${edoOperatorLabel(edo.operator)}`,
+                    label: isManualUpd(edo.operator)
+                      ? `Материалы · УПД № ${edo.docNumber ?? 'без номера'} · вручную`
+                      : `Материалы · УПД № ${edo.docNumber ?? 'без номера'} из ЭДО · ${edoOperatorLabel(edo.operator)}`,
                     collapsible: 'disabled' as const,
                     showArrow: false,
                     extra: (

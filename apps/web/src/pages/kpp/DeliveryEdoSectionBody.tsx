@@ -3,7 +3,7 @@ import { Alert, Button, Collapse, Space, Spin, Tag, Typography } from 'antd';
 import { useAutoOpenKeys } from '../../shared/hooks/useAutoOpenKeys';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { formatDateRu, formatMoneyRu } from '../../shared/utils/formatRu';
-import { edoOperatorLabel } from '../shared/edoOperator';
+import { edoOperatorLabel, isManualUpd } from '../shared/edoOperator';
 import { EdoCompareDrawer, type ComparePhoto } from './EdoCompareDrawer';
 import { deliveryNumbersText, type LinkedEdoDocument } from './LinkedEdoChips';
 import {
@@ -145,7 +145,9 @@ function documentTitle(entry: EdoItemsEntry): string {
   const date = label?.docDate ?? entry.match.docDate;
   const correction = label?.correctionNumber;
   return [
-    `По УПД из ЭДО · ${edoOperatorLabel(operator)} № ${number ?? 'без номера'}`,
+    isManualUpd(operator)
+      ? `По УПД, загруженной вручную, № ${number ?? 'без номера'}`
+      : `По УПД из ЭДО · ${edoOperatorLabel(operator)} № ${number ?? 'без номера'}`,
     date ? ` от ${formatDateRu(date)}` : '',
     correction ? ` · исправление № ${correction}` : '',
   ].join('');
@@ -161,9 +163,11 @@ export type EdoFileActions = {
 /** Одна УПД из ЭДО: заголовок и строки — или то, почему строк нет. */
 function EdoDocumentLines({ entry, actions }: { entry: EdoItemsEntry; actions: EdoFileActions }) {
   const { match, data } = entry;
+  const manual = isManualUpd(data?.label.operator ?? match.operator);
+  // У УПД, загруженной вручную, оригинал — загруженный файл (PDF, скан, Excel).
   const xmlButton = (
     <Button size="small" onClick={() => actions.onOpenXml(match)}>
-      Открыть XML
+      {manual ? 'Открыть файл' : 'Открыть XML'}
     </Button>
   );
   let body: ReactNode;
@@ -186,6 +190,25 @@ function EdoDocumentLines({ entry, actions }: { entry: EdoItemsEntry; actions: E
             Повторить
           </Button>
         }
+      />
+    );
+  } else if (data?.state === 'processing') {
+    body = (
+      <Space>
+        <Spin size="small" />
+        <Typography.Text type="secondary">
+          Распознаём УПД — строки появятся сами, обычно в течение минуты
+        </Typography.Text>
+      </Space>
+    );
+  } else if (data?.state === 'parse_failed' && manual) {
+    body = (
+      <Alert
+        type="warning"
+        showIcon
+        message="УПД не распозналась"
+        description="Отвяжите её и загрузите файл получше — PDF или чёткий скан. Факт приёмки ниже доступен как обычно."
+        action={xmlButton}
       />
     );
   } else if (data?.state === 'parse_failed') {
@@ -502,7 +525,9 @@ export function DeliveryEdoOnlyBlocks({
           const extraContent = extra?.(entry.match);
           return {
             key: entry.match.id,
-            label: `Материалы · УПД № ${number ?? 'без номера'} из ЭДО · ${edoOperatorLabel(operator)}${edoCountLabel([entry])}`,
+            label: isManualUpd(operator)
+              ? `Материалы · УПД № ${number ?? 'без номера'} · вручную${edoCountLabel([entry])}`
+              : `Материалы · УПД № ${number ?? 'без номера'} из ЭДО · ${edoOperatorLabel(operator)}${edoCountLabel([entry])}`,
             // Клик по чипам не должен сворачивать блок — как у блоков скана
             // (OperationItemsSections): всплывающие окна живут в портале, но их
             // события всё равно всплывают сюда.

@@ -8,7 +8,9 @@ export type EdoItemsState =
   | 'incomplete'
   | 'storage_failed'
   | 'parse_failed'
-  | 'too_large';
+  | 'too_large'
+  /** УПД, загруженная вручную вместо ЭДО, ещё распознаётся — строк пока нет. */
+  | 'processing';
 
 /** Строка УПД из ЭДО. null у числа — «неизвестно», не ноль. */
 export type EdoItem = {
@@ -59,6 +61,9 @@ export type EdoItemsEntry = {
   refetch: () => void;
 };
 
+/** Как часто переспрашивать строки УПД, которая ещё распознаётся. */
+export const PROCESSING_POLL_MS = 4000;
+
 export const edoItemsQueryKey = (deliveryId: string | null, matchId: string) =>
   ['delivery-edo-items', deliveryId, matchId] as const;
 
@@ -86,6 +91,10 @@ export function useDeliveryEdoItems(
       staleTime: Infinity,
       retry: false,
       refetchOnWindowFocus: false,
+      // УПД, загруженная вручную, распознаётся в фоне (обычно до минуты): пока
+      // так — переспрашиваем, строки встанут сами. Готовую УПД не трогаем.
+      refetchInterval: (query: { state: { data?: EdoItemsResponse } }) =>
+        query.state.data?.state === 'processing' ? PROCESSING_POLL_MS : false,
     })),
   });
   const byMatch = new Map<string, EdoItemsEntry>();

@@ -253,7 +253,15 @@ function parseCsv(s: string | undefined): string[] {
     .filter(Boolean);
 }
 
-const KNOWN_FEATURES = new Set(['transit', 'assets', 'upd', 'waybill', 'doc_attention', 'edo']);
+const KNOWN_FEATURES = new Set([
+  'transit',
+  'assets',
+  'upd',
+  'waybill',
+  'doc_attention',
+  'edo',
+  'legal_manual',
+]);
 
 // Маппинг directory-id (customer_counterparties / suppliers) в operational
 // counterparty.id через совпадение нормализованного ИНН. Повторяет логику
@@ -324,6 +332,7 @@ async function assertSourcesAvailableForDelivery(
       id: sourceDocuments.id,
       siteId: sourceDocuments.siteId,
       isTechnical: sourceDocuments.isTechnical,
+      legalUploadDeliveryId: sourceDocuments.legalUploadDeliveryId,
     })
     .from(sourceDocuments)
     .where(inArray(sourceDocuments.id, sourceDocumentIds))
@@ -332,7 +341,14 @@ async function assertSourcesAvailableForDelivery(
   // вложений на время разбора и промежуточные документы сборки логических
   // УПД: снаружи их не существует, а до публикации такой документ — половина
   // поставки, позиции которой ещё меняются.
-  if (rows.some((r: { isTechnical: boolean }) => r.isTechnical)) {
+  // УПД, загруженная диспетчером вместо ЭДО (0165), — тоже не документ
+  // приёмки: она связана с приёмкой как УПД ЭДО и на планшет не уходит.
+  if (
+    rows.some(
+      (r: { isTechnical: boolean; legalUploadDeliveryId: string | null }) =>
+        r.isTechnical || r.legalUploadDeliveryId !== null,
+    )
+  ) {
     throw new TechnicalSourceDocumentError();
   }
   if (operationSiteId) {
@@ -515,7 +531,7 @@ async function loadFreeEdoDocuments(
       matchId: deliveryEdoMatches.id,
       operator: drSql<
         string | null
-      >`case when ${deliveryEdoMatches.exportDocumentId} is not null then ${edoAccounts.provider} else 'diadoc' end`,
+      >`case when ${deliveryEdoMatches.exportDocumentId} is not null then ${edoAccounts.provider} when ${sourceDocuments.legalUploadDeliveryId} is not null then 'manual' else 'diadoc' end`,
       docNumber: drSql<
         string | null
       >`coalesce(${edoExportDocuments.documentNumber}, ${sourceDocuments.docNumber})`,
@@ -1231,12 +1247,15 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
     //   upd     → EXISTS source_document.kind='upd'
     //   waybill → EXISTS source_document.kind IN ('transport_waybill','os2_transfer')
     //   edo     → EXISTS delivery_edo_matches (УПД из Диадока или СБИС)
+    //   legal_manual → EXISTS delivery_edo_matches на УПД, загруженную вручную
+    //             вместо ЭДО (0165). В «edo» такие не входят: там только ЭДО.
     //
-    // edo — только тем, кому привязки ЭДО видны в карточке (та же возможность,
-    // что у GET …/edo-matches). Веб без неё пункт не показывает; без проверки
-    // здесь чужая ссылка с ?feature=edo сужала бы список без видимого фильтра.
+    // edo и legal_manual — только тем, кому привязки ЭДО видны в карточке (та
+    // же возможность, что у GET …/edo-matches). Веб без неё пункт не
+    // показывает; без проверки здесь чужая ссылка с ?feature=edo сужала бы
+    // список без видимого фильтра.
     const edoAllowed =
-      featureCodes.includes('edo') &&
+      (featureCodes.includes('edo') || featureCodes.includes('legal_manual')) &&
       (await roleHasCapability(app, user?.role, 'operations.edit.link_source'));
     for (const f of featureCodes) {
       if (f === 'transit') {
@@ -1282,7 +1301,17 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         // равноправны: CHECK держит ровно один документ в строке привязки.
         if (edoAllowed) {
           filters.push(drSql`EXISTS (
-          SELECT 1 FROM delivery_edo_matches dem_f WHERE dem_f.delivery_id = ${deliveries.id}
+          SELECT 1 FROM delivery_edo_matches dem_f
+          LEFT JOIN source_documents sd_f ON sd_f.id = dem_f.source_document_id
+          WHERE dem_f.delivery_id = ${deliveries.id} AND sd_f.legal_upload_delivery_id IS NULL
+        )`);
+        }
+      } else if (f === 'legal_manual') {
+        if (edoAllowed) {
+          filters.push(drSql`EXISTS (
+          SELECT 1 FROM delivery_edo_matches dem_m
+          JOIN source_documents sd_m ON sd_m.id = dem_m.source_document_id
+          WHERE dem_m.delivery_id = ${deliveries.id} AND sd_m.legal_upload_delivery_id IS NOT NULL
         )`);
         }
       } else if (f === 'waybill') {
@@ -2809,6 +2838,20 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           [...scanDocs.values()].flat().map((doc) => [doc.id, doc.docNumber]),
         );
         const SOURCE_LABELS = { edo: 'ЭДО', mixed: 'ЭДО + факт', fact: 'факт' } as const;
+        // Итог только по УПД, загруженным вручную вместо ЭДО (0165), — не «ЭДО».
+        const MANUAL_SOURCE_LABELS = {
+          edo: 'УПД вручную',
+          mixed: 'УПД вручную + факт',
+          fact: 'факт',
+        } as const;
+        const sourceLabel = (
+          summary: NonNullable<ReturnType<typeof computeEdoSummary>> | undefined,
+        ) => {
+          const source = summary?.list.source ?? 'fact';
+          const onlyManual =
+            !!summary?.documents.length && summary.documents.every((doc) => doc.operator === 'manual');
+          return (onlyManual ? MANUAL_SOURCE_LABELS : SOURCE_LABELS)[source];
+        };
         const OPERATOR_LABELS: Record<string, string> = { sbis: 'СБИС', diadoc: 'Диадок' };
 
         const ExcelJS = (await import('exceljs')).default;
@@ -2935,7 +2978,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             price: null,
             vatSum: edoSummary ? edoSummary.list.vat : docVatSum,
             sum: edoSummary ? edoSummary.list.exVat : docSum,
-            source: SOURCE_LABELS[edoSummary?.list.source ?? 'fact'],
+            source: sourceLabel(edoSummary),
           });
           docRow.font = { bold: true };
           docRow.getCell('vatSum').numFmt = MONEY_FMT;
@@ -3021,7 +3064,9 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
               (freeEdoSettings.get(d.id) ?? []).map((edo) => [edo.matchId, edo]),
             );
             const edoLabel = (doc: (typeof edoSummary.documents)[number]) =>
-              `ЭДО (${OPERATOR_LABELS[doc.operator] ?? doc.operator}) № ${doc.docNumber ?? 'без номера'}`;
+              doc.operator === 'manual'
+                ? `УПД вручную № ${doc.docNumber ?? 'без номера'}`
+                : `ЭДО (${OPERATOR_LABELS[doc.operator] ?? doc.operator}) № ${doc.docNumber ?? 'без номера'}`;
             for (const line of planExportLines(edoSummary, items, edoLines)) {
               if (line.kind === 'fact') {
                 writeFactRow(line.item, line.note ? `факт: ${line.note}` : 'факт');
@@ -3403,7 +3448,14 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         });
       }
       const [src] = await app.db
-        .select({ id: sourceDocuments.id, origin: sourceDocuments.origin })
+        .select({
+          id: sourceDocuments.id,
+          origin: sourceDocuments.origin,
+          legalUploadDisplayId: drSql<
+            number | null
+          >`(select ld.display_id from deliveries ld where ld.id = ${sourceDocuments.legalUploadDeliveryId})`,
+          legalUpload: drSql<boolean>`${sourceDocuments.legalUploadDeliveryId} is not null`,
+        })
         .from(sourceDocuments)
         .where(
           and(
@@ -3419,6 +3471,16 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         return reply.code(404).send({
           error: 'source_document_not_found',
           message: 'УПД не найдена',
+        });
+      }
+      // УПД, загруженная диспетчером вместо ЭДО (0165), — юридическая УПД
+      // приёмки, а не её документ: позиции не копируются, связь — через «+ ЭДО».
+      if (src.legalUpload) {
+        return reply.code(409).send({
+          error: 'legal_upd',
+          message: src.legalUploadDisplayId
+            ? `Это УПД, загруженная вместо ЭДО в приёмку № ${src.legalUploadDisplayId}. Привяжите её через «+ ЭДО» → «К другим приёмкам»`
+            : 'Это УПД, загруженная вместо ЭДО. Привяжите её через «+ ЭДО»',
         });
       }
 

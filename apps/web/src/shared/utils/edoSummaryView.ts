@@ -90,8 +90,13 @@ export function edoScanMismatch(summary: EdoSummary): { text: string; hint: stri
 /** Метка источника у сумм списка; null — сумма по факту, как раньше. */
 export function edoListSourceLabel(summary: EdoSummary | undefined): string | null {
   if (!summary) return null;
-  if (summary.list.source === 'edo') return 'ЭДО';
-  if (summary.list.source === 'mixed') return 'ЭДО + факт';
+  // Все УПД — загруженные вручную вместо ЭДО (оператор `manual`): не «ЭДО».
+  const base =
+    summary.documents.length > 0 && summary.documents.every((doc) => doc.operator === 'manual')
+      ? 'УПД вручную'
+      : 'ЭДО';
+  if (summary.list.source === 'edo') return base;
+  if (summary.list.source === 'mixed') return `${base} + факт`;
   return null;
 }
 
