@@ -2006,6 +2006,8 @@ export const sortCategories = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+    // Только миграция 0167. В коде приложения не читать и не писать.
+    externalUid: uuid('external_uid'),
   },
   (t) => [
     unique('sort_categories_code_uq').on(t.code),

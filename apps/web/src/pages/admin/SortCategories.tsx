@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Button, Card, Space, Tag, Typography, message } from 'antd';
+import { Button, Card, Space, Switch, Tag, Typography, message } from 'antd';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { SortCategory } from '@matcheck/contracts';
 import {
@@ -15,9 +15,11 @@ import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { SortCategoryEditModal, type SortCategoryModalMode } from './SortCategoryEditModal';
 
 /**
- * Администрирование → Категории сортировки: справочник «категория →
+ * Администрирование → Категории материалов: справочник «категория →
  * подкатегория» для сортировки строк таблиц, распознанных RD. Два уровня,
- * удаления нет — запись можно только отключить.
+ * удаления нет — запись можно только отключить. Отключённые скрыты, пока не
+ * включён переключатель «Показывать отключённые»; в шапке — число действующих
+ * вариантов (листьев: категории без подкатегорий и включённые подкатегории).
  *
  * Только администратор: страница в NEVER_GRANTABLE, маршруты — под authorize('admin').
  */
@@ -26,13 +28,24 @@ export default function SortCategories() {
   const [modal, setModal] = useState<SortCategoryModalMode | null>(null);
   /** Свёрнутые категории; по умолчанию раскрыты все, и новая тоже. */
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  /** По умолчанию отключённые скрыты: в справочнике их большинство. */
+  const [showDisabled, setShowDisabled] = useState(false);
 
   const list = useQuery({ queryKey: SORT_CATEGORIES_KEY, queryFn: fetchSortCategories });
   const items = useMemo(() => list.data ?? [], [list.data]);
   const tree = useMemo(() => buildSortCategoryTree(items), [items]);
+  const visibleTree = useMemo(() => (showDisabled ? tree : hideDisabled(tree)), [tree, showDisabled]);
   const expandedKeys = useMemo(
-    () => tree.filter((r) => r.children && !collapsed.has(r.id)).map((r) => r.id),
-    [tree, collapsed],
+    () => visibleTree.filter((r) => r.children && !collapsed.has(r.id)).map((r) => r.id),
+    [visibleTree, collapsed],
+  );
+  /** Действующий вариант: категория без подкатегорий или подкатегория, которая сама включена и действует. */
+  const activeLeaves = useMemo(
+    () =>
+      items.filter(
+        (c) => c.effectiveActive && (c.parentId !== null || !items.some((s) => s.parentId === c.id)),
+      ).length,
+    [items],
   );
 
   const toggle = useMutation({
@@ -107,18 +120,31 @@ export default function SortCategories() {
   return (
     <StickyPageHeader
       header={
-        <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Typography.Title level={3} style={{ margin: 0 }}>
-            Категории сортировки
-          </Typography.Title>
-          <Button type="primary" onClick={() => setModal({ kind: 'create-category' })}>
-            Добавить категорию
-          </Button>
+        <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
+          <Space size={16} wrap>
+            <Typography.Title level={3} style={{ margin: 0 }}>
+              Категории материалов
+            </Typography.Title>
+            <Typography.Text type="secondary">Действующих вариантов: {activeLeaves}</Typography.Text>
+          </Space>
+          <Space size={16} wrap>
+            <Space size={8}>
+              <Switch
+                aria-label="Показывать отключённые"
+                checked={showDisabled}
+                onChange={setShowDisabled}
+              />
+              <Typography.Text>Показывать отключённые</Typography.Text>
+            </Space>
+            <Button type="primary" onClick={() => setModal({ kind: 'create-category' })}>
+              Добавить категорию
+            </Button>
+          </Space>
         </Space>
       }
     >
       <ResponsiveTable<SortCategoryRow>
-        items={tree}
+        items={visibleTree}
         loading={list.isLoading}
         rowKey="id"
         emptyText="Категорий пока нет"
@@ -182,4 +208,17 @@ export default function SortCategories() {
       )}
     </StickyPageHeader>
   );
+}
+
+/**
+ * Скрывает отключённые записи вместе с отключённой категорией: её подкатегории
+ * в таком режиме не видны, даже если сами включены.
+ */
+function hideDisabled(rows: readonly SortCategoryRow[]): SortCategoryRow[] {
+  return rows
+    .filter((r) => r.isActive)
+    .map((r) => {
+      const kids = (r.children ?? []).filter((c) => c.isActive);
+      return { ...r, children: kids.length > 0 ? kids : undefined };
+    });
 }

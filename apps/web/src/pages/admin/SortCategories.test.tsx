@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * «Администрирование → Категории сортировки».
+ * «Администрирование → Категории материалов».
  *
  * Дерево: категории раскрыты в подкатегории; подкатегория выключенной категории
  * несёт серый тег «выключена вместе с категорией». Окно создания подкатегории
@@ -110,11 +110,15 @@ function renderPage() {
 }
 
 const rowOf = (text: string) => screen.getByText(text).closest<HTMLElement>('tr')!;
+/** Переключатель «Показывать отключённые»: по умолчанию выключен. */
+const showDisabled = () =>
+  fireEvent.click(screen.getByRole('switch', { name: 'Показывать отключённые' }));
 
 describe('дерево', () => {
   it('категории и подкатегории — в одной таблице, подкатегории раскрыты; колонки по брифу', async () => {
     renderPage();
     await screen.findByText('Сталь');
+    showDisabled();
     for (const t of ['Сталь', 'Арматура', 'Дерево', 'Доска'])
       expect(screen.getByText(t)).toBeTruthy();
     const head = document.querySelector('.ant-table-thead')!;
@@ -132,6 +136,8 @@ describe('дерево', () => {
 
   it('подкатегория выключенной категории — серый тег «выключена вместе с категорией»', async () => {
     renderPage();
+    await screen.findByText('Сталь');
+    showDisabled();
     await screen.findByText('Доска');
     expect(within(rowOf('Доска')).getByText('выключена вместе с категорией')).toBeTruthy();
     expect(within(rowOf('Дерево')).getByText('Отключена')).toBeTruthy();
@@ -142,6 +148,7 @@ describe('дерево', () => {
   it('кнопки: у категории есть «Добавить подкатегорию», у подкатегории нет; включить/отключить по состоянию', async () => {
     renderPage();
     await screen.findByText('Сталь');
+    showDisabled();
     expect(
       within(rowOf('Сталь')).getByRole('button', { name: 'Добавить подкатегорию' }),
     ).toBeTruthy();
@@ -155,6 +162,7 @@ describe('дерево', () => {
   it('«Отключить» и «Включить» шлют isActive', async () => {
     renderPage();
     await screen.findByText('Сталь');
+    showDisabled();
     fireEvent.click(within(rowOf('Сталь')).getByRole('button', { name: 'Отключить' }));
     await waitFor(() =>
       expect(apiPatch).toHaveBeenCalledWith(`/admin/sort-categories/${STEEL.id}`, {
@@ -167,6 +175,35 @@ describe('дерево', () => {
         isActive: true,
       }),
     );
+  });
+});
+
+describe('отключённые и шапка', () => {
+  it('по умолчанию отключённые скрыты (вместе с выключенной категорией); переключатель их показывает', async () => {
+    renderPage();
+    await screen.findByText('Сталь');
+    expect(screen.queryByText('Дерево')).toBeNull();
+    expect(screen.queryByText('Доска')).toBeNull();
+    expect(screen.getByText('Стекло')).toBeTruthy();
+    showDisabled();
+    expect(await screen.findByText('Дерево')).toBeTruthy();
+    expect(screen.getByText('Доска')).toBeTruthy();
+  });
+
+  it('заголовок «Категории материалов» и число действующих вариантов: арматура и стекло', async () => {
+    renderPage();
+    await screen.findByText('Сталь');
+    expect(screen.getByText('Категории материалов')).toBeTruthy();
+    expect(screen.queryByText('Категории сортировки')).toBeNull();
+    // Сталь — с подкатегорией, не вариант; Дерево выключено; Доска выключена вместе с ним.
+    expect(screen.getByText('Действующих вариантов: 2')).toBeTruthy();
+  });
+
+  it('колонки с UID в таблице нет', async () => {
+    renderPage();
+    await screen.findByText('Сталь');
+    expect(screen.queryByText(/uid/i)).toBeNull();
+    expect(screen.queryByText(/external/i)).toBeNull();
   });
 });
 

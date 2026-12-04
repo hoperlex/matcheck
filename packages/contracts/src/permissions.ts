@@ -416,7 +416,7 @@ export const PAGE_CATALOG: PageCatalogEntry[] = [
   {
     id: 'admin.sort_categories',
     group: 'admin',
-    label: 'Категории сортировки',
+    label: 'Категории материалов',
     actions: CRUD,
     base: adminOnly,
   },

@@ -113,7 +113,7 @@ export function RdSortingPanel({ rows, onBack }: RdSortingPanelProps) {
             type="warning"
             showIcon
             message="Нет действующих категорий: заполните справочник"
-            description="Администрирование → Категории сортировки."
+            description="Администрирование → Категории материалов."
           />
         ) : (
           <CategoryTree categories={categories} />
