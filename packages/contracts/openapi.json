@@ -1585,6 +1585,7 @@
                               "price_is_pack_price",
                               "consignee_copy_unverified",
                               "duplicate_unconfirmed",
+                              "total_equals_last_row",
                               "dropped_pages_not_parsed",
                               "sibling_number_gap",
                               "page_doc_number_unaccounted",
@@ -1926,6 +1927,9 @@
             ]
           },
           "docAttention": {
+            "type": "boolean"
+          },
+          "edoRowsMore": {
             "type": "boolean"
           },
           "deliveryGroup": {
@@ -3289,6 +3293,7 @@
                                     "price_is_pack_price",
                                     "consignee_copy_unverified",
                                     "duplicate_unconfirmed",
+                                    "total_equals_last_row",
                                     "dropped_pages_not_parsed",
                                     "sibling_number_gap",
                                     "page_doc_number_unaccounted",
@@ -3630,6 +3635,9 @@
                   ]
                 },
                 "docAttention": {
+                  "type": "boolean"
+                },
+                "edoRowsMore": {
                   "type": "boolean"
                 },
                 "deliveryGroup": {
@@ -4751,6 +4759,7 @@
                                   "price_is_pack_price",
                                   "consignee_copy_unverified",
                                   "duplicate_unconfirmed",
+                                  "total_equals_last_row",
                                   "dropped_pages_not_parsed",
                                   "sibling_number_gap",
                                   "page_doc_number_unaccounted",
@@ -5092,6 +5101,9 @@
                 ]
               },
               "docAttention": {
+                "type": "boolean"
+              },
+              "edoRowsMore": {
                 "type": "boolean"
               },
               "deliveryGroup": {
@@ -6159,6 +6171,7 @@
                               "price_is_pack_price",
                               "consignee_copy_unverified",
                               "duplicate_unconfirmed",
+                              "total_equals_last_row",
                               "dropped_pages_not_parsed",
                               "sibling_number_gap",
                               "page_doc_number_unaccounted",
@@ -7327,6 +7340,7 @@
                                     "price_is_pack_price",
                                     "consignee_copy_unverified",
                                     "duplicate_unconfirmed",
+                                    "total_equals_last_row",
                                     "dropped_pages_not_parsed",
                                     "sibling_number_gap",
                                     "page_doc_number_unaccounted",
@@ -8239,6 +8253,7 @@
                                   "price_is_pack_price",
                                   "consignee_copy_unverified",
                                   "duplicate_unconfirmed",
+                                  "total_equals_last_row",
                                   "dropped_pages_not_parsed",
                                   "sibling_number_gap",
                                   "page_doc_number_unaccounted",
@@ -8722,6 +8737,98 @@
               "null"
             ]
           },
+          "buyerNameRead": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "consigneeNameRead": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "buyerPartyMatch": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "by_inn",
+                  "by_name",
+                  "name_inn_conflict",
+                  "inn_suggestion",
+                  "manual",
+                  "none"
+                ]
+              },
+              "suggestedInn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "suggestedName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "innOwnerName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "consigneePartyMatch": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "by_inn",
+                  "by_name",
+                  "name_inn_conflict",
+                  "inn_suggestion",
+                  "manual",
+                  "none"
+                ]
+              },
+              "suggestedInn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "suggestedName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "innOwnerName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
           "supplierInnCheck": {
             "type": [
               "object",
@@ -9046,6 +9153,7 @@
                         "price_is_pack_price",
                         "consignee_copy_unverified",
                         "duplicate_unconfirmed",
+                        "total_equals_last_row",
                         "dropped_pages_not_parsed",
                         "sibling_number_gap",
                         "page_doc_number_unaccounted",
@@ -9378,6 +9486,98 @@
               "null"
             ]
           },
+          "buyerNameRead": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "consigneeNameRead": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "buyerPartyMatch": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "by_inn",
+                  "by_name",
+                  "name_inn_conflict",
+                  "inn_suggestion",
+                  "manual",
+                  "none"
+                ]
+              },
+              "suggestedInn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "suggestedName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "innOwnerName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "consigneePartyMatch": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "by_inn",
+                  "by_name",
+                  "name_inn_conflict",
+                  "inn_suggestion",
+                  "manual",
+                  "none"
+                ]
+              },
+              "suggestedInn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "suggestedName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "innOwnerName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
           "supplierInnCheck": {
             "type": [
               "object",
@@ -9702,6 +9902,7 @@
                         "price_is_pack_price",
                         "consignee_copy_unverified",
                         "duplicate_unconfirmed",
+                        "total_equals_last_row",
                         "dropped_pages_not_parsed",
                         "sibling_number_gap",
                         "page_doc_number_unaccounted",
@@ -10467,6 +10668,98 @@
                     "null"
                   ]
                 },
+                "buyerNameRead": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "consigneeNameRead": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "buyerPartyMatch": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": [
+                        "by_inn",
+                        "by_name",
+                        "name_inn_conflict",
+                        "inn_suggestion",
+                        "manual",
+                        "none"
+                      ]
+                    },
+                    "suggestedInn": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "suggestedName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "innOwnerName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ]
+                },
+                "consigneePartyMatch": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": [
+                        "by_inn",
+                        "by_name",
+                        "name_inn_conflict",
+                        "inn_suggestion",
+                        "manual",
+                        "none"
+                      ]
+                    },
+                    "suggestedInn": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "suggestedName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "innOwnerName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ]
+                },
                 "supplierInnCheck": {
                   "type": [
                     "object",
@@ -10791,6 +11084,7 @@
                               "price_is_pack_price",
                               "consignee_copy_unverified",
                               "duplicate_unconfirmed",
+                              "total_equals_last_row",
                               "dropped_pages_not_parsed",
                               "sibling_number_gap",
                               "page_doc_number_unaccounted",
@@ -12819,6 +13113,7 @@
                                     "price_is_pack_price",
                                     "consignee_copy_unverified",
                                     "duplicate_unconfirmed",
+                                    "total_equals_last_row",
                                     "dropped_pages_not_parsed",
                                     "sibling_number_gap",
                                     "page_doc_number_unaccounted",
@@ -13160,6 +13455,9 @@
                   ]
                 },
                 "docAttention": {
+                  "type": "boolean"
+                },
+                "edoRowsMore": {
                   "type": "boolean"
                 },
                 "deliveryGroup": {
@@ -14004,6 +14302,7 @@
                                     "price_is_pack_price",
                                     "consignee_copy_unverified",
                                     "duplicate_unconfirmed",
+                                    "total_equals_last_row",
                                     "dropped_pages_not_parsed",
                                     "sibling_number_gap",
                                     "page_doc_number_unaccounted",
@@ -14299,6 +14598,98 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "buyerNameRead": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "consigneeNameRead": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "buyerPartyMatch": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": [
+                        "by_inn",
+                        "by_name",
+                        "name_inn_conflict",
+                        "inn_suggestion",
+                        "manual",
+                        "none"
+                      ]
+                    },
+                    "suggestedInn": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "suggestedName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "innOwnerName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ]
+                },
+                "consigneePartyMatch": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": [
+                        "by_inn",
+                        "by_name",
+                        "name_inn_conflict",
+                        "inn_suggestion",
+                        "manual",
+                        "none"
+                      ]
+                    },
+                    "suggestedInn": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "suggestedName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "innOwnerName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "mode"
                   ]
                 },
                 "supplierInnCheck": {
@@ -14625,6 +15016,7 @@
                               "price_is_pack_price",
                               "consignee_copy_unverified",
                               "duplicate_unconfirmed",
+                              "total_equals_last_row",
                               "dropped_pages_not_parsed",
                               "sibling_number_gap",
                               "page_doc_number_unaccounted",
