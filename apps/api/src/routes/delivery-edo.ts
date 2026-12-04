@@ -4,7 +4,11 @@ import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { asZod } from '../lib/fastify.js';
 import { dropEdoMatchContract } from '../domain/supplier-contracts/delivery-contract.js';
-import { EdoBatchDeliveryGroupSchema, ErrorResponseSchema } from '@matcheck/contracts';
+import {
+  EdoBatchDeliveryGroupSchema,
+  ErrorResponseSchema,
+  ReconciliationSourcesSchema,
+} from '@matcheck/contracts';
 import type { Db } from '../db/client.js';
 import {
   counterparties,
@@ -14,8 +18,17 @@ import {
   edoExportDocuments,
   sourceDocumentItems,
   sourceDocuments,
+  statuses,
   suppliers,
 } from '../db/schema.js';
+import { roleHasCapability } from '../lib/permissions/capabilities.js';
+import {
+  deliveryVisibleToContractor,
+  resolveContractorOpIds,
+  sourceDocumentVisible,
+} from '../lib/contractor-scope.js';
+import { siteInScope, siteScopeOf } from '../lib/site-scope.js';
+import { loadReconciliationSources } from '../domain/operations/reconciliation-sources.js';
 import { findEdoCandidates } from '../domain/operations/edo-candidates.js';
 import { edoDocumentUsage, edoUsageKey } from '../domain/operations/edo-usage.js';
 import {
@@ -612,6 +625,58 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
         },
         ...result,
       };
+    },
+  );
+
+  // Источники сверки строк каждого УПД приёмки: распознанный документ, фото
+  // того же УПД, более полная загрузка и УПД из ЭДО
+  // (domain/operations/reconciliation-sources.ts). Выводы считает браузер
+  // (`reconcileDocument`) по текущей форме.
+  //
+  // Читают все, кто видит карточку, — проверки те же, что у GET
+  // /deliveries/:id. Блок ЭДО — только с правом чтения ЭДО (возможность
+  // link_source, как у GET …/edo-matches и фильтра «УПД из ЭДО»); без него поля
+  // `edo` в ответе нет.
+  app.get(
+    '/api/v1/deliveries/:id/reconciliation-sources',
+    {
+      preHandler: [app.authenticate],
+      schema: {
+        params: z.object({ id: z.string().uuid() }),
+        response: { 200: ReconciliationSourcesSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const user = req.user;
+      const [delivery] = await app.db
+        .select({ id: deliveries.id, siteId: deliveries.siteId, statusCode: statuses.code })
+        .from(deliveries)
+        .innerJoin(statuses, eq(statuses.id, deliveries.statusId))
+        .where(eq(deliveries.id, req.params.id))
+        .limit(1);
+      if (!delivery) return reply.code(404).send({ error: 'not_found' });
+      // inspector_kpp — только приёмки своего объекта.
+      if (user?.role === 'inspector_kpp' && (!user.siteId || delivery.siteId !== user.siteId)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      // Наблюдатель — только приёмки своих объектов.
+      if (!siteInScope(siteScopeOf(user), delivery.siteId)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      // contractor — только свои приёмки (с наследованием от УПД).
+      if (user?.role === 'contractor') {
+        const opIds = await resolveContractorOpIds(rawApp, user);
+        if (!opIds || !(await deliveryVisibleToContractor(rawApp, delivery.id, opIds))) {
+          return reply.code(404).send({ error: 'not_found' });
+        }
+      }
+      return loadReconciliationSources(app.db, {
+        deliveryId: delivery.id,
+        confirmed: delivery.statusCode === 'confirmed_mol',
+        edoAllowed: await roleHasCapability(rawApp, user?.role, 'operations.edit.link_source'),
+        fullerVisible: (doc) => sourceDocumentVisible(rawApp, user, doc),
+        log: req.log,
+      });
     },
   );
 

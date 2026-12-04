@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * Состав общего набора колонок сторон документа.
  *
@@ -43,5 +44,36 @@ describe('documentPartyColumns', () => {
     // и что пустая сторона тоже обрабатывается (внутри partyCell → «—»).
     expect(buyer.render(null, row)).toBeTruthy();
     expect(buyer.render(null, {})).toBeTruthy();
+  });
+});
+
+describe('единое название стороны (миграция 0158)', () => {
+  // render без DOM-окружения проверять неудобно — рендерим через testing-library.
+  it('отметки во второй строке: ИНН не прочитан / конфликт / опечатка', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    const cell = (row: Row) => render(<>{columns[0]!.render(null, row)}</>);
+
+    cell({ buyerName: 'ООО «АЛЬЯНС»', buyerPartyMatch: { mode: 'by_name' } });
+    expect(screen.getByText('ИНН не прочитан')).toBeTruthy();
+
+    cell({
+      buyerName: 'СУ-10',
+      buyerInn: '7716967786',
+      buyerPartyMatch: { mode: 'name_inn_conflict', innOwnerName: 'ООО «АЛЬЯНС»' },
+    });
+    expect(screen.getByText('ИНН 7716967786 ⚠')).toBeTruthy();
+
+    cell({
+      buyerName: 'ООО «КР ЭНЕРГО»',
+      buyerInn: '7701759936',
+      buyerPartyMatch: { mode: 'inn_suggestion', suggestedInn: '7701769936', suggestedName: 'ООО «КР ЭНЕРГО»' },
+    });
+    expect(screen.getByText('ИНН 7701759936 ⚠')).toBeTruthy();
+  });
+
+  it('без сопоставления ячейка прежняя: название и ИНН', async () => {
+    const { render, screen } = await import('@testing-library/react');
+    render(<>{columns[0]!.render(null, { buyerName: 'ООО «СУ-10»', buyerInn: '7736255508' })}</>);
+    expect(screen.getByText('ИНН 7736255508')).toBeTruthy();
   });
 });

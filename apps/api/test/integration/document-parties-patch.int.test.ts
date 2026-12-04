@@ -268,6 +268,7 @@ suite('правка сторон документа (реальный PostgreSQL
     }
     if (usedInns.length > 0) {
       await sql`DELETE FROM counterparties WHERE inn = ANY(${usedInns})`;
+      await sql`DELETE FROM customer_counterparties WHERE inn = ANY(${usedInns})`;
     }
     if (seededSuppliers.length > 0) {
       await sql`DELETE FROM suppliers WHERE id = ANY(${seededSuppliers})`;
@@ -293,6 +294,62 @@ suite('правка сторон документа (реальный PostgreSQL
   beforeEach(cleanup);
 
   // ─── Запись сторон ────────────────────────────────────────────────────────
+
+  it('единое название: список и карточка показывают запись справочника, прочитанное — в подсказке', async () => {
+    const inn = freshInn();
+    const [cc] = await sql<{ id: string }[]>`
+      INSERT INTO customer_counterparties (inn, name) VALUES (${inn}, 'СУ-ТЕСТ-10') RETURNING id`;
+    const docId = randomUUID();
+    await seedDoc({ id: docId, siteId: siteA });
+    await sql`UPDATE source_documents
+                 SET buyer_name_raw = 'СТРОИТЕЛЬНОЕ УПРАВЛЕНИЕ - ТЕСТ - 10', buyer_inn_raw = ${inn},
+                     buyer_customer_counterparty_id = ${cc!.id},
+                     party_canonical = ${JSON.stringify({ buyer: { mode: 'by_inn', counterpartyId: cc!.id } })}::jsonb
+               WHERE id = ${docId}`;
+
+    const detail = (await app.inject({ method: 'GET', url: `/api/v1/source-documents/${docId}` })).json() as {
+      buyerName: string;
+      buyerNameRead: string;
+      buyerPartyMatch: { mode: string };
+    };
+    expect(detail.buyerName).toBe('СУ-ТЕСТ-10');
+    expect(detail.buyerNameRead).toBe('СТРОИТЕЛЬНОЕ УПРАВЛЕНИЕ - ТЕСТ - 10');
+    expect(detail.buyerPartyMatch.mode).toBe('by_inn');
+
+    const list = (
+      await app.inject({ method: 'GET', url: `/api/v1/source-documents?siteIds=${siteA}&limit=50` })
+    ).json() as { items: Array<{ id: string; buyerName: string | null }> };
+    expect(list.items.find((i) => i.id === docId)?.buyerName).toBe('СУ-ТЕСТ-10');
+
+    // Аварийный рубильник: показ побайтно прежний — прочитанное.
+    process.env.PARTY_CANONICAL_DISPLAY = 'off';
+    const offApp = await buildApp();
+    try {
+      const off = (await offApp.inject({ method: 'GET', url: `/api/v1/source-documents/${docId}` })).json() as {
+        buyerName: string;
+        buyerNameRead?: string;
+      };
+      expect(off.buyerName).toBe('СТРОИТЕЛЬНОЕ УПРАВЛЕНИЕ - ТЕСТ - 10');
+      expect(off.buyerNameRead).toBeUndefined();
+    } finally {
+      delete process.env.PARTY_CANONICAL_DISPLAY;
+      await offApp.close();
+    }
+  });
+
+  it('ручная правка стороны: ссылка по тому же правилу, след «manual»', async () => {
+    const inn = freshInn();
+    const [cc] = await sql<{ id: string }[]>`
+      INSERT INTO customer_counterparties (inn, name) VALUES (${inn}, 'ООО «РУЧНОЙ-ТЕСТ»') RETURNING id`;
+    const docId = randomUUID();
+    await seedDoc({ id: docId, siteId: siteA });
+    const res = await patch(docId, { buyer: { name: 'ООО "Ручной-Тест"', inn } });
+    expect(res.statusCode).toBe(200);
+    const [r] = await sql<{ buyer_customer_counterparty_id: string | null; party_canonical: { buyer?: { mode: string } } }[]>`
+      SELECT buyer_customer_counterparty_id, party_canonical FROM source_documents WHERE id = ${docId}`;
+    expect(r!.buyer_customer_counterparty_id).toBe(cc!.id);
+    expect(r!.party_canonical.buyer?.mode).toBe('manual');
+  });
 
   it('сторона с ИНН: имя в raw, ИНН через FK, DTO отдаёт выбранное', async () => {
     const docId = randomUUID();

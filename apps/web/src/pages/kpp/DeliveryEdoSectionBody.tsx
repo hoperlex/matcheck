@@ -341,8 +341,10 @@ export function allEdoReady(entries: readonly EdoItemsEntry[]): boolean {
  *
  * Выбор человека важнее всего. Выбора нет — подблок раскрыт, пока строки ЭДО
  * блока не готовы (при загрузке и любом сбое факт под рукой), и свёрнут, когда
- * готовы. Новая строка («+ Материал») ложится в факт и раскрывает его — иначе
- * её не было бы видно; это считается выбором человека.
+ * готовы, — если сверка не нашла расхождений (`discrepancy`): теги сверки
+ * живут в таблице факта, и свёрнутыми их бы не увидели. Новая строка
+ * («+ Материал») ложится в факт и раскрывает его — иначе её не было бы видно;
+ * это считается выбором человека.
  *
  * Живёт в карточке, а не в теле блока: тело перемонтируется, а опрос
  * карточки каждые 5 с выбор сбрасывать не должен.
@@ -350,8 +352,8 @@ export function allEdoReady(entries: readonly EdoItemsEntry[]): boolean {
 export function useFactPanels() {
   const [choice, setChoice] = useState<Record<string, boolean>>({});
   return {
-    isOpen: (documentId: string, entries: readonly EdoItemsEntry[]) =>
-      choice[documentId] ?? !allEdoReady(entries),
+    isOpen: (documentId: string, entries: readonly EdoItemsEntry[], discrepancy = false) =>
+      choice[documentId] ?? (!allEdoReady(entries) || discrepancy),
     setOpen: (documentId: string, open: boolean) =>
       setChoice((prev) => ({ ...prev, [documentId]: open })),
     rowAdded: (documentId: string) => setChoice((prev) => ({ ...prev, [documentId]: true })),
@@ -413,6 +415,7 @@ export function DeliveryEdoSectionBody({
   photos,
   onOpenXml,
   shared,
+  notice,
 }: {
   deliveryId: string;
   /** УПД из ЭДО, привязанные к этому блоку. */
@@ -428,6 +431,11 @@ export function DeliveryEdoSectionBody({
   onOpenXml: (match: LinkedEdoDocument) => void;
   /** Общие УПД блока: та же УПД в других приёмках — по id привязки. */
   shared?: ReadonlyMap<string, SharedEdoFacts>;
+  /**
+   * Строка над подблоком факта — предупреждения сверки («проверьте привязку
+   * УПД из ЭДО», «ЭДО недоступно»): видны и при свёрнутом факте.
+   */
+  notice?: ReactNode;
 }) {
   const { openPdf, drawer } = useEdoPdf(deliveryId, photos, onOpenXml);
   const actions: EdoFileActions = { onOpenXml, onOpenPdf: openPdf };
@@ -466,6 +474,7 @@ export function DeliveryEdoSectionBody({
           <Typography.Text type="secondary">{factSummary}</Typography.Text>
         </div>
       </div>
+      {notice}
       <Collapse
         size="small"
         activeKey={factOpen ? [FACT_KEY] : []}

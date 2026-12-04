@@ -69,6 +69,8 @@ vi.mock('../../stores/auth', () => ({
 const { default: ShipmentPage } = await import('./ShipmentPage');
 const { buildUpsertPayload, getShipment } = await import('../../services/shipments');
 const { db } = await import('../../lib/db');
+// Локальная база — своя у каждого пользователя (lib/db.ts): тест работает в базе одного.
+(await import('../../lib/db')).setDbOwner('u-test');
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const MOL = '99999999-9999-4999-8999-999999999999';

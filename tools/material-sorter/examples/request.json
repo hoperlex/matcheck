@@ -1,0 +1,24 @@
+{
+  "requestId": "demo-document",
+  "directoryVersion": "demo-1",
+  "rows": [
+    {"rowKey": "01", "name": "Кабель ВВГнг(А)-LS 3х2,5 ок", "unit": "м"},
+    {"rowKey": "02", "cells": [
+      {"index": 0, "column": "Артикул", "value": "XS235"},
+      {"index": 1, "column": "Наименование товара", "value": "Отвод 90гр d160 оцинк."},
+      {"index": 2, "column": "Количество", "value": "12"}
+    ]},
+    {"rowKey": "03", "cells": [
+      {"index": 0, "column": null, "value": "Саморез кров. 4,8х35 RAL8017"},
+      {"index": 1, "column": null, "value": "шт."},
+      {"index": 2, "column": null, "value": "100"}
+    ]},
+    {"rowKey": "04", "cells": [
+      {"index": 0, "column": null, "value": "Саморез 4,8х35"},
+      {"index": 1, "column": null, "value": "Альфа Снаб"}
+    ]},
+    {"rowKey": "05", "name": "Итого"},
+    {"rowKey": "06", "name": " "},
+    {"rowKey": "07", "name": "Отвод 90°; кабель ВВГнг 3х2,5"}
+  ]
+}

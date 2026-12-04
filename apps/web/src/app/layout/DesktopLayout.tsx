@@ -5,8 +5,8 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
 import { filterByPermissions } from './navItems';
-import { api } from '../../services/api';
 import { UserProfileModal } from '../../components/UserProfileModal';
+import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
 import { NotificationsBell } from '../../components/NotificationsBell';
 import { useOperationsCounters } from '../../shared/hooks/useOperationsCounters';
 import { sectionUrl } from '../../shared/listMemory';
@@ -19,7 +19,6 @@ export function DesktopLayout() {
   const user = useAuthStore((s) => s.user);
   // Меню перестраивается, когда права приезжают или меняются (polling/focus).
   const perms = usePermissionsStore((s) => s.perms);
-  const clear = useAuthStore((s) => s.clear);
   const navigate = useNavigate();
   const location = useLocation();
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -77,16 +76,6 @@ export function DesktopLayout() {
   const selected = items.find(
     (i) => location.pathname === i.key || (i.key !== '/' && location.pathname.startsWith(i.key)),
   );
-
-  const handleLogout = async () => {
-    try {
-      await api.post('/auth/logout');
-    } catch {
-      /* ignore */
-    }
-    clear();
-    navigate('/login', { replace: true });
-  };
 
   // ФИО важнее в шапке: если есть — показываем его, иначе email. Аватарка —
   // первая буква от того, что показываем (быстрая идентификация).
@@ -276,14 +265,12 @@ export function DesktopLayout() {
             scrollbarGutter: 'stable',
           }}
         >
+          {/* Неотправленное из прежней общей базы браузера (до баз на пользователя). */}
+          <LegacyQueueBanner />
           <Outlet />
         </Content>
       </Layout>
-      <UserProfileModal
-        open={profileOpen}
-        onClose={() => setProfileOpen(false)}
-        onLogout={handleLogout}
-      />
+      <UserProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
     </Layout>
   );
 }

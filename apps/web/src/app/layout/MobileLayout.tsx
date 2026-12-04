@@ -6,8 +6,8 @@ import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
 import { filterByPermissions } from './navItems';
 import { roleLabel } from '../../shared/constants/roleLabels';
-import { api } from '../../services/api';
 import { UserProfileModal } from '../../components/UserProfileModal';
+import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
 import { NotificationsBell } from '../../components/NotificationsBell';
 import { useOperationsCounters } from '../../shared/hooks/useOperationsCounters';
 import { sectionUrl } from '../../shared/listMemory';
@@ -20,7 +20,6 @@ export function MobileLayout() {
   const user = useAuthStore((s) => s.user);
   // Меню перестраивается, когда права приезжают или меняются (polling/focus).
   const perms = usePermissionsStore((s) => s.perms);
-  const clear = useAuthStore((s) => s.clear);
   const navigate = useNavigate();
   const location = useLocation();
   const [open, setOpen] = useState(false);
@@ -66,16 +65,6 @@ export function MobileLayout() {
 
   if (!user) return null;
   const displayName = user.fullName?.trim() || user.email;
-
-  const handleLogout = async () => {
-    try {
-      await api.post('/auth/logout');
-    } catch {
-      /* ignore */
-    }
-    clear();
-    navigate('/login', { replace: true });
-  };
 
   return (
     <Layout style={{ minHeight: '100dvh' }}>
@@ -129,11 +118,7 @@ export function MobileLayout() {
           Личный кабинет
         </Button>
       </Drawer>
-      <UserProfileModal
-        open={profileOpen}
-        onClose={() => setProfileOpen(false)}
-        onLogout={handleLogout}
-      />
+      <UserProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
       <Content
         style={{
           padding: 12,
@@ -147,6 +132,8 @@ export function MobileLayout() {
           scrollbarGutter: 'stable',
         }}
       >
+        {/* Неотправленное из прежней общей базы браузера (до баз на пользователя). */}
+        <LegacyQueueBanner />
         <Outlet />
       </Content>
       <Footer style={{ padding: 0, background: '#fff', borderTop: '1px solid #f0f0f0' }}>

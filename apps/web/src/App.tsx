@@ -24,6 +24,11 @@ dayjs.locale('ru');
 function SideEffects() {
   const qc = useQueryClient();
   const user = useAuthStore((s) => s.user);
+  // Простой (refresh ответил sso_idle): поток событий закрыт, после первого
+  // действия человека и продления — открывается снова.
+  const idle = useAuthStore((s) => s.idle);
+  const userId = user?.id ?? null;
+  const role = user?.role;
   // Запоминаем id предыдущего юзера. При смене (logout/login/expireSession
   // в одной вкладке) полностью сбрасываем React Query кэш — иначе данные
   // одного аккаунта могут «протечь» к следующему через закэшированные
@@ -42,31 +47,37 @@ function SideEffects() {
     // Только id (UUID, не ПДн) — чтобы видеть, чья сессия словила ошибку.
     Sentry.setUser(user ? { id: user.id } : null);
     if (!user) return;
-    // Поток событий открываем только ролям, которым сервер его отдаёт:
-    // остальным он ответил бы 403, а браузер переподключался бы бесконечно.
-    const teardownInv = setupInvalidation(qc, { sse: sseAvailableForRole(user.role) });
     // Офлайн-синхронизация есть не у всех ролей: contractor и monitor получают
     // на /api/v1/sync 403. Раньше цикл стартовал для любого залогиненного и раз
     // в минуту стучался в закрытую дверь.
     //
-    // Сначала — сверка ключа локальной базы (services/localAccessKey.ts): если
-    // в этом браузере раньше работал другой человек или другая роль, а теперь
-    // наблюдатель (или наоборот), база очищается ДО первой синхронизации.
+    // Сначала — сверка ключа локальной базы пользователя
+    // (services/localAccessKey.ts): при смене его области доступа кеш
+    // сбрасывается (очередь цела), у наблюдателя база очищается — ДО первой
+    // синхронизации. Базы других людей в этом браузере не затрагиваются.
     narrowStickySiteFilter(user);
     let cancelled = false;
     let teardownSync: (() => void) | undefined;
     void reconcileLocalAccess(user)
-      .catch(() => false)
+      .catch(() => 'none')
       .finally(() => {
         if (cancelled) return;
         if (syncAvailableForRole(user.role)) teardownSync = startSyncLoop();
       });
     return () => {
       cancelled = true;
-      teardownInv();
       teardownSync?.();
     };
   }, [qc, user]);
+
+  useEffect(() => {
+    if (!userId) return;
+    // Поток событий открываем только ролям, которым сервер его отдаёт:
+    // остальным он ответил бы 403, а браузер переподключался бы бесконечно.
+    // На время простоя поток закрыт: человек отошёл, а сессию продлит только
+    // его возвращение.
+    return setupInvalidation(qc, { sse: sseAvailableForRole(role) && !idle });
+  }, [qc, userId, role, idle]);
   return null;
 }
 

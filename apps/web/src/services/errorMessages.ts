@@ -1,3 +1,4 @@
+import type { SsoErrorCode } from '@matcheck/contracts';
 import { ApiError } from './api';
 
 // Русские тексты по стабильному коду ошибки (ApiError.code = payload.error с
@@ -11,7 +12,49 @@ const CODE_MESSAGES: Record<string, string> = {
   email_taken: 'Этот email уже зарегистрирован',
   unauthorized: 'Требуется вход',
   forbidden: 'Недостаточно прав для этого действия',
+  // Единый вход su10 (packages/contracts/src/sso.ts, SSO_API_ERRORS).
+  sso_only: 'Вход и смена пароля — через единый вход su10',
+  sso_required: 'Сессия завершена — войдите через единый вход su10',
+  sso_no_access: 'Нет доступа к Матбалансу. Запросите доступ у администратора',
+  sso_idle: 'Вкладка простаивала — продолжим после первого действия',
+  idle: 'Вкладка простаивала — продолжим после первого действия',
+  sso_unavailable: 'Единый вход su10 временно недоступен. Повторите через минуту.',
+  sso_recheck_pending: 'Проверяем доступ в едином входе su10. Повторите через несколько секунд.',
+  sso_pending: 'Проверяем доступ в едином входе su10. Повторите через несколько секунд.',
+  session_changed: 'В этом браузере уже вошёл другой пользователь',
+  account_changed: 'Во вкладке сменился пользователь',
+  csrf_origin: 'Запрос отклонён: откройте портал заново по его адресу',
+  kc_sync_unavailable: 'Сверка с единым входом su10 не настроена',
+  kc_sync_failed: 'Не удалось получить список доступа из su10',
+  role_not_allowed: 'Эту роль нельзя выдать пользователю планшета',
+  request_not_pending: 'Заявку уже обработали — обновите список',
+  user_already_linked: 'Этот пользователь уже связан с другой учёткой su10',
 };
+
+/**
+ * Тексты для `/login?sso_error=<код>`. Код приходит из адресной строки, поэтому
+ * показываем только известные (SSO_ERROR_CODES), остальное — общий текст: в
+ * адрес можно вписать что угодно.
+ */
+const SSO_ERROR_MESSAGES: Record<SsoErrorCode, string> = {
+  state:
+    'Вход прерван: страница входа была открыта слишком долго или в другой вкладке. Войдите ещё раз.',
+  login_failed: 'Не удалось войти через единый вход su10. Попробуйте ещё раз.',
+  access_denied: 'Единый вход su10 не подтвердил вход.',
+  idp_unavailable: 'Сервис единого входа su10 недоступен. Попробуйте через несколько минут.',
+  inactive: 'Ваша учётная запись в Матбалансе отключена. Обратитесь к администратору портала.',
+  oidc_disabled: 'Единый вход su10 для Матбаланса ещё не включён. Войдите по паролю.',
+  config: 'Единый вход su10 настроен с ошибкой. Сообщите администратору портала.',
+  rate_limited: 'Слишком много попыток входа. Подождите минуту и попробуйте снова.',
+  logout_incomplete: 'Выход не завершён: сессия в портале ещё активна. Выйдите ещё раз.',
+};
+
+const SSO_ERROR_FALLBACK = 'Не удалось войти. Попробуйте ещё раз.';
+
+export function ssoErrorMessage(code: string | null | undefined): string | null {
+  if (!code) return null;
+  return (SSO_ERROR_MESSAGES as Record<string, string>)[code] ?? SSO_ERROR_FALLBACK;
+}
 
 // Причины слабого пароля (payload.details.issues у ошибки weak_password).
 const PASSWORD_ISSUE_MESSAGES: Record<string, string> = {

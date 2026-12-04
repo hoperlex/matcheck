@@ -121,7 +121,9 @@ describe('пустая таблица overrides ≡ система без мат
     const skipped = (await routes()).filter((r) => !hasBaseline(r));
     const authenticated = skipped.filter((r) => r.authenticated);
     expect(authenticated.map((r) => routeKey(r.method, r.url)).sort()).toEqual([]);
-    expect(skipped.length).toBeLessThan(20);
+    // +5 с единым входом su10: навигации /api/auth/oidc/{login,callback,end-session},
+    // /api/v1/public/auth-config и выход (сам опознаёт сессию по cookie).
+    expect(skipped.length).toBeLessThan(25);
   });
 
   it('гард на пустой таблице повторяет прежний хардкод', async () => {

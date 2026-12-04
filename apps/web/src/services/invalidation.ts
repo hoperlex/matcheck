@@ -47,6 +47,8 @@ const FALLBACK_KEYS: string[][] = [
   // Договор 1С приёмки и окно его подбора.
   ['delivery-contract'],
   ['delivery-contract-candidates'],
+  // Источники сверки строк УПД в карточке приёмки (useReconciliationSources).
+  ['delivery-reconciliation-sources'],
   ['shipments'],
   ['source-documents'],
   ['reports'],
@@ -179,6 +181,8 @@ export function setupInvalidation(
       // photo-recognition: таблица фото сверяется с УПД операции
       // (linkedDocument) — привязка, отвязка или правка УПД меняют сверку
       // уже открытого фото. Перечитывается только открытое окно.
+      // delivery-reconciliation-sources: сверка строк УПД в карточке —
+      // подтверждение МОЛ, привязки и факт соседей по общей УПД из ЭДО.
       keys = [
         ['deliveries'],
         ['source-documents'],
@@ -187,12 +191,15 @@ export function setupInvalidation(
         ['delivery-contract'],
         ['delivery-contract-candidates'],
         ['photo-recognition'],
+        ['delivery-reconciliation-sources'],
         ...DELIVERY_REPORTS,
       ];
     } else if (type === 'shipment_updated' || type === 'shipment_deleted') {
       keys = [['shipments'], ['source-documents'], ['photo-recognition'], ...SHIPMENT_REPORTS];
     } else if (type === 'source_document_updated') {
-      keys = [['source-documents'], ['photo-recognition']];
+      // Повторное распознавание меняет строки документа — источник сверки
+      // в открытой карточке приёмки.
+      keys = [['source-documents'], ['photo-recognition'], ['delivery-reconciliation-sources']];
     }
     schedule(keys);
     void evt;

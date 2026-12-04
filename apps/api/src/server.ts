@@ -18,6 +18,9 @@ import { integrationTokenRoutes } from './routes/integration-token.js';
 import { integrationOnecRoutes } from './routes/integration-onec.js';
 import authPlugin from './plugins/auth.js';
 import permissionsPlugin from './plugins/permissions.js';
+import ssoPlugin from './plugins/sso.js';
+import { ssoRoutes } from './routes/sso.js';
+import { identityRequestRoutes } from './routes/admin/identity-requests.js';
 import metricsPlugin from './plugins/metrics.js';
 import errorVisibilityPlugin from './plugins/error-visibility.js';
 import { healthRoutes } from './routes/health.js';
@@ -125,9 +128,12 @@ export async function buildServer() {
   // PERMISSIONS_ENFORCE=0 работает ровно как прежний хардкод: это условие
   // полноты отката, его стережёт permissions-readonly-guard.test.ts.
   await app.register(permissionsPlugin);
+  // Единый вход su10 (domain/sso): сервис процесса — до маршрутов, которые им пользуются.
+  await app.register(ssoPlugin);
 
   await app.register(healthRoutes);
   await app.register(authRoutes);
+  await app.register(ssoRoutes);
   await app.register(meRoutes);
   await app.register(counterpartyRoutes);
   await app.register(supplierRoutes);
@@ -159,6 +165,7 @@ export async function buildServer() {
   await app.register(sortCategoryRoutes);
   await app.register(mailReviewRoutes);
   await app.register(userAdminRoutes);
+  await app.register(identityRequestRoutes);
   await app.register(passwordResetAdminRoutes);
   await app.register(appSettingsRoutes);
   await app.register(rolePermissionRoutes);

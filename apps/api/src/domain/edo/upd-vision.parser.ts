@@ -436,6 +436,14 @@ export async function parseUpdVision(
     promptDocKind?: 'upd' | 'm15';
     /** Только для офлайн-сверки версий промпта (scripts/upd-prompt-ab.ts). */
     promptOverride?: PromptOverride;
+    /**
+     * Только для офлайн-замера моделей (scripts/qty-model-probe.ts): какой
+     * моделью ЧИТАТЬ документ вместо модели провайдера по умолчанию. Провайдер,
+     * ключ, температура и потолок токенов остаются прежними. Отбор страниц PDF
+     * (prefilter) намеренно идёт боевой моделью — замер сравнивает чтение, а не
+     * выбор страниц. Боевой код поле не передаёт.
+     */
+    modelOverride?: string;
   } = {
     sourceDocumentId: null,
   },
@@ -553,6 +561,8 @@ export async function parseUpdVision(
   // прижимает её к нулю, чтобы отличать эффект правки промпта от разброса
   // самой модели.
   const temperature = ctx.promptOverride?.temperature ?? Number(row.temperature ?? 0.2);
+  // Модель чтения: боевая, если вызывающий не попросил другую (офлайн-замер).
+  const readModel = ctx.modelOverride?.trim() || row.model;
   // Хвост-страховка против array-обёртки. Gemini preview-модели иногда
   // возвращают [{...}] вместо {...} (см. наблюдение по логам ~20-33% флак).
   // Дублируем требование в промпте — снижает базовую вероятность ошибки;
@@ -585,7 +595,7 @@ export async function parseUpdVision(
         const result = await callGemini({
           apiBaseUrl: cred.apiBaseUrl,
           apiKey,
-          model: row.model,
+          model: readModel,
           temperature,
           maxTokens: row.maxTokens ?? 8192,
           promptText: visionPromptText,
@@ -604,7 +614,7 @@ export async function parseUpdVision(
         const result = await callOpenRouter({
           apiBaseUrl: cred.apiBaseUrl,
           apiKey,
-          model: row.model,
+          model: readModel,
           temperature,
           maxTokens: row.maxTokens ?? 8192,
           promptText: visionPromptText,
@@ -652,7 +662,7 @@ export async function parseUpdVision(
           providerId: row.id,
           promptId: promptMeta.id,
           docKind: ctx.promptDocKind ?? 'upd',
-          model: row.model,
+          model: readModel,
           requestMessages: [
             {
               role: 'user',

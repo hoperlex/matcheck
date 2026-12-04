@@ -63,7 +63,11 @@ export type AccessTokenClaims = {
   iat?: number;
 };
 
-export async function signAccessToken(claims: AccessTokenClaims): Promise<string> {
+export async function signAccessToken(
+  claims: AccessTokenClaims,
+  /** Свой срок (SSO-сессия, см. domain/sso/oidc-session.ts); нет — ACCESS_TOKEN_TTL_SECONDS. */
+  ttlSeconds?: number,
+): Promise<string> {
   const { privateKey } = await getJwtKeys();
   return await new SignJWT({ role: claims.role, sid: claims.sid, aal: claims.aal })
     .setProtectedHeader({ alg: ALG })
@@ -71,7 +75,7 @@ export async function signAccessToken(claims: AccessTokenClaims): Promise<string
     .setIssuer(ENV.JWT_ISSUER)
     .setAudience(ENV.JWT_AUDIENCE)
     .setIssuedAt()
-    .setExpirationTime(`${ENV.ACCESS_TOKEN_TTL_SECONDS}s`)
+    .setExpirationTime(`${ttlSeconds ?? ENV.ACCESS_TOKEN_TTL_SECONDS}s`)
     .sign(privateKey);
 }
 

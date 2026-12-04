@@ -9,7 +9,7 @@
  * вид селект роли, переключатель активности и сброс пароля, каждый из которых
  * отвечал 403.
  */
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,16 +31,37 @@ const user = {
   createdAt: '2026-08-01T10:00:00.000Z',
 };
 
+// Пользователи единого входа: связанный менеджер без пароля (режим keycloak).
+const ssoManager = {
+  ...user,
+  id: '22222222-2222-2222-2222-222222222222',
+  email: 'a.ivanova@su10.ru',
+  role: 'manager',
+  fullName: 'Иванова А.',
+  sso: {
+    source: 'email',
+    autoLinked: true,
+    linkedAt: '2026-11-26T08:00:00.000Z',
+    lastLoginAt: null,
+  },
+  passwordLogin: false,
+};
+
+const users = vi.hoisted(() => ({ list: [] as unknown[] }));
+const apiPost = vi.fn(async (..._args: unknown[]) => ({}) as unknown);
+const apiDelete = vi.fn(async (..._args: unknown[]) => ({ ok: true }));
+
 vi.mock('../../services/api', () => ({
   ApiError: class extends Error {},
   api: {
     get: async (url: string) => {
-      if (url.startsWith('/admin/users')) return [user];
+      if (url.startsWith('/admin/users')) return users.list;
       if (url.startsWith('/admin/password-resets')) return { items: [] };
       return { items: [], total: 0 };
     },
     patch: async () => ({}),
-    post: async () => ({}),
+    post: (...args: unknown[]) => apiPost(...args),
+    delete: (...args: unknown[]) => apiDelete(...args),
   },
 }));
 vi.mock('./UserEditModal', () => ({ UserEditModal: () => null }));
@@ -65,7 +86,12 @@ async function renderPage(): Promise<HTMLElement> {
 const disabledSelects = (c: HTMLElement) => c.querySelectorAll('.ant-select-disabled').length;
 const disabledSwitches = (c: HTMLElement) => c.querySelectorAll('.ant-switch-disabled').length;
 
-beforeEach(() => can.mockReset());
+beforeEach(() => {
+  can.mockReset();
+  users.list = [user];
+  apiPost.mockClear();
+  apiDelete.mockClear();
+});
 afterEach(() => cleanup());
 
 describe('AdminUsersPage: правка по матрице', () => {
@@ -97,5 +123,61 @@ describe('AdminUsersPage: правка по матрице', () => {
     await renderPage();
     expect(screen.getByText('inspector@test.com')).toBeDefined();
     expect(screen.getByText('Петров П. П.')).toBeDefined();
+  });
+});
+
+describe('AdminUsersPage: единый вход su10', () => {
+  it('связанный — «✓ связан», без ссылки на пароль; планшетный — со ссылкой', async () => {
+    can.mockReturnValue(true);
+    users.list = [{ ...user, sso: null, passwordLogin: true }, ssoManager];
+    const c = await renderPage();
+    expect(screen.getByText(/✓ связан \(авто по почте 26\.11\.2026\)/)).toBeDefined();
+    // Ссылка на пароль — только у того, кто входит по паролю (инспектор).
+    expect(c.querySelectorAll('.anticon-link').length).toBe(1);
+    expect(screen.getByText('планшет, пароль')).toBeDefined();
+  });
+
+  it('«Отвязать» — DELETE /admin/users/:id/identity после подтверждения', async () => {
+    can.mockReturnValue(true);
+    users.list = [user, ssoManager];
+    await renderPage();
+    fireEvent.click(screen.getByRole('button', { name: 'Отвязать' }));
+    const pop = (await screen.findByText('Отвязать единый вход?')).closest(
+      '.ant-popover',
+    ) as HTMLElement;
+    fireEvent.click(within(pop).getByRole('button', { name: 'Отвязать' }));
+    await waitFor(() =>
+      expect(apiDelete).toHaveBeenCalledWith(`/admin/users/${ssoManager.id}/identity`),
+    );
+  });
+
+  it('«Пользователь планшета» — роль инспектора, без пароля', async () => {
+    can.mockReturnValue(true);
+    apiPost.mockResolvedValueOnce({ ...user, id: '33333333-3333-3333-3333-333333333333' });
+    await renderPage();
+    fireEvent.click(screen.getByRole('button', { name: /Пользователь планшета/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Email'), {
+      target: { value: 'KPP7@test.com' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('ФИО'), { target: { value: 'Сидоров О.' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Создать' }));
+    await waitFor(() =>
+      expect(apiPost).toHaveBeenCalledWith('/admin/users', {
+        email: 'kpp7@test.com',
+        fullName: 'Сидоров О.',
+        role: 'inspector_kpp',
+        siteId: null,
+        phone: null,
+      }),
+    );
+  });
+
+  it('без права правки — ни «Отвязать», ни «Пользователь планшета»', async () => {
+    can.mockReturnValue(false);
+    users.list = [user, ssoManager];
+    await renderPage();
+    expect(screen.queryByRole('button', { name: 'Отвязать' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Пользователь планшета/ })).toBeNull();
   });
 });

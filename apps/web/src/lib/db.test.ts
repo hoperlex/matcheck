@@ -13,21 +13,29 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from './db';
 
-const DB_NAME = 'matcheck';
+// База — своя у каждого пользователя: `matcheck:u:<userId>`.
+const OWNER = 'u-test';
+const DB_NAME = `matcheck:u:${OWNER}`;
 
 /** Свежий модуль на каждый тест: кэш соединения живёт в модульной переменной. */
-async function loadDb(): Promise<typeof DbModule> {
+async function loadDb(owner: string | null = OWNER): Promise<typeof DbModule> {
   vi.resetModules();
-  return await import('./db');
+  const mod = await import('./db');
+  mod.setDbOwner(owner);
+  return mod;
 }
 
-function deleteDb(): Promise<void> {
+function deleteDb(name: string = DB_NAME): Promise<void> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.deleteDatabase(DB_NAME);
+    const req = indexedDB.deleteDatabase(name);
     req.onsuccess = () => resolve();
     req.onblocked = () => resolve(); // соединение закроется по versionchange
     req.onerror = () => reject(req.error);
   });
+}
+
+async function dbNames(): Promise<string[]> {
+  return (await indexedDB.databases()).map((d) => d.name ?? '');
 }
 
 /** Ошибка ровно в той формулировке, которую даёт Chrome на закрытом соединении. */
@@ -39,7 +47,7 @@ function closingError(): Error {
 }
 
 beforeEach(async () => {
-  await deleteDb();
+  for (const name of await dbNames()) await deleteDb(name);
 });
 
 describe('isConnectionClosingError', () => {
@@ -156,5 +164,58 @@ describe('жизненный цикл соединения', () => {
 
     const conn = await db();
     expect(conn.version).toBe(4);
+  });
+});
+
+describe('база на пользователя', () => {
+  it('у каждого своя база: запись одного не видна другому', async () => {
+    const { withDb, setDbOwner, userDbName } = await loadDb('u-a');
+    await withDb((dbi) => dbi.put('settings', { key: 'draft', value: 'черновик А' }));
+
+    setDbOwner('u-b');
+    expect(await withDb((dbi) => dbi.get('settings', 'draft'))).toBeUndefined();
+    await withDb((dbi) => dbi.put('settings', { key: 'draft', value: 'черновик Б' }));
+
+    setDbOwner('u-a');
+    expect(await withDb((dbi) => dbi.get('settings', 'draft'))).toEqual({
+      key: 'draft',
+      value: 'черновик А',
+    });
+    // Прежняя общая база не создаётся: новая сборка в неё не пишет.
+    expect(await dbNames()).toEqual(expect.arrayContaining([userDbName('u-a'), userDbName('u-b')]));
+    expect(await dbNames()).not.toContain('matcheck');
+  });
+
+  it('без пользователя базы нет — отказ, а не общая база', async () => {
+    const { withDb, db, LocalDbOwnerError } = await loadDb(null);
+    await expect(withDb(async () => 1)).rejects.toBeInstanceOf(LocalDbOwnerError);
+    await expect(db()).rejects.toBeInstanceOf(LocalDbOwnerError);
+    expect(await dbNames()).toEqual([]);
+  });
+
+  it('операция для одного пользователя не ложится в базу другого', async () => {
+    // Запрос ушёл под А, ответ пришёл, когда во вкладке уже Б.
+    const { withDb, setDbOwner, LocalDbOwnerError } = await loadDb('u-a');
+    setDbOwner('u-b');
+    await expect(
+      withDb((dbi) => dbi.put('settings', { key: 'cursor', value: 'А' }), 'u-a'),
+    ).rejects.toBeInstanceOf(LocalDbOwnerError);
+    expect(await withDb((dbi) => dbi.get('settings', 'cursor'))).toBeUndefined();
+  });
+
+  it('смена пользователя посреди операции: повтор после закрытия не идёт в чужую базу', async () => {
+    const { withDb, setDbOwner, LocalDbOwnerError } = await loadDb('u-a');
+    await withDb((dbi) => dbi.put('settings', { key: 'x', value: 1 }));
+
+    let calls = 0;
+    const run = withDb(async (dbi) => {
+      calls += 1;
+      // Пока шла работа, во вкладке вошёл другой: соединение А закрыто.
+      setDbOwner('u-b');
+      await new Promise((r) => setTimeout(r, 0));
+      return dbi.get('settings', 'x');
+    });
+    await expect(run).rejects.toBeInstanceOf(LocalDbOwnerError);
+    expect(calls).toBe(1);
   });
 });

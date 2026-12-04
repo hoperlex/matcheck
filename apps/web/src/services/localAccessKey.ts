@@ -1,20 +1,25 @@
 import { authzRevisionOf, type UserDto } from '@matcheck/contracts';
-import { getSetting, setSetting, withDb } from '../lib/db';
+import { withDb } from '../lib/db';
 import { useGlobalFiltersStore } from '../stores/globalFilters';
+import { importLegacyCacheIfSameUser } from './legacyQueue';
 
 /**
- * Ключ доступа, под которым наполнена локальная база браузера.
+ * Ключ доступа, под которым наполнена локальная база пользователя.
  *
- * Локальная база (IndexedDB) общая для всех вкладок и всех, кто входил в этом
- * браузере. Наблюдатель (observer) видит только свои объекты, а база могла
- * остаться от менеджера на том же компьютере или от его же прежней роли — со
- * всеми объектами. Поэтому при входе и при каждой смене профиля (смена роли,
- * объектов, каскадное удаление объекта — всё это меняет authzRevision)
- * сравниваем ключ, под которым база наполнена, с текущим.
+ * С единого входа su10 у каждого пользователя своя база (lib/db.ts:
+ * `matcheck:u:<userId>`), поэтому другой человек в том же браузере в неё не
+ * заглядывает и ничего в ней не стирает. Ключ остаётся нужен для смены
+ * области доступа У ТОГО ЖЕ человека (роль, объект, подрядчик, объекты
+ * наблюдателя — всё это меняет authzRevision):
  *
- * Чистим, только если наблюдатель участвует в переходе с любой стороны. Для
- * остальных ролей поведение прежнее: у инспектора в очереди могут лежать
- * неотправленные правки, и стирать их из-за смены объекта нельзя.
+ *  - синхронизированный кеш (снимки сервера, документы, справочники) и курсор
+ *    собраны под прежнюю видимость — их сбрасываем, следующая синхронизация
+ *    полная. Очередь правок, черновики и неотправленные фото сохраняются: у
+ *    инспектора, которого перевели на другой объект, в очереди могут лежать
+ *    правки, и стирать их из-за смены объекта нельзя;
+ *  - наблюдатель (observer) видит только свои объекты и локальной базой не
+ *    пользуется (lib/localCache.ts). Если он участвует в смене с любой стороны,
+ *    его база очищается целиком — как и раньше, но теперь только ЕГО база.
  */
 const ACCESS_KEY = 'local_access_key';
 const CURSOR_KEY = 'sync_cursor';
@@ -38,15 +43,38 @@ const DATA_STORES = [
 ] as const;
 
 /**
- * Сверить ключ и при необходимости очистить локальную базу. Вызывать до старта
- * фоновой синхронизации. Возвращает true, если база очищена.
+ * Что сделала сверка ключа:
+ *  - `none` — ключ прежний;
+ *  - `initialized` — база пользователя открыта впервые (кеш прежней общей
+ *    базы перенесён молча, если она была его же, — services/legacyQueue.ts);
+ *  - `cache_reset` — смена доступа: кеш и курсор сброшены, очередь цела;
+ *  - `wiped` — наблюдатель в переходе: база пользователя очищена целиком.
  */
-export async function reconcileLocalAccess(user: UserDto): Promise<boolean> {
+export type LocalAccessChange = 'none' | 'initialized' | 'cache_reset' | 'wiped';
+
+/**
+ * Сверить ключ базы пользователя `user` и при необходимости сбросить кеш или
+ * очистить базу. Вызывать до старта фоновой синхронизации. Работает только с
+ * базой этого пользователя: если во вкладке уже другой, — LocalDbOwnerError.
+ */
+export async function reconcileLocalAccess(user: UserDto): Promise<LocalAccessChange> {
+  const owner = user.id;
   const next = localAccessKeyOf(user);
-  const prev = await getSetting<string>(ACCESS_KEY);
-  if (prev === next) return false;
-  const wipe = user.role === 'observer' || isObserverKey(prev);
-  if (wipe) {
+  const prev = await withDb(async (dbi) => {
+    const row = await dbi.get('settings', ACCESS_KEY);
+    return typeof row?.value === 'string' ? row.value : null;
+  }, owner);
+  if (prev === next) return 'none';
+
+  if (prev === null) {
+    // Первое открытие базы этого пользователя. Кеш из прежней общей базы —
+    // только если она наполнялась под этим же ключом; иначе холодный старт.
+    if (user.role !== 'observer') await importLegacyCacheIfSameUser(next, owner);
+    await withDb((dbi) => dbi.put('settings', { key: ACCESS_KEY, value: next }), owner);
+    return 'initialized';
+  }
+
+  if (user.role === 'observer' || isObserverKey(prev)) {
     await withDb(async (dbi) => {
       const tx = dbi.transaction([...DATA_STORES, 'settings'], 'readwrite');
       await Promise.all(DATA_STORES.map((name) => tx.objectStore(name).clear()));
@@ -54,11 +82,67 @@ export async function reconcileLocalAccess(user: UserDto): Promise<boolean> {
       // попросил бы только изменения после старой отметки и не вернул бы
       // очищенное.
       await tx.objectStore('settings').delete(CURSOR_KEY);
+      await tx.objectStore('settings').put({ key: ACCESS_KEY, value: next });
       await tx.done;
-    });
+    }, owner);
+    return 'wiped';
   }
-  await setSetting(ACCESS_KEY, next);
-  return wipe;
+
+  await resetSyncedCache(owner, next);
+  return 'cache_reset';
+}
+
+/**
+ * Сбросить синхронизированный кеш и курсор, сохранив всё неотправленное.
+ *
+ * Остаются: мутации; записи операций с локальной правкой, пометкой удаления,
+ * мутацией в очереди или неотправленным фото (черновики); все фото
+ * (неотправленные — единственная копия снимка). Уходят: снимки сервера без локальных правок, документы,
+ * справочники и курсор — дальше полная выгрузка под новым доступом.
+ *
+ * Одна транзакция вместе с записью нового ключа: оборванный на середине сброс
+ * повторится при следующем входе, а не оставит кеш под новым ключом.
+ */
+async function resetSyncedCache(owner: string, nextKey: string): Promise<void> {
+  await withDb(async (dbi) => {
+    const tx = dbi.transaction(
+      [
+        'deliveries',
+        'shipments',
+        'mutations',
+        'photos',
+        'source_documents',
+        'references',
+        'settings',
+      ],
+      'readwrite',
+    );
+    // Операции, к которым привязано неотправленное: правка в очереди или фото,
+    // ждущее отправки (фоновой проход шлёт фото, только когда видит операцию).
+    const pendingEntities = new Set(
+      (await tx.objectStore('mutations').getAll()).map((m) => m.entityId),
+    );
+    let photoCursor = await tx.objectStore('photos').openCursor();
+    while (photoCursor) {
+      if (!photoCursor.value.uploaded) pendingEntities.add(photoCursor.value.deliveryId);
+      photoCursor = await photoCursor.continue();
+    }
+    for (const name of ['deliveries', 'shipments'] as const) {
+      const store = tx.objectStore(name);
+      let cursor = await store.openCursor();
+      while (cursor) {
+        const rec = cursor.value;
+        const keep = rec.local != null || rec.tombstone || pendingEntities.has(rec.id);
+        if (!keep) await cursor.delete();
+        cursor = await cursor.continue();
+      }
+    }
+    await tx.objectStore('source_documents').clear();
+    await tx.objectStore('references').clear();
+    await tx.objectStore('settings').delete(CURSOR_KEY);
+    await tx.objectStore('settings').put({ key: ACCESS_KEY, value: nextKey });
+    await tx.done;
+  }, owner);
 }
 
 /**

@@ -148,7 +148,13 @@ export function extractContractRef(fileName: string | null): string | null {
   return null;
 }
 
-export const CATEGORY_LABELS: Record<NameCategory | 'package', string> = {
+/**
+ * Категория строки описи: по имени/типу, «в пакете» с договором, а у описи по
+ * списку CSV — письмо из списка и прочий документ того же письма.
+ */
+export type RowCategory = NameCategory | 'package' | 'letter' | 'letter_extra';
+
+export const CATEGORY_LABELS: Record<RowCategory, string> = {
   contract: 'договор',
   supplementary: 'ДС',
   spec: 'спецификация',
@@ -157,4 +163,6 @@ export const CATEGORY_LABELS: Record<NameCategory | 'package', string> = {
   excluded: 'исключён',
   unrecognized: 'не распознан',
   package: 'в пакете',
+  letter: 'письмо',
+  letter_extra: 'вложение письма',
 };

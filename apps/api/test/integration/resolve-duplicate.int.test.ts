@@ -485,6 +485,29 @@ suite('разрешение дубликата и «дополнить» (реа
     expect((await resolve(copy, 'keep')).statusCode).toBe(200);
   });
 
+  it('копия из сборки УПД: «заменить» снимает пометку по сохранённому разбору, файл заново не разбирается', async () => {
+    // Бой, 26.10–24.11.2026, 5 случаев из 5: «Заменить» отправлял документ
+    // сборки разбирать целый PDF пакета текстом — обрыв на лимите токенов, и
+    // верно распознанный УПД уходил в recovery_exhausted. Файл копии — весь
+    // многостраничный пакет, а документ — лишь его страницы.
+    const original = await doc({ kind: 'upd', withFile: true });
+    const root = await portalBundle();
+    const copy = await copyOf(original, { kind: 'upd', withFile: true, bundleId: root });
+    await sql`INSERT INTO bundle_segments (bundle_id, generation, segment_index, source_document_id)
+      VALUES (${root}, 0, 0, ${copy})`;
+
+    const rep = await resolve(copy, 'replace');
+    expect(rep.statusCode).toBe(200);
+
+    const r = await row(copy);
+    expect(r?.status).toBe('parsed');
+    expect(r?.parse_error_code).toBeNull();
+    expect(await row(original)).toBeNull();
+    // Главное: повторного разбора файла нет.
+    expect(updParseAdd).not.toHaveBeenCalled();
+    expect(s3CleanupAdd).toHaveBeenCalledTimes(1);
+  });
+
   it('старая копия без сверки или реквизитов: «оставить» нельзя, «удалить» работает', async () => {
     const original = await doc();
     await accept(original);

@@ -117,6 +117,7 @@ export const LEGACY_ROLES: ManagedRole[] = [
 export const SCOPE_NARROWING_INLINE: ReadonlySet<string> = new Set([
   'GET /api/v1/deliveries',
   'GET /api/v1/deliveries/:id',
+  'GET /api/v1/deliveries/:id/reconciliation-sources',
   'GET /api/v1/deliveries/export.xlsx',
   'GET /api/v1/shipments',
   'GET /api/v1/shipments/:id',
@@ -134,6 +135,13 @@ export const INLINE_ROLE_ACCESS: Record<string, ManagedRole[]> = {
   // deliveries.ts:493,718,1481 — список/карточка/выгрузка со скоупом по роли.
   'GET /api/v1/deliveries': ['manager', 'inspector_kpp', 'contractor', 'monitor'],
   'GET /api/v1/deliveries/:id': ['manager', 'inspector_kpp', 'contractor', 'monitor'],
+  // Источники сверки строк УПД — те же проверки скоупа, что у карточки (:id).
+  'GET /api/v1/deliveries/:id/reconciliation-sources': [
+    'manager',
+    'inspector_kpp',
+    'contractor',
+    'monitor',
+  ],
   'GET /api/v1/deliveries/export.xlsx': ['manager', 'inspector_kpp', 'contractor', 'monitor'],
   // deliveries.ts:943 — hard-delete: admin всегда; manager/inspector только для
   // draft/not_filled (инспектор — в пределах своего объекта, и получает 403, а

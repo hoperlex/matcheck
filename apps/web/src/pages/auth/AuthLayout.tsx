@@ -4,6 +4,9 @@ import { useNavigate } from 'react-router-dom';
 
 const { useBreakpoint } = Grid;
 
+/** Название и подзаголовок портала для страниц единого входа su10. */
+export const MATBALANS_BRAND = { name: 'Матбаланс', tagline: 'Приёмка материалов на объектах' };
+
 /**
  * Двухколоночный макет для страниц входа/регистрации. Слева — минималистичная
  * брендовая панель: логотип «М», надпись «Приёмка материалов» и вход для
@@ -17,12 +20,20 @@ const { useBreakpoint } = Grid;
 export function AuthLayout({
   title,
   subtitle,
+  brand,
   children,
 }: {
   title: string;
   subtitle?: string;
+  /**
+   * Название портала в брендовой панели. С единым входом su10 портал
+   * называется «Матбаланс» (так он подписан и в su10); без него — прежнее
+   * «Приёмка материалов».
+   */
+  brand?: { name: string; tagline?: string };
   children: ReactNode;
 }): JSX.Element {
+  const brandName = brand?.name ?? 'Приёмка материалов';
   const screens = useBreakpoint();
   const twoCol = Boolean(screens.lg);
   const navigate = useNavigate();
@@ -45,8 +56,13 @@ export function AuthLayout({
         >
           <img src="/favicon.svg" alt="" width={72} height={72} style={{ borderRadius: 18 }} />
           <Typography.Title style={{ margin: 0, fontSize: 38, fontWeight: 700 }}>
-            Приёмка материалов
+            {brandName}
           </Typography.Title>
+          {brand?.tagline ? (
+            <Typography.Text type="secondary" style={{ fontSize: 17, marginTop: -12 }}>
+              {brand.tagline}
+            </Typography.Text>
+          ) : null}
           {/*
             Вход для поставщика: логина у него нет и не будет, а документы
             присылать надо. Ведём на /uploads, где та же форма уже раскрыта, —
@@ -77,7 +93,7 @@ export function AuthLayout({
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 20 }}>
               <img src="/favicon.svg" alt="" width={36} height={36} style={{ borderRadius: 9 }} />
               <Typography.Text strong style={{ fontSize: 17 }}>
-                Приёмка материалов
+                {brandName}
               </Typography.Text>
             </div>
           )}

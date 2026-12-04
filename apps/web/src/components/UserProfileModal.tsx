@@ -10,11 +10,15 @@ import {
   Space,
   Typography,
   message,
+  type FormInstance,
 } from 'antd';
-import { LogoutOutlined, PhoneOutlined } from '@ant-design/icons';
+import { KeyOutlined, LogoutOutlined, PhoneOutlined } from '@ant-design/icons';
 import type { UserDto } from '@matcheck/contracts';
 import { api, ApiError } from '../services/api';
+import { localizeApiError } from '../services/errorMessages';
+import { ssoEnabled, useAuthConfig } from '../services/authConfig';
 import { useAuthStore } from '../stores/auth';
+import { useLogout } from './useLogout';
 
 /**
  * Личный кабинет: модалка с двумя секциями.
@@ -30,17 +34,19 @@ import { useAuthStore } from '../stores/auth';
  *    знания текущего пароля он не сможет угнать учётку через смену.
  *    После успеха сервер ставит sessionsInvalidatedAt = now → старые
  *    refresh-токены перестают работать, текущая сессия живёт дальше.
+ *
+ *    С единым входом su10 пароль офиса живёт в su10: в режиме keycloak вместо
+ *    формы — ссылка «Сменить пароль» в кабинет su10 (роль планшета пароль
+ *    сохраняет); в смешанном режиме — и ссылка, и форма (парольный вход ещё
+ *    работает, а вошедшему через su10 сервер ответит sso_only).
+ *
+ * Выход — с повторами и «Выход не завершён» (components/useLogout.ts): в su10
+ * уходим только после того, как сервер подтвердил выход из портала.
  */
-export function UserProfileModal({
-  open,
-  onClose,
-  onLogout,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onLogout: () => void;
-}) {
+export function UserProfileModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const user = useAuthStore((s) => s.user);
+  const { config } = useAuthConfig();
+  const { pending: loggingOut, failed: logoutFailed, logout, retry } = useLogout();
   const setUser = useAuthStore((s) => s.setUser);
   const [profileForm] = Form.useForm<{ fullName: string; phone: string }>();
   const [passwordForm] = Form.useForm<{
@@ -100,11 +106,26 @@ export function UserProfileModal({
       message.success('Пароль изменён');
       passwordForm.resetFields();
     } catch (err) {
-      message.error(err instanceof ApiError ? err.message : 'Не удалось сменить пароль');
+      if (err instanceof ApiError && err.code === 'sso_only') {
+        message.error(localizeApiError(err));
+      } else {
+        message.error(err instanceof ApiError ? err.message : 'Не удалось сменить пароль');
+      }
     } finally {
       setSavingPassword(false);
     }
   }
+
+  // Пароль офиса в режиме keycloak — только в su10; роль планшета (по
+  // умолчанию AUTH_PASSWORD_ROLES = inspector_kpp) входит по паролю, как раньше.
+  const mode = config?.mode ?? 'password';
+  const ssoOnlyPassword = mode === 'keycloak' && user.role !== 'inspector_kpp';
+  const accountUrl = ssoEnabled(config) ? (config?.accountUrl ?? null) : null;
+  const accountLink = accountUrl ? (
+    <Button icon={<KeyOutlined />} href={accountUrl} target="_blank" rel="noopener noreferrer">
+      Сменить пароль
+    </Button>
+  ) : null;
 
   return (
     <Modal
@@ -124,24 +145,58 @@ export function UserProfileModal({
       // случайно не нажали в сайдбаре). Popconfirm защищает от случайного
       // клика «Выйти», когда хотели «Закрыть».
       footer={
-        <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Popconfirm
-            title="Выйти из системы?"
-            description="Все несохранённые изменения будут потеряны."
-            okText="Выйти"
-            cancelText="Отмена"
-            okButtonProps={{ danger: true }}
-            onConfirm={onLogout}
-            placement="topLeft"
-          >
-            <Button danger icon={<LogoutOutlined />}>
-              Выход
-            </Button>
-          </Popconfirm>
+        <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
+          <Space wrap>
+            <Popconfirm
+              title="Выйти из системы?"
+              description="Все несохранённые изменения будут потеряны."
+              okText="Выйти"
+              cancelText="Отмена"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void logout()}
+              placement="topLeft"
+            >
+              <Button danger icon={<LogoutOutlined />} loading={loggingOut}>
+                Выход
+              </Button>
+            </Popconfirm>
+            {/* «Выйти везде» гасит все сессии единого входа этого человека —
+                например, если забыл выйти на чужом компьютере. */}
+            {ssoEnabled(config) ? (
+              <Popconfirm
+                title="Выйти на всех устройствах?"
+                description="Завершатся все ваши сессии единого входа в портале."
+                okText="Выйти везде"
+                cancelText="Отмена"
+                okButtonProps={{ danger: true }}
+                onConfirm={() => void logout({ everywhere: true })}
+                placement="topLeft"
+              >
+                <Button type="link" danger disabled={loggingOut}>
+                  Выйти везде
+                </Button>
+              </Popconfirm>
+            ) : null}
+          </Space>
           <Button onClick={onClose}>Закрыть</Button>
         </Space>
       }
     >
+      {logoutFailed ? (
+        // Сервер выход не подтвердил: в su10 не уходим, иначе на общем
+        // компьютере осталась бы живая сессия портала.
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="Выход не завершён — нет связи."
+          action={
+            <Button size="small" loading={loggingOut} onClick={() => void retry()}>
+              Повторить
+            </Button>
+          }
+        />
+      ) : null}
       <Typography.Title level={5} style={{ marginTop: 0 }}>
         Профиль
       </Typography.Title>
@@ -188,6 +243,49 @@ export function UserProfileModal({
       <Typography.Title level={5} style={{ marginTop: 0 }}>
         Смена пароля
       </Typography.Title>
+      {ssoOnlyPassword ? (
+        <Space direction="vertical">
+          <Typography.Text type="secondary">
+            Вы входите через единый вход su10 — пароль меняется в кабинете su10.
+          </Typography.Text>
+          {accountLink}
+        </Space>
+      ) : (
+        <>
+          {accountLink ? (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="Входите через единый вход su10? Пароль меняется в кабинете su10."
+              action={accountLink}
+            />
+          ) : null}
+          <PasswordForm
+            passwordForm={passwordForm}
+            savingPassword={savingPassword}
+            onChangePassword={onChangePassword}
+          />
+        </>
+      )}
+    </Modal>
+  );
+}
+
+type PasswordValues = { currentPassword: string; newPassword: string; repeatPassword: string };
+
+/** Форма смены пароля matcheck — для парольного входа. */
+function PasswordForm({
+  passwordForm,
+  savingPassword,
+  onChangePassword,
+}: {
+  passwordForm: FormInstance<PasswordValues>;
+  savingPassword: boolean;
+  onChangePassword: (values: PasswordValues) => Promise<void>;
+}) {
+  return (
+    <>
       <Alert
         type="info"
         showIcon
@@ -235,6 +333,6 @@ export function UserProfileModal({
           Сменить пароль
         </Button>
       </Form>
-    </Modal>
+    </>
   );
 }

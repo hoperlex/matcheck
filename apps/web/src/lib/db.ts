@@ -120,6 +120,60 @@ let dbPromise: Promise<IDBPDatabase<MatcheckDB>> | null = null;
 const DB_VERSION = 4;
 
 /**
+ * Прежняя общая база всех, кто входил в этом браузере. С баз на пользователя
+ * (единый вход su10) новая сборка её только читает — см. services/legacyQueue.ts.
+ * Старая вкладка, открытая до обновления, по-прежнему пишет и отправляет из неё.
+ */
+export const LEGACY_DB_NAME = 'matcheck';
+
+/**
+ * У каждого пользователя своя база: очередь правок, черновики, фото, курсор и
+ * кеш одного человека не видны другому, вошедшему в том же браузере, и не
+ * стираются его входом. Схема та же, меняется только имя. Переход с пароля на
+ * su10 сохраняет users.id, поэтому база и очередь продолжаются.
+ */
+export function userDbName(userId: string): string {
+  return `matcheck:u:${userId}`;
+}
+
+/** Чья база сейчас открыта (id пользователя вкладки). null — никто не вошёл. */
+let ownerId: string | null = null;
+
+/**
+ * Работа с базой невозможна: во вкладке никто не вошёл или пользователь
+ * сменился, пока шла операция. Такую ошибку нельзя чинить повтором в «текущей»
+ * базе — это была бы база другого человека.
+ */
+export class LocalDbOwnerError extends Error {
+  constructor(public reason: 'no_owner' | 'owner_changed') {
+    super(
+      reason === 'no_owner'
+        ? 'Локальная база недоступна: пользователь не определён'
+        : 'Пользователь во вкладке сменился — операция с локальной базой прервана',
+    );
+    this.name = 'LocalDbOwnerError';
+  }
+}
+
+export function getDbOwner(): string | null {
+  return ownerId;
+}
+
+/**
+ * Переключить вкладку на базу пользователя `userId` (null — никого). Прежнее
+ * соединение закрывается: начатые на нём транзакции браузер доводит до конца,
+ * новые падают как «connection is closing», и withDb не повторяет их в чужой
+ * базе (LocalDbOwnerError).
+ */
+export function setDbOwner(userId: string | null): void {
+  if (userId === ownerId) return;
+  const prev = dbPromise;
+  dbPromise = null;
+  ownerId = userId;
+  if (prev) void prev.then((d) => d.close()).catch(() => undefined);
+}
+
+/**
  * Событие жизненного цикла соединения. Раньше вкладка узнавала о закрытом
  * соединении единственным способом — падением транзакции у пользователя
  * («Не удалось добавить фото: The database connection is closing»), и в
@@ -175,11 +229,34 @@ export function isConnectionClosingError(err: unknown): boolean {
   return /clos(ing|ed)/i.test(message);
 }
 
+/** База текущего пользователя вкладки. Без владельца — отказ (LocalDbOwnerError). */
 export function db(): Promise<IDBPDatabase<MatcheckDB>> {
   if (dbPromise) return dbPromise;
+  if (!ownerId) return Promise.reject(new LocalDbOwnerError('no_owner'));
+  const opened: Promise<IDBPDatabase<MatcheckDB>> = openMatcheckDb(userDbName(ownerId));
+  dbPromise = opened;
+  // Отказ открытия тоже нельзя кэшировать навсегда: без сброса вкладка до
+  // самой перезагрузки отдавала бы одну и ту же отклонённую попытку.
+  void opened.catch((err: unknown) => {
+    const { name, message } = (err ?? {}) as { name?: unknown; message?: unknown };
+    reportDbEvent('open_failed', {
+      name: typeof name === 'string' ? name : undefined,
+      message: typeof message === 'string' ? message : undefined,
+    });
+    forgetConnection(opened);
+  });
+  return opened;
+}
+
+/**
+ * Открыть базу со схемой портала под именем `name`. Отдельно от db(), чтобы
+ * перенос из прежней общей базы (services/legacyQueue.ts) и тесты открывали
+ * базу конкретного пользователя тем же кодом миграций.
+ */
+export function openMatcheckDb(name: string): Promise<IDBPDatabase<MatcheckDB>> {
   // Колбэки ниже замыкаются на `opened`, чтобы сбрасывать кэш только свой:
   // вызываются они асинхронно, когда переменная уже инициализирована.
-  const opened: Promise<IDBPDatabase<MatcheckDB>> = openDB<MatcheckDB>('matcheck', DB_VERSION, {
+  const opened: Promise<IDBPDatabase<MatcheckDB>> = openDB<MatcheckDB>(name, DB_VERSION, {
     blocked(currentVersion, blockedVersion) {
       // Наше открытие ждёт чужого соединения — прямой признак, что открыта
       // вторая вкладка со старым бандлом.
@@ -286,17 +363,6 @@ export function db(): Promise<IDBPDatabase<MatcheckDB>> {
       }
     },
   });
-  dbPromise = opened;
-  // Отказ открытия тоже нельзя кэшировать навсегда: без сброса вкладка до
-  // самой перезагрузки отдавала бы одну и ту же отклонённую попытку.
-  void opened.catch((err: unknown) => {
-    const { name, message } = (err ?? {}) as { name?: unknown; message?: unknown };
-    reportDbEvent('open_failed', {
-      name: typeof name === 'string' ? name : undefined,
-      message: typeof message === 'string' ? message : undefined,
-    });
-    forgetConnection(opened);
-  });
   return opened;
 }
 
@@ -307,12 +373,28 @@ export function db(): Promise<IDBPDatabase<MatcheckDB>> {
  * Повтор ровно один и только на ошибке закрывающегося соединения: `fn`
  * получает НОВЫЙ хэндл, поэтому обязана быть идемпотентной — все вызовы ниже
  * либо читают, либо пишут запись по известному ключу.
+ *
+ * `owner` — чья база ожидается. Операция, начатая для одного пользователя и
+ * продолжающаяся после сетевого запроса (ответ /sync, фиксация отправленной
+ * правки), передаёт его явно: если во вкладке уже другой человек, работа
+ * отменяется (LocalDbOwnerError), а не ложится в его базу. По умолчанию —
+ * владелец на момент вызова. Повтор после закрытия соединения тоже не
+ * выполняется, если за это время сменился владелец: закрытие и было сменой.
  */
-export async function withDb<T>(fn: (dbi: IDBPDatabase<MatcheckDB>) => Promise<T>): Promise<T> {
+export async function withDb<T>(
+  fn: (dbi: IDBPDatabase<MatcheckDB>) => Promise<T>,
+  owner?: string | null,
+): Promise<T> {
+  const expected = owner === undefined ? ownerId : owner;
+  if (!expected) throw new LocalDbOwnerError('no_owner');
+  if (expected !== ownerId) throw new LocalDbOwnerError('owner_changed');
   const first = db();
   try {
     return await fn(await first);
   } catch (err) {
+    // Пользователь сменился, пока шла работа: соединение закрыли мы сами, и
+    // любая ошибка здесь — следствие этого (формулировка у браузеров разная).
+    if (ownerId !== expected) throw new LocalDbOwnerError('owner_changed');
     if (!isConnectionClosingError(err)) throw err;
     reportDbEvent('reopen_after_closing');
     forgetConnection(first);
@@ -320,11 +402,18 @@ export async function withDb<T>(fn: (dbi: IDBPDatabase<MatcheckDB>) => Promise<T
   }
 }
 
-export async function getSetting<T = unknown>(key: string): Promise<T | null> {
-  const row = await withDb((dbi) => dbi.get('settings', key));
+export async function getSetting<T = unknown>(
+  key: string,
+  owner?: string | null,
+): Promise<T | null> {
+  const row = await withDb((dbi) => dbi.get('settings', key), owner);
   return (row?.value as T) ?? null;
 }
 
-export async function setSetting(key: string, value: unknown): Promise<void> {
-  await withDb((dbi) => dbi.put('settings', { key, value }));
+export async function setSetting(
+  key: string,
+  value: unknown,
+  owner?: string | null,
+): Promise<void> {
+  await withDb((dbi) => dbi.put('settings', { key, value }), owner);
 }

@@ -7,9 +7,10 @@
  * подставила бы сохранённую копию. Поэтому:
  *  - снимки операций наблюдателю не пишутся и не читаются;
  *  - запоздалый ответ /sync в его базу не ложится;
- *  - база очищается, когда наблюдатель участвует в смене доступа (другой
- *    человек в том же браузере, смена роли или объектов) — и только тогда:
- *    у инспектора в очереди лежат неотправленные правки;
+ *  - его база очищается, когда он участвует в смене своего доступа (смена
+ *    роли или объектов). С баз на пользователя (единый вход su10) база у
+ *    каждого своя: вход наблюдателя в том же браузере ничего не стирает у
+ *    менеджера — у того в очереди могут лежать неотправленные правки;
  *  - запомненный фильтр «Объект» сужается до его объектов.
  */
 import 'fake-indexeddb/auto';
@@ -22,6 +23,8 @@ vi.mock('./api', () => ({
 }));
 
 const { useAuthStore } = await import('../stores/auth');
+// База переключается вслед за пользователем стора (как в приложении).
+await import('./localDbOwner');
 const { useGlobalFiltersStore } = await import('../stores/globalFilters');
 const { withDb, getSetting, setSetting } = await import('../lib/db');
 const deliveries = await import('./deliveries');
@@ -55,17 +58,21 @@ function deliveryOn(id: string, siteId: string): Delivery {
   return { id, siteId, version: 1 } as unknown as Delivery;
 }
 
-async function clearAll() {
-  await withDb(async (dbi) => {
-    for (const name of ['deliveries', 'shipments', 'source_documents', 'photos', 'mutations', 'references', 'settings'] as const) {
-      await dbi.clear(name);
-    }
-  });
+async function deleteAllDbs() {
+  for (const { name } of await indexedDB.databases()) {
+    if (!name) continue;
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = () => resolve();
+      req.onblocked = () => resolve();
+      req.onerror = () => resolve();
+    });
+  }
 }
 
 beforeEach(async () => {
-  await clearAll();
   useAuthStore.getState().clear();
+  await deleteAllDbs();
   useGlobalFiltersStore.getState().reset();
   vi.mocked(api.get).mockReset();
 });
@@ -126,37 +133,49 @@ describe('наблюдатель не пользуется локальной б
 describe('ключ доступа локальной базы', () => {
   async function seedManagerData() {
     useAuthStore.getState().setUser(MANAGER);
+    await reconcileLocalAccess(MANAGER);
     await deliveries.upsertServerSnapshot([deliveryOn('d-1', SITE_C)]);
     await setSetting('sync_cursor', '2026-11-17T09:00:00Z');
   }
 
-  it('менеджер → наблюдатель в том же браузере: база и курсор очищены', async () => {
+  it('менеджер → наблюдатель в том же браузере: база менеджера цела, у наблюдателя своя', async () => {
     await seedManagerData();
-    await reconcileLocalAccess(MANAGER);
-    expect(await reconcileLocalAccess(OBSERVER)).toBe(true);
+    useAuthStore.getState().setUser(OBSERVER);
+    expect(await reconcileLocalAccess(OBSERVER)).toBe('initialized');
     expect(await withDb((dbi) => dbi.count('deliveries'))).toBe(0);
     expect(await getSetting('sync_cursor')).toBeNull();
+
+    useAuthStore.getState().setUser(MANAGER);
+    expect(await reconcileLocalAccess(MANAGER)).toBe('none');
+    expect(await withDb((dbi) => dbi.count('deliveries'))).toBe(1);
+    expect(await getSetting('sync_cursor')).toBe('2026-11-17T09:00:00Z');
   });
 
-  it('смена объектов наблюдателя очищает; тот же ключ — нет', async () => {
+  it('смена объектов наблюдателя очищает его базу; тот же ключ — нет', async () => {
+    useAuthStore.getState().setUser(OBSERVER);
     await reconcileLocalAccess(OBSERVER);
-    expect(await reconcileLocalAccess(OBSERVER)).toBe(false);
-    expect(await reconcileLocalAccess({ ...OBSERVER, siteIds: [SITE_A] })).toBe(true);
+    expect(await reconcileLocalAccess(OBSERVER)).toBe('none');
+    expect(await reconcileLocalAccess({ ...OBSERVER, siteIds: [SITE_A] })).toBe('wiped');
   });
 
-  it('наблюдатель → менеджер: очищено (база наполнялась под другим доступом)', async () => {
-    await reconcileLocalAccess(OBSERVER);
-    expect(await reconcileLocalAccess(MANAGER)).toBe(true);
+  it('тот же человек: наблюдатель → менеджер — его база очищена (наполнялась под другим доступом)', async () => {
+    const asObserver = { ...MANAGER, role: 'observer' as const, siteIds: [SITE_A] };
+    useAuthStore.getState().setUser(asObserver);
+    await reconcileLocalAccess(asObserver);
+    await withDb((dbi) => dbi.put('references', { id: 'r-1', kind: 'site' } as never));
+    useAuthStore.getState().setUser(MANAGER);
+    expect(await reconcileLocalAccess(MANAGER)).toBe('wiped');
+    expect(await withDb((dbi) => dbi.count('references'))).toBe(0);
   });
 
-  it('без наблюдателя в переходе — не трогаем: у инспектора могут лежать неотправленные правки', async () => {
+  it('без наблюдателя в переходе — очередь цела: у инспектора могут лежать неотправленные правки', async () => {
     const inspector = { ...userOf('inspector_kpp', '33333333-3333-4333-8333-333333333333'), siteId: SITE_A };
     useAuthStore.getState().setUser(inspector);
     await reconcileLocalAccess(inspector);
     await withDb((dbi) =>
       dbi.put('mutations', { id: 'm-1', entityId: 'd-1' } as never),
     );
-    expect(await reconcileLocalAccess({ ...inspector, siteId: SITE_B })).toBe(false);
+    expect(await reconcileLocalAccess({ ...inspector, siteId: SITE_B })).toBe('cache_reset');
     expect(await withDb((dbi) => dbi.count('mutations'))).toBe(1);
   });
 });

@@ -10,6 +10,26 @@ import { z } from 'zod';
 // (см. waybill-batch.parser.ts): пакет фото загружается одним POST,
 // LLM классифицирует каждый файл и возвращает массив документов разных форм.
 // Один пакет может породить N source_documents (см. source_bundles).
+/**
+ * Как сторона документа сопоставлена со справочником «Контрагенты заказчика»
+ * (domain/directories/party-canonical.ts):
+ *   by_inn            — по ИНН, название подтверждает;
+ *   by_name           — ИНН не прочитан, название совпало с одной записью;
+ *   name_inn_conflict — ИНН из справочника, а название чужое: не подменено;
+ *   inn_suggestion    — ИНН невалиден и на одну цифру от записи с тем же названием;
+ *   manual            — выбрано вручную в карточке;
+ *   none              — не сопоставлено.
+ */
+export const PartyMatchSchema = z.object({
+  mode: z.enum(['by_inn', 'by_name', 'name_inn_conflict', 'inn_suggestion', 'manual', 'none']),
+  /** Для inn_suggestion: ИНН записи и её название. */
+  suggestedInn: z.string().nullable().optional(),
+  suggestedName: z.string().nullable().optional(),
+  /** Для name_inn_conflict: чьё название у этого ИНН в справочнике. */
+  innOwnerName: z.string().nullable().optional(),
+});
+export type PartyMatch = z.infer<typeof PartyMatchSchema>;
+
 export const SourceKindSchema = z.enum(['upd', 'request', 'transport_waybill', 'os2_transfer']);
 export const SourceOriginSchema = z.enum(['edo_diadoc', 'manual_xml', 'manual_pdf', 'mail']);
 export const SourceStatusSchema = z.enum([
@@ -303,6 +323,13 @@ export const UpdWarningNameSchema = z.enum([
   // «поставщик + номер + дата» бывает и у разных отгрузок, а цена ошибки
   // несимметрична: скрытый документ означает недостачу материалов в приёмке.
   'duplicate_unconfirmed',
+  // Итог документа (и его НДС) побайтно равен сумме ПОСЛЕДНЕЙ строки, хотя
+  // строк больше одной и их сумма с итогом не сходится. Так выглядит документ,
+  // у которого строка «Всего к оплате» не видна (второй лист не сфотографирован)
+  // или прочитана не та строка: модель берёт итогом сумму последней позиции. За
+  // 30 дней до 24.11.2026 — 44 документа, все из сборки. Данные не меняются:
+  // исправить итог суммой строк значило бы спрятать недостающий лист.
+  'total_equals_last_row',
   // ── Пакетные предупреждения ────────────────────────────────────────────────
   // Три следующих имени относятся не к числам документа, а к его пакету: они
   // говорят, что при нарезке многостраничного файла что-то могло потеряться.
@@ -741,6 +768,14 @@ export const SourceDocumentSchema = z.object({
   supplierInn: z.string().nullable().optional(),
   buyerInn: z.string().nullable().optional(),
   consigneeInn: z.string().nullable().optional(),
+  // Единое название сторон (миграция 0158): buyerName/consigneeName при
+  // включённом показе — название из «Контрагентов заказчика», а здесь —
+  // прочитанное в документе (для подсказки «в документе: …») и как сторона
+  // сопоставлена со справочником. Только для портала; /sync их не отдаёт.
+  buyerNameRead: z.string().nullable().optional(),
+  consigneeNameRead: z.string().nullable().optional(),
+  buyerPartyMatch: PartyMatchSchema.nullable().optional(),
+  consigneePartyMatch: PartyMatchSchema.nullable().optional(),
   // Проверка ИНН поставщика при распознавании (миграция 0138): исправлен ли
   // он и откуда. Только для карточки портала; /sync поле не отдаёт.
   supplierInnCheck: SupplierInnCheckSchema.nullable().optional(),

@@ -4,8 +4,9 @@ import type {
   PhotoPresignResponse,
 } from '@matcheck/contracts';
 import { api, apiUploadPhoto } from './api';
-import { withDb, type OperationKind } from '../lib/db';
+import { getDbOwner, withDb, type OperationKind } from '../lib/db';
 import { backoffMs, classifyUploadError, toErrorInfo } from './uploadRetryPolicy';
+import { isSessionHold } from './sessionHold';
 
 /**
  * Подписчики на завершение отправки фото. Нужны из-за фонового цикла:
@@ -211,8 +212,17 @@ export async function capturePhoto(
   return { id: photoId, uploadPromise };
 }
 
-export async function uploadPhoto(photoId: string): Promise<void> {
-  const p = await withDb((dbi) => dbi.get('photos', photoId));
+/**
+ * Отправить фото из базы пользователя `owner` (по умолчанию — текущего).
+ * Фото снято этим человеком и уходит только от его имени: если во вкладке уже
+ * другой, запросы не уйдут (account_changed), а результат не ляжет в чужую
+ * базу.
+ */
+export async function uploadPhoto(
+  photoId: string,
+  owner: string | null = getDbOwner(),
+): Promise<void> {
+  const p = await withDb((dbi) => dbi.get('photos', photoId), owner);
   if (!p || p.uploaded || !p.blob) return;
 
   // Любой исход попытки меняет то, что должна показать галерея: успех — id-swap
@@ -220,20 +230,24 @@ export async function uploadPhoto(photoId: string): Promise<void> {
   // там, и там; фоновому циклу retryPendingUploads это единственный способ
   // сообщить UI, что кэш ['photos-local', ...] устарел.
   try {
-    const presign = await api.post<PhotoPresignResponse>('/photos/presign', {
-      operationKind: p.operationKind,
-      operationId: p.deliveryId,
-      // deliveryId оставляем для совместимости со старым сервером (≤ Phase 1).
-      deliveryId: p.operationKind === 'delivery' ? p.deliveryId : undefined,
-      kind: p.kind,
-      contentHash: p.contentHash,
-      idempotencyKey: p.idempotencyKey,
-      contentType: 'image/jpeg',
-      thumbContentHash: p.thumbBlob ? await sha256Hex(p.thumbBlob) : undefined,
-      // Этап нужен и приёмке, и отгрузке. Без поля сервер пишет 'before', и
-      // фото «2 этапа» отгрузки уходили в 1-й.
-      stage: p.stage,
-    });
+    const presign = await api.post<PhotoPresignResponse>(
+      '/photos/presign',
+      {
+        operationKind: p.operationKind,
+        operationId: p.deliveryId,
+        // deliveryId оставляем для совместимости со старым сервером (≤ Phase 1).
+        deliveryId: p.operationKind === 'delivery' ? p.deliveryId : undefined,
+        kind: p.kind,
+        contentHash: p.contentHash,
+        idempotencyKey: p.idempotencyKey,
+        contentType: 'image/jpeg',
+        thumbContentHash: p.thumbBlob ? await sha256Hex(p.thumbBlob) : undefined,
+        // Этап нужен и приёмке, и отгрузке. Без поля сервер пишет 'before', и
+        // фото «2 этапа» отгрузки уходили в 1-й.
+        stage: p.stage,
+      },
+      { asUser: owner },
+    );
 
     // Байты уходят на НАШ домен, а в S3 их кладёт сервер. Прямой PUT по
     // presign.uploadUrl из браузера не проходит preflight — у бакета нет
@@ -248,6 +262,7 @@ export async function uploadPhoto(photoId: string): Promise<void> {
       `/photos/${presign.photoId}/content`,
       p.blob,
       p.thumbBlob,
+      { asUser: owner },
     );
 
     // Файл уже на сервере — а запись результата шла в ту же незащищённую базу,
@@ -295,14 +310,18 @@ export async function uploadPhoto(photoId: string): Promise<void> {
       if (presign.photoId !== p.id) await store.delete(p.id);
       await tx.done;
       return true;
-    });
+    }, owner);
 
     if (!kept) {
-      await api.delete(`/photos/${presign.photoId}`).catch(() => undefined);
+      await api.delete(`/photos/${presign.photoId}`, { asUser: owner }).catch(() => undefined);
       return;
     }
   } catch (err) {
-    await recordUploadFailure(p.id, err);
+    // Отказ из-за сессии (401, простой, смена аккаунта, отзыв доступа) — не
+    // неудача фото: ни backoff, ни «заблокировано». Раньше 401 считался
+    // терминальным (uploadRetryPolicy: прочие 4xx), и фото навсегда вставало
+    // в blocked, хотя после входа ушло бы без проблем.
+    if (!isSessionHold(err)) await recordUploadFailure(p.id, err, owner);
     throw err;
   } finally {
     notifyPhotoSettled(p.operationKind, p.deliveryId);
@@ -315,7 +334,7 @@ export async function uploadPhoto(photoId: string): Promise<void> {
  * → capped backoff. Локальная копия фото сохраняется всегда — она может быть
  * единственной.
  */
-async function recordUploadFailure(id: string, err: unknown): Promise<void> {
+async function recordUploadFailure(id: string, err: unknown, owner: string | null): Promise<void> {
   const info = toErrorInfo(err);
   const cls = classifyUploadError(info);
   await withDb(async (dbi) => {
@@ -342,7 +361,7 @@ async function recordUploadFailure(id: string, err: unknown): Promise<void> {
         lastUploadError,
       });
     }
-  });
+  }, owner);
 }
 
 /**
@@ -416,7 +435,7 @@ function canRecoverBlocked(p: {
 }
 
 /** Снимает blocked и ставит отметку попытки — одной транзакцией. false — уже не нужно. */
-async function markRecoveryTried(id: string): Promise<boolean> {
+async function markRecoveryTried(id: string, owner: string | null): Promise<boolean> {
   return withDb(async (dbi) => {
     const tx = dbi.transaction('photos', 'readwrite');
     const store = tx.objectStore('photos');
@@ -433,10 +452,14 @@ async function markRecoveryTried(id: string): Promise<boolean> {
     });
     await tx.done;
     return true;
-  });
+  }, owner);
 }
 
 export async function retryPendingUploads(): Promise<void> {
+  // Фото — из базы того, кто сейчас во вкладке; проход идёт от его имени, и
+  // смена аккаунта посреди прохода его прерывает (isSessionHold ниже).
+  const owner = getDbOwner();
+  if (!owner) return;
   await withPhotoRetryLock(async () => {
     // Под тем же Web Lock: чистка ходит по всем фото, и две вкладки не должны
     // делать это одновременно. Неудача чистки не должна мешать отправке.
@@ -449,7 +472,7 @@ export async function retryPendingUploads(): Promise<void> {
       }
     }
     // getAll ВНУТРИ лока: к моменту захвата другая вкладка могла изменить записи.
-    const all = await withDb((dbi) => dbi.getAll('photos'));
+    const all = await withDb((dbi) => dbi.getAll('photos'), owner);
     const now = Date.now();
     for (const p of all) {
       if (p.uploaded) continue;
@@ -459,17 +482,20 @@ export async function retryPendingUploads(): Promise<void> {
       // Операция должна быть уже на сервере, иначе /photos/presign даст 404.
       // Ждём следующего прохода runSync после успешного push *_upsert.
       if (p.operationKind === 'shipment') {
-        const sh = await withDb((dbi) => dbi.get('shipments', p.deliveryId));
+        const sh = await withDb((dbi) => dbi.get('shipments', p.deliveryId), owner);
         if (!sh || sh.server === null) continue;
       } else {
-        const dlv = await withDb((dbi) => dbi.get('deliveries', p.deliveryId));
+        const dlv = await withDb((dbi) => dbi.get('deliveries', p.deliveryId), owner);
         if (!dlv || dlv.server === null) continue;
       }
-      if (recoverable && !(await markRecoveryTried(p.id))) continue;
+      if (recoverable && !(await markRecoveryTried(p.id, owner))) continue;
       try {
-        await uploadPhoto(p.id);
-      } catch {
+        await uploadPhoto(p.id, owner);
+      } catch (err) {
         // Состояние (backoff/blocked) уже записано в uploadPhoto → recordUploadFailure.
+        // Сессия кончилась, простой или смена аккаунта — остальные фото упрутся
+        // в то же самое; замок не держим и ничего не ждём.
+        if (isSessionHold(err)) return;
       }
     }
   });

@@ -15,6 +15,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PhotoRecord } from '../lib/db';
+import type * as ApiModuleNs from './api';
 
 const mocks = vi.hoisted(() => ({
   apiPost: vi.fn(),
@@ -22,9 +23,11 @@ const mocks = vi.hoisted(() => ({
   apiUploadPhoto: vi.fn(),
 }));
 
-vi.mock('./api', () => ({
+vi.mock('./api', async () => ({
   api: { post: mocks.apiPost, delete: mocks.apiDelete },
   apiUploadPhoto: mocks.apiUploadPhoto,
+  // Разбор отказов (sessionHold.ts) сверяет класс ошибки.
+  ApiError: (await vi.importActual<typeof ApiModuleNs>('./api')).ApiError,
 }));
 
 const {
@@ -36,6 +39,8 @@ const {
   retryPendingUploads,
 } = await import('./photoPipeline');
 const { db } = await import('../lib/db');
+// Локальная база — своя у каждого пользователя (lib/db.ts): тест работает в базе одного.
+(await import('../lib/db')).setDbOwner('u-test');
 
 const LOCAL_ID = 'local-uuid';
 const SERVER_ID = 'server-uuid';
@@ -166,6 +171,7 @@ describe('uploadPhoto — отправка через API-прокси', () => {
         operationId: 'shipment-1',
         stage: 'after',
       }),
+      { asUser: 'u-test' },
     );
   });
 
@@ -271,6 +277,7 @@ describe('capturePhoto — этап операции', () => {
       expect(mocks.apiPost).toHaveBeenCalledWith(
         '/photos/presign',
         expect.objectContaining({ operationKind, stage: 'before' }),
+        { asUser: 'u-test' },
       );
       expect(await readPhoto('after-photo')).toMatchObject({ stage: 'after' });
       expect(await readPhoto(SERVER_ID)).toMatchObject({ stage: 'before', uploaded: true });
@@ -404,6 +411,7 @@ describe('capturePhoto — операция ещё не создана на се
       expect(mocks.apiPost).toHaveBeenCalledWith(
         '/photos/presign',
         expect.objectContaining({ operationKind, operationId }),
+        { asUser: 'u-test' },
       );
       expect(await readPhoto(SERVER_ID)).toMatchObject({ uploaded: true });
     },

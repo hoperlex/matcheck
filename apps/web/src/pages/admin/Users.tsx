@@ -2,7 +2,10 @@ import { useMemo, useState } from 'react';
 import {
   Alert,
   Button,
+  Form,
   Input,
+  Modal,
+  Popconfirm,
   Select,
   Switch,
   Tag,
@@ -11,18 +14,28 @@ import {
   Space,
   message,
 } from 'antd';
-import { EditOutlined, LinkOutlined, PhoneOutlined, SearchOutlined } from '@ant-design/icons';
+import {
+  EditOutlined,
+  LinkOutlined,
+  PhoneOutlined,
+  PlusOutlined,
+  SearchOutlined,
+} from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
+  AdminUserDto,
   CustomerCounterparty,
   PasswordResetState,
   PasswordResetStateListResponse,
   Site,
+  TabletUserCreateBody,
   UserAdminPatch,
   UserDto,
   UserRole,
 } from '@matcheck/contracts';
-import { api } from '../../services/api';
+import { api, ApiError } from '../../services/api';
+import { localizeApiError } from '../../services/errorMessages';
+import { IDENTITY_REQUESTS_KEY } from '../../services/identityRequests';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { roleLabel } from '../../shared/constants/roleLabels';
@@ -53,6 +66,23 @@ function hasValidInn(inn: string | null | undefined): boolean {
   return digits.length > 0 && !/^0+$/.test(digits);
 }
 
+/**
+ * Строка списка. Старый API отдавал UserDto без полей единого входа — тогда
+ * связи нет, а парольные действия доступны, как раньше.
+ */
+type UserRow = UserDto & Partial<Pick<AdminUserDto, 'sso' | 'passwordLogin'>>;
+
+/** Есть ли у пользователя вход по паролю в текущем режиме. */
+function hasPasswordLogin(u: UserRow): boolean {
+  return u.passwordLogin !== false;
+}
+
+function ssoSourceLabel(sso: NonNullable<AdminUserDto['sso']>): string {
+  if (sso.autoLinked || sso.source === 'email') return 'авто по почте';
+  if (sso.source === 'request') return 'по заявке';
+  return 'вручную';
+}
+
 export default function AdminUsersPage() {
   const qc = useQueryClient();
   // Страницу можно выдать на просмотр (admin.users:view), а правку — нельзя:
@@ -62,8 +92,9 @@ export default function AdminUsersPage() {
   // обязаны его отражать — иначе каждый из них ответит 403.
   const { can } = usePermissions();
   const canEditUsers = can('admin.users', 'edit');
-  const [editing, setEditing] = useState<UserDto | null>(null);
+  const [editing, setEditing] = useState<UserRow | null>(null);
   const [resetFor, setResetFor] = useState<UserDto | null>(null);
+  const [creatingTablet, setCreatingTablet] = useState(false);
   // Поиск — client-side: бэк /admin/users отдаёт плоский UserDto[] без
   // пагинации, на проде типично ~40-50 пользователей. Server-side q-фильтр
   // тут — overkill: лишний round-trip без выгоды по производительности.
@@ -71,7 +102,7 @@ export default function AdminUsersPage() {
   const [search, setSearch] = useUrlParam('q');
   const list = useQuery({
     queryKey: ['admin', 'users'],
-    queryFn: () => api.get<UserDto[]>('/admin/users'),
+    queryFn: () => api.get<UserRow[]>('/admin/users'),
   });
   // toLocaleLowerCase('ru') корректно опускает кириллицу (включая Ё→ё)
   // в отличие от обычного toLowerCase(), который для русского работает
@@ -123,6 +154,68 @@ export default function AdminUsersPage() {
     },
     onError: (err: Error) => message.error(err.message),
   });
+  // «Отвязать» единый вход: связь снимается, сессии su10 гаснут, заявка
+  // возвращается в «Ожидают»; автоматически учётка больше не привяжется.
+  const unlinkSso = useMutation({
+    mutationFn: (id: string) => api.delete<{ ok: true }>(`/admin/users/${id}/identity`),
+    onSuccess: () => {
+      message.success('Единый вход отвязан');
+      void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
+      void qc.invalidateQueries({ queryKey: IDENTITY_REQUESTS_KEY });
+    },
+    onError: (err: Error) => message.error(localizeApiError(err, err.message)),
+  });
+
+  const ssoCell = (row: UserRow) => {
+    if (row.sso) {
+      return (
+        <Space size={4} wrap>
+          <Tooltip
+            title={
+              row.sso.lastLoginAt
+                ? `Последний вход через su10: ${formatDateTimeRu(row.sso.lastLoginAt)}`
+                : 'Через su10 ещё не входил(а)'
+            }
+          >
+            <Tag color="green" style={{ marginInlineEnd: 0 }}>
+              ✓ связан ({ssoSourceLabel(row.sso)} {formatDateRu(row.sso.linkedAt)})
+            </Tag>
+          </Tooltip>
+          {canEditUsers ? (
+            <Popconfirm
+              title="Отвязать единый вход?"
+              description="Сессии su10 этого пользователя завершатся. Автоматически учётка больше не привяжется — только вручную в «Заявках на доступ»."
+              okText="Отвязать"
+              cancelText="Отмена"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => unlinkSso.mutate(row.id)}
+            >
+              <Button
+                size="small"
+                type="link"
+                danger
+                loading={unlinkSso.isPending && unlinkSso.variables === row.id}
+              >
+                Отвязать
+              </Button>
+            </Popconfirm>
+          ) : null}
+        </Space>
+      );
+    }
+    if (!hasPasswordLogin(row)) {
+      return (
+        <Tooltip title="Пароль офиса отключён: вход только через su10. Привяжите учётку в «Заявках на доступ».">
+          <Tag color="orange">не связан, входа нет</Tag>
+        </Tooltip>
+      );
+    }
+    return (
+      <Typography.Text type="secondary">
+        {row.passwordLogin === true && row.role === 'inspector_kpp' ? 'планшет, пароль' : 'пароль'}
+      </Typography.Text>
+    );
+  };
 
   const PhoneCell = ({ row }: { row: UserDto }) => {
     // Локальный draft, чтобы не дёргать PATCH при каждом нажатии клавиши.
@@ -224,18 +317,27 @@ export default function AdminUsersPage() {
           <Typography.Title level={3} style={{ margin: 0 }}>
             Пользователи
           </Typography.Title>
-          <Input
-            placeholder="Поиск по email или ФИО"
-            allowClear
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
-            style={{ width: 320, maxWidth: '100%' }}
-            // Иначе браузер принимает поле за «логин» и автозаполняет его
-            // email-ом текущего аккаунта (триггерится autofill пароля рядом).
-            autoComplete="off"
-            name="user-search"
-          />
+          <Space wrap>
+            <Input
+              placeholder="Поиск по email или ФИО"
+              allowClear
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
+              style={{ width: 320, maxWidth: '100%' }}
+              // Иначе браузер принимает поле за «логин» и автозаполняет его
+              // email-ом текущего аккаунта (триггерится autofill пароля рядом).
+              autoComplete="off"
+              name="user-search"
+            />
+            {/* Своя регистрация закрывается вместе с паролем офиса, поэтому
+                инспекторов КПП (вход по паролю с планшета) заводит админ. */}
+            {canEditUsers ? (
+              <Button icon={<PlusOutlined />} onClick={() => setCreatingTablet(true)}>
+                Пользователь планшета
+              </Button>
+            ) : null}
+          </Space>
         </Space>
       }
     >
@@ -254,14 +356,14 @@ export default function AdminUsersPage() {
           }
         />
       )}
-      <ResponsiveTable<UserDto>
+      <ResponsiveTable<UserRow>
         items={filteredItems}
         loading={list.isLoading}
         rowKey="id"
         numbered
-        // Колонок десять; на 1024-1366px без минимальной ширины они сжимаются
-        // до нечитаемых 60px. Скроллим саму таблицу, а не страницу.
-        scrollX={1240}
+        // Колонок одиннадцать; на 1024-1366px без минимальной ширины они
+        // сжимаются до нечитаемых 60px. Скроллим саму таблицу, а не страницу.
+        scrollX={1440}
         // Список пользователей приходит целиком, поиск — на клиенте.
         // В ячейках контролы, поэтому значения фильтров заданы явно (tools).
         autoColumnTools={{ total: filteredItems.length }}
@@ -311,6 +413,16 @@ export default function AdminUsersPage() {
             },
           },
           {
+            title: 'Единый вход',
+            key: 'sso',
+            width: 200,
+            render: (_: unknown, row: UserRow) => ssoCell(row),
+            tools: {
+              text: (row) =>
+                row.sso ? 'связан' : hasPasswordLogin(row) ? 'пароль' : 'не связан, входа нет',
+            },
+          },
+          {
             title: 'Активен',
             dataIndex: 'isActive',
             // Ширина под подпись со стрелкой и воронкой в одну строку.
@@ -350,7 +462,7 @@ export default function AdminUsersPage() {
             key: 'actions',
             width: 90,
             align: 'right' as const,
-            render: (_: unknown, row: UserDto) => {
+            render: (_: unknown, row: UserRow) => {
               const reset = resetByUser.get(row.id);
               // Обе кнопки ведут к правке (ссылка на смену пароля — это
               // POST .../password-reset-link). Без права их не рисуем вовсе:
@@ -359,22 +471,26 @@ export default function AdminUsersPage() {
               if (!canEditUsers) return <Typography.Text type="secondary">—</Typography.Text>;
               return (
                 <Space size={0}>
-                  <Tooltip
-                    title={
-                      reset?.requestedAt
-                        ? `Запросил сброс ${formatDateRu(reset.requestedAt)}`
-                        : 'Ссылка на смену пароля'
-                    }
-                  >
-                    <Button
-                      type="text"
-                      // Заявку подсвечиваем: админ должен видеть, кому нужна
-                      // ссылка, не открывая карточки.
-                      danger={Boolean(reset?.requestedAt)}
-                      icon={<LinkOutlined />}
-                      onClick={() => setResetFor(row)}
-                    />
-                  </Tooltip>
+                  {/* Ссылка на пароль — только тем, у кого есть вход по
+                      паролю: офису в режиме единого входа пароль задаёт su10. */}
+                  {hasPasswordLogin(row) ? (
+                    <Tooltip
+                      title={
+                        reset?.requestedAt
+                          ? `Запросил сброс ${formatDateRu(reset.requestedAt)}`
+                          : 'Ссылка на смену пароля'
+                      }
+                    >
+                      <Button
+                        type="text"
+                        // Заявку подсвечиваем: админ должен видеть, кому нужна
+                        // ссылка, не открывая карточки.
+                        danger={Boolean(reset?.requestedAt)}
+                        icon={<LinkOutlined />}
+                        onClick={() => setResetFor(row)}
+                      />
+                    </Tooltip>
+                  ) : null}
                   <Tooltip title="Редактировать">
                     <Button type="text" icon={<EditOutlined />} onClick={() => setEditing(row)} />
                   </Tooltip>
@@ -451,6 +567,113 @@ export default function AdminUsersPage() {
           onClose={() => setResetFor(null)}
         />
       ) : null}
+      {creatingTablet ? (
+        <TabletUserModal
+          sites={sites}
+          onClose={() => setCreatingTablet(false)}
+          onCreated={(u) => {
+            setCreatingTablet(false);
+            void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
+            // Пароль новый пользователь задаёт сам — по ссылке.
+            setResetFor(u);
+          }}
+        />
+      ) : null}
     </StickyPageHeader>
+  );
+}
+
+/**
+ * «+ Пользователь планшета» — инспектор КПП, который входит в приложение по
+ * паролю. Роли — только из AUTH_PASSWORD_ROLES сервера (по умолчанию
+ * inspector_kpp, иначе 400 role_not_allowed). Пароль не придумываем за
+ * человека: после создания сразу открывается «Ссылка на смену пароля».
+ */
+function TabletUserModal({
+  sites,
+  onClose,
+  onCreated,
+}: {
+  sites: Site[];
+  onClose: () => void;
+  onCreated: (user: AdminUserDto) => void;
+}) {
+  const [form] = Form.useForm<{
+    email: string;
+    fullName: string;
+    siteId?: string;
+    phone?: string;
+  }>();
+  const create = useMutation({
+    mutationFn: (body: TabletUserCreateBody) => api.post<AdminUserDto>('/admin/users', body),
+    onSuccess: (u) => {
+      message.success('Пользователь создан — передайте ему ссылку на пароль');
+      onCreated(u);
+    },
+    onError: (err: Error) => {
+      if (err instanceof ApiError && err.code === 'email_taken') {
+        message.error('Пользователь с этой почтой уже есть');
+        return;
+      }
+      message.error(localizeApiError(err, err.message || 'Не удалось создать пользователя'));
+    },
+  });
+  const onSubmit = async () => {
+    const v = await form.validateFields();
+    create.mutate({
+      email: v.email.trim().toLowerCase(),
+      fullName: v.fullName.trim(),
+      role: 'inspector_kpp',
+      siteId: v.siteId ?? null,
+      phone: v.phone?.trim() ? v.phone.trim() : null,
+    });
+  };
+  return (
+    <Modal
+      open
+      title="Пользователь планшета"
+      okText="Создать"
+      cancelText="Отмена"
+      onCancel={onClose}
+      onOk={() => void onSubmit()}
+      okButtonProps={{ loading: create.isPending }}
+      width={520}
+    >
+      <Typography.Paragraph type="secondary">
+        Инспектор КПП входит в приложение «Матбаланс» по почте и паролю. Пароль он задаст сам по
+        ссылке — она откроется после создания.
+      </Typography.Paragraph>
+      <Form form={form} layout="vertical">
+        <Form.Item
+          name="email"
+          label="Email"
+          rules={[{ required: true, type: 'email', message: 'Введите корректный email' }]}
+        >
+          <Input autoComplete="off" maxLength={254} />
+        </Form.Item>
+        <Form.Item
+          name="fullName"
+          label="ФИО"
+          rules={[{ required: true, whitespace: true, message: 'Введите ФИО' }]}
+        >
+          <Input maxLength={200} placeholder="Иванов Иван Иванович" />
+        </Form.Item>
+        <Form.Item label="Роль">
+          <Input value={roleLabel('inspector_kpp')} disabled />
+        </Form.Item>
+        <Form.Item name="siteId" label="Объект">
+          <Select<string>
+            placeholder="Не назначен"
+            showSearch
+            optionFilterProp="label"
+            allowClear
+            options={sites.map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` }))}
+          />
+        </Form.Item>
+        <Form.Item name="phone" label="Контактный телефон">
+          <Input placeholder="+7 …" maxLength={32} />
+        </Form.Item>
+      </Form>
+    </Modal>
   );
 }

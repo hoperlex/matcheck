@@ -19,6 +19,8 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       version: SERVICE_VERSION,
       uptime: Math.round((Date.now() - startedAt) / 1000),
       timestamp: new Date().toISOString(),
+      // Тесты собирают health без плагина единого входа — тогда поля нет.
+      ...(app.hasDecorator('sso') ? { sso: app.sso.health() } : {}),
     }),
   );
 }

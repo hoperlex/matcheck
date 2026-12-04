@@ -61,7 +61,11 @@ export function effectiveState(r: ShipmentRecord): Shipment | null {
   return { ...r.server, ...r.local };
 }
 
-export async function upsertServerSnapshot(items: Shipment[]): Promise<void> {
+export async function upsertServerSnapshot(
+  items: Shipment[],
+  // Чья база ожидается — для ответа /sync, пришедшего после смены аккаунта.
+  owner?: string | null,
+): Promise<void> {
   // Наблюдателю снимки не пишем: копия пережила бы потерю доступа к объекту.
   if (!localCacheEnabled()) return;
   await withDb(async (dbi) => {
@@ -87,7 +91,7 @@ export async function upsertServerSnapshot(items: Shipment[]): Promise<void> {
       }
     }
     await tx.done;
-  });
+  }, owner);
 }
 
 /**

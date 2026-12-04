@@ -96,6 +96,7 @@ export const PAGE_IDS = [
   'admin.mail_accounts',
   'admin.api_access',
   'admin.sort_categories',
+  'admin.access_requests',
   'admin.settings',
 ] as const;
 
@@ -420,6 +421,16 @@ export const PAGE_CATALOG: PageCatalogEntry[] = [
     base: adminOnly,
   },
   {
+    // Заявки на доступ через единый вход su10: привязать учётку к пользователю,
+    // создать пользователя, отклонить. Создание пользователя и привязка решают,
+    // кто кем войдёт в портал, — поэтому только администратор.
+    id: 'admin.access_requests',
+    group: 'admin',
+    label: 'Заявки на доступ',
+    actions: ['view', 'edit'],
+    base: adminOnly,
+  },
+  {
     id: 'admin.settings',
     group: 'admin',
     label: 'Настройки',
@@ -527,6 +538,11 @@ export function isLockedCell(role: ManagedRole, page: PageId, action: PageAction
  * окна RD. Это инструмент админа, который отправляет строки документов во
  * внешний сервис; делегировать справочник незачем, поэтому закрыт целиком,
  * как «API-доступ».
+ *
+ * `admin.access_requests` — заявки на вход через единый вход su10. Привязка
+ * учётки su10 к пользователю решает, кто кем войдёт: выдавший себе привязку к
+ * чужому пользователю вошёл бы с его ролью. Просмотр тоже закрыт — в заявках
+ * почты и ФИО людей, которым выдан доступ.
  */
 export const NEVER_GRANTABLE: ReadonlySet<string> = new Set<string>([
   ...PAGE_ACTIONS.map((action) => `admin.roles:${action}`),
@@ -534,6 +550,7 @@ export const NEVER_GRANTABLE: ReadonlySet<string> = new Set<string>([
   'admin.users:delete',
   ...PAGE_ACTIONS.map((action) => `admin.api_access:${action}`),
   ...PAGE_ACTIONS.map((action) => `admin.sort_categories:${action}`),
+  ...PAGE_ACTIONS.map((action) => `admin.access_requests:${action}`),
 ]);
 
 export function isNeverGrantable(page: PageId, action: PageAction): boolean {

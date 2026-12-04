@@ -119,6 +119,17 @@ import { LinkedEdoChips, type LinkedEdoDocument } from './LinkedEdoChips';
 import { computeVatSum, toNum } from './itemMoney';
 import { useDeliveryEdoItems, type EdoItemsEntry } from './useDeliveryEdoItems';
 import { useDeliveryEdoShared } from './useDeliveryEdoShared';
+import { useReconciliationSources } from './useReconciliationSources';
+import {
+  buildReconViews,
+  ReconCardLine,
+  reconHasDiscrepancy,
+  reconHasNotices,
+  ReconNotices,
+  ReconSectionBody,
+  reconSectionColumns,
+  withReconSummary,
+} from './reconciliationColumns';
 import { ShareEdoModal } from './ShareEdoModal';
 import { edoMatchesForSection, edoMatchesWithoutSection } from './edoSectionMatches';
 import {
@@ -1785,6 +1796,27 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
     return ids;
   }, [sectionDocuments]);
 
+  /**
+   * Сверка строк УПД: распознанный документ («План») ↔ факт ↔ ЭДО (+ фото и
+   * более полная загрузка того же УПД). Источники — с сервера, выводы — здесь,
+   * по ТЕКУЩИМ строкам формы: набранный факт сразу меняет теги.
+   *
+   * Отпечаток карточки в ключе запроса перечитывает источники, когда опрос
+   * карточки увидел изменение (подтверждение МОЛ, привязки) — и при молчащем
+   * SSE. Подрядчику сверка не показывается: в ней цены и УПД из ЭДО.
+   */
+  const reconRevision = [
+    loadedDelivery?.updatedAt ?? '',
+    loadedDelivery?.status?.code ?? '',
+    (loadedDelivery?.sourceDocumentIds ?? []).join(','),
+    (edoMatchesQuery.data?.items ?? []).map((m) => m.id).join(','),
+  ].join('|');
+  const reconSources = useReconciliationSources(deliveryId, {
+    enabled: !isNew && !isContractor,
+    revision: reconRevision,
+  });
+  const reconViews = useMemo(() => buildReconViews(reconSources, items), [reconSources, items]);
+
   /** Имена позиций по id строки документа — чтобы плашка называла их словами. */
   const itemNameByDocumentItemId = useMemo(() => {
     const map = new Map<string, string>();
@@ -1887,6 +1919,9 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
       },
       {
         title: 'План',
+        // По ключам 'qtyPlanned'/'qtyActual' сверка (reconciliationColumns)
+        // ставит подпись «на фото» и колонку «ЭДО».
+        key: 'qtyPlanned',
         width: 110,
         render: (_: unknown, r: DraftItem) => (
           <InputNumber
@@ -1904,6 +1939,7 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
       },
       {
         title: 'Факт',
+        key: 'qtyActual',
         width: 130,
         render: (_: unknown, r: DraftItem) => (
           <InputNumber
@@ -2108,6 +2144,10 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
             <div>{formatMoneyRu(vatNum)}</div>
           </Col>
         </Row>
+        <ReconCardLine
+          view={r.sourceDocumentId ? reconViews.get(r.sourceDocumentId) : undefined}
+          rowKey={r.clientKey}
+        />
       </div>
     );
   };
@@ -3111,20 +3151,36 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
           // Права — как у корзины строки: подрядчику удаление недоступно.
           onRemoveSection={isContractor ? undefined : removeSectionItems}
           autoOpenKeys={edoSectionKeys}
+          // Сверка строк УПД (reconciliationColumns): колонки «ЭДО» и «Сверка»,
+          // сводка в заголовке, серые строки «нет в распознанном документе».
+          // Блок без ЭДО, фото и более полной загрузки — прежний.
+          sectionColumns={(section) =>
+            reconSectionColumns(
+              columns,
+              section.document ? reconViews.get(section.document.id) : undefined,
+            )
+          }
           sectionLabel={(section, defaultLabel) => {
             const doc = section.document;
             const entries = sectionEdoEntries(doc);
-            if (!doc || entries.length === 0) return defaultLabel;
+            const recon = doc ? reconViews.get(doc.id) : undefined;
+            if (!doc || entries.length === 0) return withReconSummary(defaultLabel, recon);
             // УПД, загруженная вручную вместо ЭДО, — «вручную»; хоть одна из ЭДО — «ЭДО».
             const source = entries.every((entry) => isManualUpd(entry.match.operator))
               ? 'вручную'
               : 'ЭДО';
-            return `Материалы · ${sourceKindLabel(doc.kind)} № ${doc.docNumber ?? 'без номера'} · ${source}${edoCountLabel(entries)}`;
+            return withReconSummary(
+              `Материалы · ${sourceKindLabel(doc.kind)} № ${doc.docNumber ?? 'без номера'} · ${source}${edoCountLabel(entries)}`,
+              recon,
+            );
           }}
           renderSectionBody={(section, table) => {
             const doc = section.document;
             const entries = sectionEdoEntries(doc);
-            if (!doc || entries.length === 0) return table;
+            const recon = doc ? reconViews.get(doc.id) : undefined;
+            if (!doc || entries.length === 0) {
+              return recon ? <ReconSectionBody view={recon} table={table} /> : table;
+            }
             // Недобор позиций («N из M») и замечания сверки — подписью факта:
             // заголовок блока теперь считает строки ЭДО.
             const total = doc.itemsCount;
@@ -3138,14 +3194,18 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
               <DeliveryEdoSectionBody
                 deliveryId={loadedDelivery.id}
                 entries={entries}
-                factTable={table}
+                factTable={
+                  recon ? <ReconSectionBody view={recon} table={table} notices={false} /> : table
+                }
                 factRows={section.items}
                 factCaption={caption}
-                factOpen={factPanels.isOpen(doc.id, entries)}
+                // Расхождения сверки — в таблице факта: свёрнутой её бы не увидели.
+                factOpen={factPanels.isOpen(doc.id, entries, reconHasDiscrepancy(recon))}
                 onFactOpenChange={(open) => factPanels.setOpen(doc.id, open)}
                 photos={loadedDelivery.photos ?? []}
                 onOpenXml={(match) => void openEdoFile(match)}
                 shared={edoShared}
+                notice={reconHasNotices(recon) ? <ReconNotices view={recon} /> : undefined}
               />
             );
           }}

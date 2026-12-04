@@ -82,6 +82,13 @@ export async function extractUpdSegment(
      * промпт плюс факт, что прошлый ответ не сошёлся с итогом документа.
      */
     repairHint?: string;
+    /**
+     * Только для офлайн-замера моделей (scripts/qty-model-probe.ts, источник
+     * `segment`): какой моделью читать сегмент вместо модели провайдера по
+     * умолчанию. Провайдер, ключ, температура и потолок токенов прежние. Боевой
+     * код поле не передаёт — поведение разбора не меняется.
+     */
+    modelOverride?: string;
   },
 ): Promise<SegmentExtractResult> {
   if (pages.length === 0) throw new Error('сегмент без страниц');
@@ -128,6 +135,8 @@ export async function extractUpdSegment(
     'НЕ оборачивай его в массив. Ответ должен начинаться с символа `{`, а НЕ с `[`.' +
     (ctx.repairHint ? '\n\n' + ctx.repairHint : '');
 
+  const readModel = ctx.modelOverride ?? provider.model;
+
   const runOneAttempt = async (attempt: number): Promise<SegmentExtractResult> => {
     const startedAt = Date.now();
     let parsed: UpdPdfParsed | null = null;
@@ -138,7 +147,7 @@ export async function extractUpdSegment(
       const extracted = await extractUpdFromPages(pages, {
         apiBaseUrl: cred.apiBaseUrl,
         apiKey,
-        model: provider.model,
+        model: readModel,
         temperature: ctx.promptOverride?.temperature ?? Number(provider.temperature ?? 0.2),
         maxTokens: provider.maxTokens ?? 8192,
         promptText,
@@ -160,7 +169,7 @@ export async function extractUpdSegment(
           providerId: provider.id,
           promptId: promptMeta.id,
           docKind: 'upd',
-          model: provider.model,
+          model: readModel,
           requestMessages: [
             {
               role: 'user',

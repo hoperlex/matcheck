@@ -1,0 +1,39 @@
+{
+  "directory": {
+    "version": "demo-1",
+    "classes": [
+      {
+        "code": "VENT",
+        "name": "Вентиляция",
+        "description": "Воздуховоды и их детали",
+        "active": true,
+        "subclasses": [
+          {"code": "VENT-DUCT", "name": "Воздуховоды", "description": "Прямые участки воздуховодов", "active": true},
+          {"code": "VENT-FIT", "name": "Фасонные изделия", "description": "Отводы, тройники, переходы", "active": true},
+          {"code": "VENT-GRILLE", "name": "Решётки", "description": "Решётки и диффузоры", "active": true},
+          {"code": "VENT-OLD", "name": "Архивный подкласс", "description": "Устаревший код", "active": false}
+        ]
+      },
+      {
+        "code": "ELECTRIC",
+        "name": "Электротехника",
+        "description": "Кабель и электроустановочные изделия",
+        "active": true,
+        "subclasses": [
+          {"code": "ELEC-CABLE", "name": "Кабель и провод", "description": "Кабели и провода", "active": true},
+          {"code": "ELEC-DEVICE", "name": "Электроустановочные изделия", "description": "Розетки и выключатели", "active": true}
+        ]
+      },
+      {
+        "code": "FIXINGS",
+        "name": "Крепёж",
+        "description": "Крепление конструкций",
+        "active": true,
+        "subclasses": [
+          {"code": "FIX-SCREW", "name": "Саморезы", "description": "Включая кровельные", "active": true},
+          {"code": "FIX-ANCHOR", "name": "Анкеры", "description": "Новый подкласс без примеров в CSV", "active": true}
+        ]
+      }
+    ]
+  }
+}

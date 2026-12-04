@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { ssoConfigOf } from '../../plugins/sso.js';
 import type { FastifyInstance } from 'fastify';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -13,6 +14,7 @@ import { authEvents, passwordResetRequests, passwordResetTokens, users } from '.
 import { buildAad, decryptField, encryptToString, sha256Hex } from '../../domain/auth/crypto.js';
 import { buildTrustedUrl } from '../../lib/public-url.js';
 import type { DbLike } from '../../domain/auth/apply-password.js';
+import { passwordAllowedForRole } from '../../domain/sso/config.js';
 
 /**
  * Ссылки на смену пароля: выдача, показ, отзыв.
@@ -134,6 +136,7 @@ export async function passwordResetAdminRoutes(rawApp: FastifyInstance): Promise
         response: {
           200: PasswordResetLinkSchema,
           404: ErrorResponseSchema,
+          410: ErrorResponseSchema,
           500: ErrorResponseSchema,
         },
       },
@@ -145,12 +148,14 @@ export async function passwordResetAdminRoutes(rawApp: FastifyInstance): Promise
         // неё оба запроса дошли бы до вставки и столкнулись на уникальном
         // индексе одной открытой ссылки.
         const [target] = await tx
-          .select({ id: users.id })
+          .select({ id: users.id, role: users.role })
           .from(users)
           .where(eq(users.id, req.params.id))
           .for('update')
           .limit(1);
         if (!target) return null;
+        // Режим keycloak: ссылка на пароль — только для ролей планшета.
+        if (!passwordAllowedForRole(target.role, ssoConfigOf(app))) return 'sso_only' as const;
 
         const [alive] = await tx
           .select({
@@ -183,6 +188,9 @@ export async function passwordResetAdminRoutes(rawApp: FastifyInstance): Promise
       });
 
       if (!result) return reply.code(404).send({ error: 'not_found' });
+      if (result === 'sso_only') {
+        return reply.code(410).send({ error: 'sso_only', message: 'Пароль этой роли — в едином входе su10' });
+      }
       await app.db.insert(authEvents).values({
         userId: req.params.id,
         event: 'password_reset_link_issued',

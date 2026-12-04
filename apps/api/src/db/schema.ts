@@ -28,8 +28,15 @@ import type { Torg12QtyTrace } from '../domain/edo/torg12-qty.js';
 import type { QtyScaleTrace } from '../domain/edo/qty-scale.js';
 import type { SupplierInnCheckTrace } from '../domain/sourceDocuments/supplier-inn-check.js';
 import type { DuplicateResolutionTrace } from '../domain/sourceDocuments/duplicate-keep.js';
+import type { PartyCanonical } from '../domain/directories/party-canonical.js';
 
 // ─── Enums ─────────────────────────────────────────────────────────────────
+
+/** След сопоставления сторон документа со справочником (миграция 0158). */
+export type PartyCanonicalTrace = {
+  buyer?: PartyCanonical;
+  consignee?: PartyCanonical;
+};
 
 export const userRoleEnum = pgEnum('user_role', [
   'admin',
@@ -210,6 +217,13 @@ export const sessions = pgTable('sessions', {
   // токена (миграция 0155). NULL — клиент его не присылал.
   lastSeenCapabilities: text('last_seen_capabilities'),
   invalidatedAt: timestamp('invalidated_at', { withTimezone: true }),
+  // Как открыта сессия: 'password' (форма matcheck, планшет) или 'oidc' (единый
+  // вход su10, миграция 0162). Политика продления различает их (domain/sso).
+  authMethod: text('auth_method').$type<'password' | 'oidc'>().notNull().default('password'),
+  // Веб-запрос от сборки без метки sso_v1 (старая вкладка). Ставится и не
+  // стирается — в отличие от lastSeenCapabilities, которую перезаписывает
+  // каждый запрос. По ней гейт переключения видит старые вкладки.
+  legacyWebSeenAt: timestamp('legacy_web_seen_at', { withTimezone: true }),
 });
 
 export const refreshTokens = pgTable(
@@ -323,6 +337,125 @@ export const authEvents = pgTable(
     index('auth_events_event_ts_idx').on(t.event, t.ts),
   ],
 );
+
+/**
+ * Единый вход su10 (миграция 0162, docs/SSO.md).
+ *
+ * Связь учётки su10 (issuer + sub) с пользователем matcheck. Первичный ключ
+ * пользователя не меняется: связь — отдельная строка, одна на учётку и одна на
+ * пользователя.
+ */
+export const identityLinks = pgTable(
+  'identity_links',
+  {
+    issuer: text('issuer').notNull(),
+    subject: uuid('subject').notNull(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    source: text('source').$type<'email' | 'request' | 'admin'>().notNull(),
+    // 'auto:email' или id администратора.
+    linkedBy: text('linked_by'),
+    linkedAt: timestamp('linked_at', { withTimezone: true }).notNull().defaultNow(),
+    lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.issuer, t.subject] }),
+    unique('identity_links_issuer_user_unique').on(t.issuer, t.userId),
+    check('identity_links_source_check', sql`${t.source} IN ('email', 'request', 'admin')`),
+  ],
+);
+
+/**
+ * Заявки на доступ: учётка su10 есть, пары в matcheck нет. Появляется при входе
+ * (`login`) или сверкой группы ещё до входа (`kc_sync`).
+ */
+export const identityRequests = pgTable(
+  'identity_requests',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    issuer: text('issuer').notNull(),
+    subject: uuid('subject').notNull(),
+    email: text('email'),
+    fullName: text('full_name'),
+    status: text('status').$type<'pending' | 'linked' | 'rejected'>().notNull().default('pending'),
+    origin: text('origin').$type<'login' | 'kc_sync'>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    // NULL, пока человек ни разу не входил.
+    firstSeenAt: timestamp('first_seen_at', { withTimezone: true }),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+    // 'auto:email' или id администратора.
+    decidedBy: text('decided_by'),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    linkedUserId: uuid('linked_user_id').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    unique('identity_requests_issuer_subject_unique').on(t.issuer, t.subject),
+    index('identity_requests_status_idx').on(t.status, desc(t.createdAt)),
+    check('identity_requests_status_check', sql`${t.status} IN ('pending', 'linked', 'rejected')`),
+    check('identity_requests_origin_check', sql`${t.origin} IN ('login', 'kc_sync')`),
+    check(
+      'identity_requests_linked_has_user',
+      sql`${t.status} <> 'linked' OR ${t.linkedUserId} IS NOT NULL`,
+    ),
+  ],
+);
+
+/** Решения «не привязывать автоматически» — переживают чистку очереди заявок. */
+export const identityAutolinkBlocks = pgTable(
+  'identity_autolink_blocks',
+  {
+    issuer: text('issuer').notNull(),
+    subject: uuid('subject').notNull(),
+    reason: text('reason').$type<'unlink' | 'reject'>().notNull(),
+    decidedBy: text('decided_by').notNull(),
+    decidedAt: timestamp('decided_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.issuer, t.subject] }),
+    check('identity_autolink_blocks_reason_check', sql`${t.reason} IN ('unlink', 'reject')`),
+  ],
+);
+
+/**
+ * Токены Keycloak SSO-сессии — только на сервере, зашифрованы AES-GCM (AAD —
+ * id сессии). Строку удаляет триггер при любом гашении сессии.
+ */
+export const oidcSessions = pgTable(
+  'oidc_sessions',
+  {
+    sessionId: uuid('session_id')
+      .primaryKey()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    issuer: text('issuer').notNull(),
+    subject: uuid('subject').notNull(),
+    kcSid: text('kc_sid'),
+    refreshTokenEnc: text('refresh_token_enc').notNull(),
+    idTokenEnc: text('id_token_enc').notNull(),
+    // Последняя УСПЕШНАЯ перепроверка: от неё свежесть и офлайн-бюджет.
+    kcCheckedAt: timestamp('kc_checked_at', { withTimezone: true }).notNull(),
+    kcOutageSince: timestamp('kc_outage_since', { withTimezone: true }),
+    kcDenied: text('kc_denied'),
+    recheckRequestedAt: timestamp('recheck_requested_at', { withTimezone: true }),
+    recheckLeaseUntil: timestamp('recheck_lease_until', { withTimezone: true }),
+    recheckLeaseToken: uuid('recheck_lease_token'),
+    lastActivityAt: timestamp('last_activity_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('oidc_sessions_user_idx').on(t.userId)],
+);
+
+/** id_token для выхода из su10 после локального выхода (живёт 10 минут). */
+export const oidcLogoutHints = pgTable('oidc_logout_hints', {
+  sessionId: uuid('session_id')
+    .primaryKey()
+    .references(() => sessions.id, { onDelete: 'cascade' }),
+  idTokenEnc: text('id_token_enc').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+});
 
 export const unauthorizedAccessLog = pgTable('unauthorized_access_log', {
   id: bigserial('id', { mode: 'number' }).primaryKey(),
@@ -1314,6 +1447,19 @@ export const sourceDocuments = pgTable(
     // Отдельной колонкой: parse_error_details перезаписывает пересчёт исхода
     // при правке позиций. В /sync не уходит.
     duplicateResolution: jsonb('duplicate_resolution').$type<DuplicateResolutionTrace | null>(),
+    // Единое название сторон (миграция 0158, domain/directories/party-canonical.ts):
+    // ссылка на запись «Контрагентов заказчика», которую портал показывает вместо
+    // прочитанного *_name_raw, и след сопоставления по каждой стороне. Прочитанное
+    // и buyer_id/consignee_id не меняются. В /sync не уходит.
+    buyerCustomerCounterpartyId: uuid('buyer_customer_counterparty_id').references(
+      () => customerCounterparties.id,
+      { onDelete: 'set null' },
+    ),
+    consigneeCustomerCounterpartyId: uuid('consignee_customer_counterparty_id').references(
+      () => customerCounterparties.id,
+      { onDelete: 'set null' },
+    ),
+    partyCanonical: jsonb('party_canonical').$type<PartyCanonicalTrace | null>(),
     // Пользователь, загрузивший УПД через /upload-upd или /upload-upd-pdf.
     // Для EDO/mail-полученных документов — NULL (poller, не юзер).
     // Используется мобильным клиентом для отображения контакта менеджера

@@ -39,6 +39,7 @@ import {
 } from '@matcheck/contracts';
 import {
   counterparties,
+  customerCounterparties,
   deliveries,
   entityDeletions,
   ingestEvents,
@@ -61,6 +62,14 @@ import { mergePersistentUpdWarnings, validateUpdTotals } from '../domain/edo/upd
 import { withSupplierInnWarning } from '../domain/sourceDocuments/supplier-inn-check.js';
 import { withPartyRolesWarning } from '../domain/sourceDocuments/party-roles.js';
 import { deriveUpdParseOutcome, expectedItemsCountOf } from '../domain/edo/upd-outcome.js';
+import {
+  partyCanonicalDisplayOn,
+  partyDisplayNameSql,
+  partyMatchFields,
+} from '../domain/directories/party-display.js';
+import { canonicalCounterpartyId, canonicalParty } from '../domain/directories/party-canonical.js';
+import type { PartyCanonicalTrace } from '../db/schema.js';
+import { loadPartyDirectoryIndex } from '../domain/directories/party-canonical-load.js';
 import { presign, putObject } from '../domain/storage/s3.signer.js';
 import { discardBody, fetchPresignedForStream } from '../domain/storage/s3.retry.js';
 import { buildS3Key } from '../domain/storage/s3.path.js';
@@ -106,6 +115,7 @@ import {
   countDocumentReferences,
   duplicateExistingIdOf,
   duplicateKeepVerdict,
+  outcomeFromSavedParse,
   isAcceptedForTablet,
   loadDocumentOperations,
   replaceVerdict,
@@ -455,6 +465,7 @@ function sdRow(sd: typeof sourceDocuments.$inferSelect, names: SdNames = {}) {
     supplierInn: cleanInn(sd.supplierInnRaw) ?? cleanInn(names.supplierInn),
     buyerInn: cleanInn(sd.buyerInnRaw) ?? cleanInn(names.buyerInn),
     consigneeInn: cleanInn(sd.consigneeInnRaw) ?? cleanInn(names.consigneeInn),
+    ...partyMatchFields(sd),
     createdByUserId: sd.createdByUserId,
     createdByUserEmail: names.createdByUserEmail ?? null,
     createdByUserPhone: names.createdByUserPhone ?? null,
@@ -632,6 +643,28 @@ async function presignExtraFile(
 
 // Подтягивает имена supplier/contractor/site по ID документа. Используется
 // в обработчиках, где sd получен без JOIN (insert/update/single fetch).
+async function loadCanonicalPartyNames(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  app: any,
+  sd: typeof sourceDocuments.$inferSelect,
+): Promise<{ buyer: string | null; consignee: string | null }> {
+  const ids = [sd.buyerCustomerCounterpartyId, sd.consigneeCustomerCounterpartyId].filter(
+    (v): v is string => v != null,
+  );
+  if (!partyCanonicalDisplayOn() || ids.length === 0) return { buyer: null, consignee: null };
+  const rows: { id: string; name: string }[] = await app.db
+    .select({ id: customerCounterparties.id, name: customerCounterparties.name })
+    .from(customerCounterparties)
+    .where(inArray(customerCounterparties.id, ids));
+  const byId = new Map(rows.map((r) => [r.id, r.name]));
+  return {
+    buyer: sd.buyerCustomerCounterpartyId ? (byId.get(sd.buyerCustomerCounterpartyId) ?? null) : null,
+    consignee: sd.consigneeCustomerCounterpartyId
+      ? (byId.get(sd.consigneeCustomerCounterpartyId) ?? null)
+      : null,
+  };
+}
+
 async function loadSdNames(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   app: any,
@@ -724,14 +757,26 @@ async function loadSdNames(
     | { portal_group_id: string | null; portal_group_size: number | null }
     | undefined;
 
+  // Название стороны из «Контрагентов заказчика» (миграция 0158) — то же
+  // правило, что partyDisplayNameSql в списке.
+  const canonical = await loadCanonicalPartyNames(app, sd);
+
   return {
     supplierName: supplier[0]?.name ?? null,
     contractorName: contractor[0]?.name ?? null,
     recipientName: recipient[0]?.name ?? null,
     // Источник истины — распознанный текст; имя контрагента лишь fallback для
     // исторических строк, где *_name_raw пуст (см. бэкфилл в миграции 0083).
-    buyerName: sd.buyerNameRaw ?? buyer[0]?.name ?? null,
-    consigneeName: sd.consigneeNameRaw ?? consignee[0]?.name ?? null,
+    buyerName:
+      (partyCanonicalDisplayOn() ? canonical.buyer : null) ??
+      sd.buyerNameRaw ??
+      buyer[0]?.name ??
+      null,
+    consigneeName:
+      (partyCanonicalDisplayOn() ? canonical.consignee : null) ??
+      sd.consigneeNameRaw ??
+      consignee[0]?.name ??
+      null,
     // Только справочная часть: распознанный ИНН приоритетнее, и его подставит
     // sdRow. Здесь плейсхолдер '' из suppliers.inn не отсеиваем — это делает
     // cleanInn в sdRow, единым правилом для всех трёх сборщиков DTO.
@@ -1084,8 +1129,8 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
       const sortAliases: SortAliasColumns = {
         siteName: sites.name,
         contractorName: contractor.name,
-        buyerName: drSql`coalesce(${sourceDocuments.buyerNameRaw}, ${buyer.name})`,
-        consigneeName: drSql`coalesce(${sourceDocuments.consigneeNameRaw}, ${consignee.name})`,
+        buyerName: partyDisplayNameSql(sourceDocuments.buyerCustomerCounterpartyId, sourceDocuments.buyerNameRaw, buyer.name),
+        consigneeName: partyDisplayNameSql(sourceDocuments.consigneeCustomerCounterpartyId, sourceDocuments.consigneeNameRaw, consignee.name),
         supplierName: drSql`coalesce(${supplierDir.name}, ${supplier.name})`,
       };
       const orderByArgs = buildSourceDocumentOrderBy(sort, order, sortAliases);
@@ -1257,12 +1302,8 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
               recipientName: recipient.name,
               // Показываем распознанный текст, имя контрагента — fallback для
               // исторических строк (бэкфилл миграции 0083 заполнил только FK).
-              buyerName: drSql<
-                string | null
-              >`COALESCE(${sourceDocuments.buyerNameRaw}, ${buyer.name})`,
-              consigneeName: drSql<
-                string | null
-              >`COALESCE(${sourceDocuments.consigneeNameRaw}, ${consignee.name})`,
+              buyerName: partyDisplayNameSql(sourceDocuments.buyerCustomerCounterpartyId, sourceDocuments.buyerNameRaw, buyer.name),
+              consigneeName: partyDisplayNameSql(sourceDocuments.consigneeCustomerCounterpartyId, sourceDocuments.consigneeNameRaw, consignee.name),
               // Только справочная часть ИНН: распознанный подставит sdRow, у него
               // приоритет. NULLIF(BTRIM(…)) обязателен — suppliers.inn объявлен
               // NOT NULL DEFAULT '', и без него пустая строка справочника выиграла
@@ -1516,12 +1557,8 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
             sd: sourceDocuments,
             supplierName: drSql<string | null>`COALESCE(${supplierDir.name}, ${supplier.name})`,
             contractorName: contractor.name,
-            buyerName: drSql<
-              string | null
-            >`COALESCE(${sourceDocuments.buyerNameRaw}, ${buyer.name})`,
-            consigneeName: drSql<
-              string | null
-            >`COALESCE(${sourceDocuments.consigneeNameRaw}, ${consignee.name})`,
+            buyerName: partyDisplayNameSql(sourceDocuments.buyerCustomerCounterpartyId, sourceDocuments.buyerNameRaw, buyer.name),
+            consigneeName: partyDisplayNameSql(sourceDocuments.consigneeCustomerCounterpartyId, sourceDocuments.consigneeNameRaw, consignee.name),
             siteName: sites.name,
           })
           .from(sourceDocuments)
@@ -1537,8 +1574,8 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
             ...buildSourceDocumentOrderBy(sort, order, {
               siteName: sites.name,
               contractorName: contractor.name,
-              buyerName: drSql`coalesce(${sourceDocuments.buyerNameRaw}, ${buyer.name})`,
-              consigneeName: drSql`coalesce(${sourceDocuments.consigneeNameRaw}, ${consignee.name})`,
+              buyerName: partyDisplayNameSql(sourceDocuments.buyerCustomerCounterpartyId, sourceDocuments.buyerNameRaw, buyer.name),
+              consigneeName: partyDisplayNameSql(sourceDocuments.consigneeCustomerCounterpartyId, sourceDocuments.consigneeNameRaw, consignee.name),
               supplierName: drSql`coalesce(${supplierDir.name}, ${supplier.name})`,
             }),
           );
@@ -1705,10 +1742,8 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
           recipientName: recipient.name,
           // Показываем распознанный текст, имя контрагента — fallback для
           // исторических строк (бэкфилл миграции 0083 заполнил только FK).
-          buyerName: drSql<string | null>`COALESCE(${sourceDocuments.buyerNameRaw}, ${buyer.name})`,
-          consigneeName: drSql<
-            string | null
-          >`COALESCE(${sourceDocuments.consigneeNameRaw}, ${consignee.name})`,
+          buyerName: partyDisplayNameSql(sourceDocuments.buyerCustomerCounterpartyId, sourceDocuments.buyerNameRaw, buyer.name),
+          consigneeName: partyDisplayNameSql(sourceDocuments.consigneeCustomerCounterpartyId, sourceDocuments.consigneeNameRaw, consignee.name),
           // Только справочная часть ИНН: распознанный подставит sdRow, у него
           // приоритет. NULLIF(BTRIM(…)) обязателен — suppliers.inn объявлен
           // NOT NULL DEFAULT '', и без него пустая строка справочника выиграла
@@ -3144,7 +3179,14 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
             att: Attachment;
             siteId: string | null;
           }
-        | { kind: 'keep'; updated: typeof sourceDocuments.$inferSelect };
+        | { kind: 'keep'; updated: typeof sourceDocuments.$inferSelect }
+        | {
+            kind: 'replace_saved';
+            s3Keys: string[];
+            deletedExistingId: string | null;
+            deletedExistingSiteId: string | null;
+            updated: typeof sourceDocuments.$inferSelect;
+          };
 
       let outcome: Outcome;
       try {
@@ -3209,6 +3251,70 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
                 code: 409,
                 error: 'has_references',
                 message: new HasReferencesError(refs.deliveries, refs.shipments).message,
+              };
+            }
+            // Копия из сборки многостраничного УПД: её «файл» — целый PDF пакета,
+            // а сам документ — лишь его страницы. Повторный разбор файла целиком
+            // склеил бы все УПД пакета в один документ, а при обрыве текстовой
+            // модели вешал копию «в очереди» до recovery_exhausted (бой, 26.10–
+            // 24.11.2026: 5 случаев из 5 — именно после «Заменить»). Распознавать
+            // копию заново незачем: она уже распознана — снимаем пометку дубля
+            // и считаем исход по сохранённому разбору, как «Оставить».
+            const [segmentRow] = await tx
+              .select({ id: bundleSegments.id })
+              .from(bundleSegments)
+              .where(eq(bundleSegments.sourceDocumentId, sd.id))
+              .limit(1);
+            if (segmentRow) {
+              const saved = await outcomeFromSavedParse(tx, sd);
+              if (!saved) {
+                return {
+                  kind: 'error',
+                  code: 409,
+                  error: 'no_saved_parse',
+                  message: 'У копии нет сохранённой сверки — распознайте документ повторно',
+                };
+              }
+              let s3Keys: string[] = [];
+              let deletedExistingSiteId: string | null = null;
+              if (!verdict.existingMissing) {
+                const [ex] = await tx
+                  .select({ siteId: sourceDocuments.siteId })
+                  .from(sourceDocuments)
+                  .where(eq(sourceDocuments.id, existingId))
+                  .limit(1);
+                deletedExistingSiteId = ex?.siteId ?? null;
+                const exLock = locks.get(existingId);
+                if (!exLock) throw new Error('машина оригинала не захвачена');
+                s3Keys = (await deleteSourceDocumentTx(tx, existingId, userId, exLock.head)).s3Keys;
+              }
+              const [updated] = await tx
+                .update(sourceDocuments)
+                .set({
+                  status: saved.status,
+                  parseErrorCode: saved.parseErrorCode,
+                  parseErrorDetails: saved.parseErrorDetails,
+                  ...(sd.totalSum == null && saved.totalSumSynthesized && saved.totalSum != null
+                    ? { totalSum: saved.totalSum.toString() }
+                    : {}),
+                  updatedAt: drSql`statement_timestamp()`,
+                })
+                .where(eq(sourceDocuments.id, sd.id))
+                .returning();
+              if (!updated) throw new Error('Failed to update source_document');
+              if (loadEnv().GROUPS_ROLLOUT) {
+                await bumpGroupRevision(tx, locks.get(pre.id)!.head);
+                await recordVisibilityTransitions(tx, {
+                  documentIds: [sd.id],
+                  reason: 'оригинал заменён копией из сборки',
+                });
+              }
+              return {
+                kind: 'replace_saved',
+                s3Keys,
+                deletedExistingId: verdict.existingMissing ? null : existingId,
+                deletedExistingSiteId,
+                updated,
               };
             }
             // Файл копии — ДО удаления оригинала: без него распознавать нечего, и
@@ -3360,7 +3466,17 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
         });
       }
 
-      // keep
+      if (outcome.kind === 'replace_saved' && outcome.deletedExistingId) {
+        await enqueueS3Cleanup(app, outcome.deletedExistingId, outcome.s3Keys, req.log);
+        publishEvent(app, {
+          type: 'source_document_deleted',
+          entityId: outcome.deletedExistingId,
+          ...(outcome.deletedExistingSiteId ? { siteId: outcome.deletedExistingSiteId } : {}),
+          ts,
+        });
+      }
+
+      // keep и replace_saved: копия осталась со своим разбором
       const updated = outcome.updated;
       publishEvent(app, {
         type: 'source_document_updated',
@@ -4355,6 +4471,35 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
             upd.consigneeId = party.id;
             upd.consigneeNameRaw = party.nameRaw;
             upd.consigneeInnRaw = party.innRaw;
+          }
+          // Единое название (миграция 0158): сторону назвал человек — ссылка на
+          // запись справочника по тому же правилу, след «manual». Заполнение
+          // истории (backfill-party-canonical) ручной выбор не перезаписывает.
+          if (req.body.buyer !== undefined || req.body.consignee !== undefined) {
+            const partyIndex = await loadPartyDirectoryIndex(tx as unknown as Db);
+            const trace: PartyCanonicalTrace = { ...(sd.partyCanonical ?? {}) };
+            if (req.body.buyer !== undefined) {
+              const id = req.body.buyer
+                ? canonicalCounterpartyId(
+                    canonicalParty({ name: req.body.buyer.name, inn: req.body.buyer.inn ?? null }, partyIndex),
+                  )
+                : null;
+              upd.buyerCustomerCounterpartyId = id;
+              trace.buyer = { mode: 'manual', counterpartyId: id };
+            }
+            if (req.body.consignee !== undefined) {
+              const id = req.body.consignee
+                ? canonicalCounterpartyId(
+                    canonicalParty(
+                      { name: req.body.consignee.name, inn: req.body.consignee.inn ?? null },
+                      partyIndex,
+                    ),
+                  )
+                : null;
+              upd.consigneeCustomerCounterpartyId = id;
+              trace.consignee = { mode: 'manual', counterpartyId: id };
+            }
+            upd.partyCanonical = trace;
           }
           // Поставщика выбрал человек — предупреждение о непроверенном ИНН
           // снято. Последним: пересчёт позиций выше переносит устойчивые

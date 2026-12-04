@@ -1,12 +1,14 @@
 import type { SyncDeltaResponse, UserDto } from '@matcheck/contracts';
-import { api, ApiError } from './api';
+import { api } from './api';
 import { upsertServerSnapshot } from './deliveries';
 import { upsertServerSnapshot as upsertShipmentSnapshot } from './shipments';
 import { pushPendingMutations, withQueueLock } from './mutationQueue';
-import { getSetting, setSetting, withDb } from '../lib/db';
+import { getDbOwner, getSetting, setSetting, withDb } from '../lib/db';
 import { useAuthStore } from '../stores/auth';
 import { retryPendingUploads } from './photoPipeline';
 import { localCacheEnabled } from '../lib/localCache';
+import { isSessionHold } from './sessionHold';
+import { onSessionResumed } from './session';
 
 const CURSOR_KEY = 'sync_cursor';
 
@@ -27,15 +29,21 @@ export function syncAvailableForRole(role: UserDto['role'] | undefined): boolean
 }
 
 export async function pullSync(): Promise<void> {
-  const cursor = await getSetting<string>(CURSOR_KEY);
+  // Курсор и дельта — одного и того же пользователя: база фиксируется до
+  // запроса, и ответ ложится только в неё (запоздалый ответ после смены
+  // аккаунта отбрасывается — LocalDbOwnerError из withDb).
+  const owner = getDbOwner();
+  if (!owner) return;
+  const cursor = await getSetting<string>(CURSOR_KEY, owner);
   const qs = cursor ? `?since=${encodeURIComponent(cursor)}` : '';
-  const res = await api.get<SyncDeltaResponse>(`/sync${qs}`);
+  const res = await api.get<SyncDeltaResponse>(`/sync${qs}`, { asUser: owner });
   // Ответ мог прийти после смены пользователя или роли во вкладке: наблюдатель
   // локальной базой не пользуется, и запоздалая дельта прежнего доступа не
   // должна туда лечь (lib/localCache.ts).
   if (!localCacheEnabled()) return;
-  await upsertServerSnapshot(res.deliveries);
-  await upsertShipmentSnapshot(res.shipments);
+  if (getDbOwner() !== owner) return;
+  await upsertServerSnapshot(res.deliveries, owner);
+  await upsertShipmentSnapshot(res.shipments, owner);
 
   await withDb(async (dbi) => {
     const tx = dbi.transaction(['source_documents', 'references'], 'readwrite');
@@ -52,8 +60,8 @@ export async function pullSync(): Promise<void> {
       await tx.objectStore('references').put({ ...s, kind: 'site' });
     }
     await tx.done;
-  });
-  await setSetting(CURSOR_KEY, res.serverNow);
+  }, owner);
+  await setSetting(CURSOR_KEY, res.serverNow, owner);
 }
 
 /**
@@ -67,7 +75,11 @@ let running: Promise<void> | null = null;
 export function runSync(): Promise<void> {
   if (running) return running;
   const started = withQueueLock(async () => {
-    if (!useAuthStore.getState().accessToken) return;
+    // Нет токена (вход не завершён, сессия кончилась) или вкладка простаивает —
+    // правки ждут в базе; первое действие человека продлит сессию и запустит
+    // проход (onSessionResumed ниже).
+    const auth = useAuthStore.getState();
+    if (!auth.accessToken || auth.idle) return;
     try {
       await pushPendingMutations();
       await pullSync();
@@ -75,9 +87,9 @@ export function runSync(): Promise<void> {
       // (delivery теперь существует на сервере — /photos/presign не даст 404).
       await retryPendingUploads();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        // session expired — store уже помечен expireSession(); ProtectedRoute
-        // редиректит, повторять sync смысла нет
+      if (isSessionHold(err)) {
+        // Сессия кончилась (store уже помечен expireSession(), ProtectedRoute
+        // редиректит), простой или смена аккаунта — повторять sync незачем.
         return;
       }
       console.warn('sync failed', err);
@@ -110,11 +122,14 @@ export function startSyncLoop(intervalMs = 60_000): () => void {
   };
   window.addEventListener('online', onOnline);
   document.addEventListener('visibilitychange', onVisibility);
+  // Вкладка вышла из простоя (сессия продлена первым действием) — сразу тик.
+  const offResumed = onSessionResumed(() => void runSync());
 
   return () => {
     if (intervalHandle) clearInterval(intervalHandle);
     intervalHandle = null;
     window.removeEventListener('online', onOnline);
     document.removeEventListener('visibilitychange', onVisibility);
+    offResumed();
   };
 }

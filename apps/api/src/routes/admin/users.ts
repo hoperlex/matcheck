@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { ssoConfigOf } from '../../plugins/sso.js';
 import { desc, eq, and, inArray, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { asZod } from '../../lib/fastify.js';
@@ -6,8 +7,19 @@ import {
   UserDtoSchema,
   UserAdminPatchSchema,
   AdminSetPasswordRequestSchema,
+  AdminUserDtoSchema,
   ErrorResponseSchema,
+  TabletUserCreateBodySchema,
 } from '@matcheck/contracts';
+import { sql } from 'drizzle-orm';
+import { passwordAllowedForRole } from '../../domain/sso/config.js';
+import {
+  IdentityError,
+  normalizeRoleBindings,
+  releaseRequestsOfUser,
+  rows,
+  unusablePasswordHash,
+} from '../../domain/sso/identity.js';
 import { users, sessions, sites, userSites } from '../../db/schema.js';
 import { loadUserSiteIds, replaceUserSites } from '../../domain/auth/user-sites.js';
 import { hashPassword } from '../../domain/auth/password.js';
@@ -37,15 +49,118 @@ export async function userAdminRoutes(rawApp: FastifyInstance): Promise<void> {
     '/api/v1/admin/users',
     {
       preHandler: [app.authenticate, app.authorize('admin')],
-      schema: { response: { 200: z.array(UserDtoSchema) } },
+      schema: { response: { 200: z.array(AdminUserDtoSchema) } },
     },
     async () => {
-      const rows = await app.db.select().from(users).orderBy(desc(users.createdAt));
+      const list = await app.db.select().from(users).orderBy(desc(users.createdAt));
       const siteIdsByUser = await loadUserSiteIds(
         app.db,
-        rows.filter((u) => u.role === 'observer').map((u) => u.id),
+        list.filter((u) => u.role === 'observer').map((u) => u.id),
       );
-      return rows.map((u) => dto(u, siteIdsByUser.get(u.id) ?? []));
+      // Связь с единым входом su10 (миграция 0162).
+      const cfg = ssoConfigOf(app);
+      const issuer = cfg.oidc?.issuer ?? null;
+      const links = issuer
+        ? await rows<{
+            user_id: string;
+            source: 'email' | 'request' | 'admin';
+            linked_by: string | null;
+            linked_at: Date;
+            last_login_at: Date | null;
+          }>(
+            app.db,
+            sql`SELECT user_id, source, linked_by, linked_at, last_login_at
+                FROM identity_links WHERE issuer = ${issuer}`,
+          )
+        : [];
+      const linkByUser = new Map(links.map((l) => [l.user_id, l]));
+      return list.map((u) => {
+        const l = linkByUser.get(u.id);
+        return {
+          ...dto(u, siteIdsByUser.get(u.id) ?? []),
+          sso: l
+            ? {
+                source: l.source,
+                autoLinked: l.linked_by === 'auto:email',
+                linkedAt: new Date(l.linked_at).toISOString(),
+                lastLoginAt: l.last_login_at ? new Date(l.last_login_at).toISOString() : null,
+              }
+            : null,
+          passwordLogin: passwordAllowedForRole(u.role, cfg),
+        };
+      });
+    },
+  );
+
+  // «Пользователь планшета»: в режиме единого входа своей регистрации нет, а
+  // инспекторов КПП в su10 не заводят — их создаёт админ портала. Только роли
+  // из AUTH_PASSWORD_ROLES. Пароль никто не знает: дальше админ выдаёт ссылку
+  // на смену пароля (или задаёт пароль) существующими кнопками.
+  app.post(
+    '/api/v1/admin/users',
+    {
+      preHandler: [app.authenticate, app.authorize('admin')],
+      schema: {
+        body: TabletUserCreateBodySchema,
+        response: {
+          200: AdminUserDtoSchema,
+          400: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+        },
+      },
+    },
+    async (req, reply) => {
+      if (req.authVia !== 'bearer') {
+        return reply.code(403).send({ error: 'bearer_required', message: 'Нужна авторизация заголовком' });
+      }
+      const cfg = ssoConfigOf(app);
+      if (!cfg.passwordRoles.has(req.body.role)) {
+        return reply.code(400).send({
+          error: 'role_not_allowed',
+          message: 'Так создаются только пользователи планшета',
+        });
+      }
+      const passwordHash = await unusablePasswordHash();
+      try {
+        const created = await app.db.transaction(async (tx) => {
+          const bindings = await normalizeRoleBindings(tx, req.body.role, { siteId: req.body.siteId });
+          const [dup] = await tx
+            .select({ id: users.id })
+            .from(users)
+            .where(sql`lower(${users.email}) = ${req.body.email}`)
+            .limit(1);
+          if (dup) {
+            throw new IdentityError('email_taken', 409, 'Почта уже занята', { existingUserId: dup.id });
+          }
+          const [row] = await tx
+            .insert(users)
+            .values({
+              email: req.body.email,
+              passwordHash,
+              role: req.body.role,
+              isActive: true,
+              siteId: bindings.siteId,
+              phone: req.body.phone?.trim() || null,
+              fullName: req.body.fullName.trim(),
+            })
+            .returning();
+          return row!;
+        });
+        return { ...dto(created, []), sso: null, passwordLogin: true };
+      } catch (err) {
+        if (err instanceof IdentityError) {
+          return reply.code(err.status as 400 | 409).send({
+            error: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          });
+        }
+        if ((err as { code?: string }).code === '23505') {
+          return reply.code(409).send({ error: 'email_taken', message: 'Почта уже занята' });
+        }
+        throw err;
+      }
     },
   );
 
@@ -241,16 +356,25 @@ export async function userAdminRoutes(rawApp: FastifyInstance): Promise<void> {
       schema: {
         params: z.object({ id: z.string().uuid() }),
         body: AdminSetPasswordRequestSchema,
-        response: { 200: z.object({ ok: z.literal(true) }), 404: ErrorResponseSchema },
+        response: {
+          200: z.object({ ok: z.literal(true) }),
+          404: ErrorResponseSchema,
+          410: ErrorResponseSchema,
+        },
       },
     },
     async (req, reply) => {
       const [existing] = await app.db
-        .select({ id: users.id })
+        .select({ id: users.id, role: users.role })
         .from(users)
         .where(eq(users.id, req.params.id))
         .limit(1);
       if (!existing) return reply.code(404).send({ error: 'not_found' });
+      // В режиме keycloak пароль matcheck есть только у ролей планшета. В mixed
+      // задать пароль можно всем — это и есть аварийный доступ при недоступном su10.
+      if (!passwordAllowedForRole(existing.role, ssoConfigOf(app))) {
+        return reply.code(410).send({ error: 'sso_only', message: 'Пароль этой роли — в едином входе su10' });
+      }
       // bcrypt считается до транзакции: держать на нём соединение и блокировку
       // строки незачем. Дальше общая функция — та же, что применяет пароль,
       // заданный человеком по ссылке из письма админа. Она гасит ВСЕ сессии
@@ -291,7 +415,13 @@ export async function userAdminRoutes(rawApp: FastifyInstance): Promise<void> {
         .where(eq(users.id, req.params.id))
         .limit(1);
       if (!existing) return reply.code(404).send({ error: 'not_found' });
-      await app.db.delete(users).where(eq(users.id, existing.id));
+      await app.db.transaction(async (tx) => {
+        // Заявка единого входа, привязанная к пользователю, — обратно в
+        // «Ожидают»: иначе CHECK identity_requests_linked_has_user не даст
+        // удалить (связь identity_links уйдёт каскадом).
+        await releaseRequestsOfUser(tx, existing.id);
+        await tx.delete(users).where(eq(users.id, existing.id));
+      });
       return { ok: true as const };
     },
   );

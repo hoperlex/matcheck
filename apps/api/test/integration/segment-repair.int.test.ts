@@ -33,6 +33,7 @@ vi.setConfig({ testTimeout: 60_000 });
 const envState = vi.hoisted(() => ({
   repair: 'on' as 'off' | 'shadow' | 'on',
   qtyScale: 'off' as 'off' | 'shadow' | 'on',
+  multiDoc: 'off' as 'off' | 'shadow' | 'on',
 }));
 
 vi.mock('../../src/lib/env.js', async (importOriginal) => {
@@ -44,6 +45,7 @@ vi.mock('../../src/lib/env.js', async (importOriginal) => {
       UPD_ASSEMBLY_V1: true,
       UPD_SEGMENT_REPAIR: envState.repair,
       QTY_SCALE_REPAIR: envState.qtyScale,
+      UPD_SEGMENT_REPAIR_MULTIDOC_GUARD: envState.multiDoc,
     }),
   };
 });
@@ -215,6 +217,7 @@ suite('автоповтор сегмента (реальный PostgreSQL)', () 
     await cleanup();
     envState.repair = 'on';
     envState.qtyScale = 'off';
+    envState.multiDoc = 'off';
     classifyFile.mockReset().mockResolvedValue({
       detectedKind: 'upd',
       confidence: 0.95,
@@ -467,6 +470,106 @@ suite('автоповтор сегмента (реальный PostgreSQL)', () 
       SELECT count(*)::text AS count FROM materials WHERE name LIKE 'ВЫДУМАННЫЙ МАТЕРИАЛ%'`;
     expect(count).toBe('0');
     expect((await docOf(docId)).status).not.toBe('queued');
+  });
+
+  describe('склейка двух УПД в один сегмент (приёмка 25546)', () => {
+    // Листы — два ФАЙЛА (лист1.jpg, лист2.jpg), классификатор назвал второй
+    // продолжением первого: ровно так шапка 1241 приклеилась к листу 1240.
+    const line = (rowNo: number, n: number, qty: number, sum: number) => ({
+      nameRaw: `Изделие облицовочное Gradas/КФ/GRS/Лист Al 2 мм 57 тип ${n}`,
+      qty,
+      unit: 'шт',
+      price: Math.round((sum / 1.22 / qty) * 100) / 100,
+      sum,
+      vatRate: 22,
+      vatSum: Math.round(((sum * 22) / 122) * 100) / 100,
+      rowNo,
+    });
+    const UPD_1240 = [
+      line(1, 1, 3, 34266.45),
+      line(2, 2, 40, 456886),
+      line(3, 3, 29, 347277.9),
+      line(4, 4, 15, 253616.25),
+      line(5, 5, 19, 311512.41),
+      line(6, 6, 3, 40035.3),
+      line(7, 7, 1, 18848.79),
+      line(8, 8, 1, 13873.02),
+    ];
+    const UPD_1241 = line(1, 9, 2, 12542.52);
+    const header = { docNumber: '1241', docDate: '2026-11-16', totalSum: 12542.52, vatSum: 2261.76 };
+    /** Первое извлечение: «1–8, 1» и шапка 1241. */
+    const GLUED = () => result([...UPD_1240, UPD_1241], header);
+    /** Повтор: только строка 1241 — итог «сошёлся». */
+    const ONLY_1241 = () => result([UPD_1241], header);
+
+    it('off: повтор выбрасывает восемь строк 1240 — воспроизведение дефекта', async () => {
+      extractUpdSegment.mockResolvedValueOnce(GLUED()).mockResolvedValueOnce(ONLY_1241());
+      const { segmentId, docId } = await assembledBundle();
+
+      await runFirstPass(docId, segmentId);
+      expect(await repairJobsOf(segmentId)).toHaveLength(1);
+      await runRepair(docId, segmentId);
+
+      expect(await itemsOf(docId)).toHaveLength(1);
+      const doc = await docOf(docId);
+      expect((doc.second_pass as { outcome?: string })?.outcome).toBe('replaced');
+      expect((doc.second_pass as { multiDocGuard?: unknown })?.multiDocGuard).toBeUndefined();
+    });
+
+    it('on: кандидат отклонён, строки обоих УПД остаются, комплект публикуется', async () => {
+      envState.multiDoc = 'on';
+      extractUpdSegment.mockResolvedValueOnce(GLUED()).mockResolvedValueOnce(ONLY_1241());
+      const { segmentId, docId } = await assembledBundle();
+
+      await runFirstPass(docId, segmentId);
+      await runRepair(docId, segmentId);
+
+      const items = await itemsOf(docId);
+      expect(items).toHaveLength(9);
+      expect(items.map((i) => Number(i.sum))).toEqual([...UPD_1240, UPD_1241].map((l) => l.sum));
+      const doc = await docOf(docId);
+      const secondPass = doc.second_pass as {
+        outcome?: string;
+        reasons?: string[];
+        multiDocGuard?: { mode?: string };
+      };
+      expect(secondPass.outcome).toBe('kept_baseline');
+      expect(secondPass.reasons?.[0]).toContain('два документа');
+      expect(secondPass.multiDocGuard?.mode).toBe('on');
+      // Расхождение итога остаётся видимым, документ доведён до терминала.
+      expect(doc.parse_error_code).toBe('validation_mismatch');
+      expect(doc.status).not.toBe('queued');
+      expect(doc.is_technical).toBe(false);
+    });
+
+    it('shadow: разбор заменяется как раньше, решение защиты записано', async () => {
+      envState.multiDoc = 'shadow';
+      extractUpdSegment.mockResolvedValueOnce(GLUED()).mockResolvedValueOnce(ONLY_1241());
+      const { segmentId, docId } = await assembledBundle();
+
+      await runFirstPass(docId, segmentId);
+      await runRepair(docId, segmentId);
+
+      expect(await itemsOf(docId)).toHaveLength(1);
+      const doc = await docOf(docId);
+      const secondPass = doc.second_pass as { outcome?: string; multiDocGuard?: { mode?: string } };
+      expect(secondPass.outcome).toBe('replaced');
+      expect(secondPass.multiDocGuard?.mode).toBe('shadow');
+    });
+
+    it('on: удачный повтор без склейки принимается как раньше', async () => {
+      envState.multiDoc = 'on';
+      extractUpdSegment.mockResolvedValueOnce(BASELINE()).mockResolvedValueOnce(FIXED());
+      const { segmentId, docId } = await assembledBundle();
+
+      await runFirstPass(docId, segmentId);
+      await runRepair(docId, segmentId);
+
+      expect(await itemsOf(docId)).toHaveLength(3);
+      const doc = await docOf(docId);
+      expect((doc.second_pass as { outcome?: string })?.outcome).toBe('replaced');
+      expect((doc.second_pass as { multiDocGuard?: unknown })?.multiDocGuard).toBeUndefined();
+    });
   });
 
   describe('потеря запятой ×1000 и автоповтор', () => {

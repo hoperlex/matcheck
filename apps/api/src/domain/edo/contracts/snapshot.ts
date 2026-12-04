@@ -12,7 +12,7 @@
  */
 import { appendFile, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { NameCategory, ReviewCategory, Selection } from './classify.js';
+import type { NameCategory, ReviewCategory, RowCategory, Selection } from './classify.js';
 
 export const SNAPSHOT_VERSION = 1;
 export const RULES_VERSION = 'contracts-v1';
@@ -25,7 +25,7 @@ export const XLSX_FILE = 'опись.xlsx';
 export const FILES_DIR = 'files';
 
 export type Direction = 'inbound' | 'outbound';
-export type RowCategory = NameCategory | 'package';
+export type { RowCategory };
 
 export type SnapshotRow = {
   /** Устойчивый номер строки в снимке — по нему пользователь добавляет строки. */

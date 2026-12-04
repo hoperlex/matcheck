@@ -1,4 +1,5 @@
 import fp from 'fastify-plugin';
+import { pathForLog } from '../lib/log-path.js';
 import { loadEnv } from '../lib/env.js';
 import { startRequestMetrics, currentMetrics } from '../lib/request-metrics.js';
 
@@ -39,7 +40,8 @@ export default fp(async (app) => {
     req.log.info(
       {
         metric: 'request',
-        route: req.routeOptions?.url ?? req.url,
+        // Шаблон маршрута; на 404 — сырой путь, но без строки запроса у /api/auth/*.
+        route: req.routeOptions?.url ?? pathForLog(req.url),
         method: req.method,
         status: reply.statusCode,
         durMs: Math.round(durMs * 10) / 10,

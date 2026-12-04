@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { ssoConfigOf } from '../plugins/sso.js';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import {
   EmailSchema,
@@ -17,6 +18,7 @@ import { checkPasswordStrength, hashPassword } from '../domain/auth/password.js'
 import { applyPasswordHash } from '../domain/auth/apply-password.js';
 import { createBurstyRateLimit } from '../lib/auth-rate-limit.js';
 import { withMinimumDuration } from '../lib/constant-time.js';
+import { passwordAllowedForRole } from '../domain/sso/config.js';
 
 /**
  * Публичная часть сброса пароля. Три входа, все под /api/v1/public/ — именно
@@ -147,13 +149,14 @@ export async function publicPasswordResetRoutes(rawApp: FastifyInstance): Promis
         response: {
           200: PasswordResetInspectResponseSchema,
           404: ErrorResponseSchema,
+          410: ErrorResponseSchema,
           429: ErrorResponseSchema,
         },
       },
     },
     async (req, reply) => {
       const [row] = await app.db
-        .select({ email: users.email })
+        .select({ email: users.email, role: users.role })
         .from(passwordResetTokens)
         .innerJoin(users, eq(users.id, passwordResetTokens.userId))
         .where(
@@ -170,6 +173,11 @@ export async function publicPasswordResetRoutes(rawApp: FastifyInstance): Promis
       // «отозвана» и «протухла»: подробности помогли бы только перебору.
       if (!row) {
         return reply.code(404).send({ error: 'invalid_token', message: 'Ссылка недействительна' });
+      }
+      // Режим keycloak: пароль matcheck — только у ролей планшета. Ответ — после
+      // проверки токена, так что перечислять учётки им нельзя.
+      if (!passwordAllowedForRole(row.role, ssoConfigOf(app))) {
+        return reply.code(410).send({ error: 'sso_only', message: 'Пароль — в едином входе su10' });
       }
       return { email: row.email };
     },
@@ -202,6 +210,7 @@ export async function publicPasswordResetRoutes(rawApp: FastifyInstance): Promis
           200: PasswordResetConsumeResponseSchema,
           400: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          410: ErrorResponseSchema,
           429: ErrorResponseSchema,
         },
       },
@@ -213,8 +222,9 @@ export async function publicPasswordResetRoutes(rawApp: FastifyInstance): Promis
       // отвечать по мёртвой ссылке. Ничего не гарантирует: решает захват строки
       // ниже.
       const [candidate] = await app.db
-        .select({ id: passwordResetTokens.id })
+        .select({ id: passwordResetTokens.id, role: users.role })
         .from(passwordResetTokens)
+        .innerJoin(users, eq(users.id, passwordResetTokens.userId))
         .where(
           and(
             eq(passwordResetTokens.tokenHash, tokenHash),
@@ -226,6 +236,9 @@ export async function publicPasswordResetRoutes(rawApp: FastifyInstance): Promis
         .limit(1);
       if (!candidate) {
         return reply.code(404).send({ error: 'invalid_token', message: 'Ссылка недействительна' });
+      }
+      if (!passwordAllowedForRole(candidate.role, ssoConfigOf(app))) {
+        return reply.code(410).send({ error: 'sso_only', message: 'Пароль — в едином входе su10' });
       }
 
       // Дорогие операции — ДО транзакции. checkPasswordStrength ходит в базу

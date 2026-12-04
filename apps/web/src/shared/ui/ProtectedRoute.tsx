@@ -33,7 +33,12 @@ export function ProtectedRoute({
   const location = useLocation();
 
   if (!user) {
-    return <Navigate to="/login" replace state={{ from: location }} />;
+    // Куда вернуться после входа — и в state (вход по паролю), и в адресе:
+    // вход через su10 уходит со страницы полной навигацией, и state его не
+    // переживает (Login передаёт returnUrl в /api/auth/oidc/login).
+    const back = `${location.pathname}${location.search}`;
+    const to = back && back !== '/' ? `/login?returnUrl=${encodeURIComponent(back)}` : '/login';
+    return <Navigate to={to} replace state={{ from: location }} />;
   }
   if (page) {
     return canView(perms, page, user.role) ? <>{children}</> : <NoAccess />;

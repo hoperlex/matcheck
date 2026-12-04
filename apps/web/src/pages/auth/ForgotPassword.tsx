@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import type { PasswordResetRequest, PasswordResetRequestResponse } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { localizeApiError } from '../../services/errorMessages';
+import { ssoEnabled, useAuthConfig } from '../../services/authConfig';
 import { AuthLayout } from './AuthLayout';
 
 /**
@@ -15,6 +16,7 @@ import { AuthLayout } from './AuthLayout';
  * дёргать форму и обнулять уже отправленную ссылку.
  */
 export default function ForgotPasswordPage(): JSX.Element {
+  const { config } = useAuthConfig();
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -47,6 +49,26 @@ export default function ForgotPasswordPage(): JSX.Element {
           />
         ) : (
           <>
+            {ssoEnabled(config) ? (
+              <Alert
+                type="info"
+                showIcon
+                message="Сотрудникам офиса — пароль в su10"
+                description="Если вы входите через единый вход su10, пароль меняется в кабинете su10, а не здесь."
+                action={
+                  config?.accountUrl ? (
+                    <Button
+                      size="small"
+                      href={config.accountUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Кабинет su10
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : null}
             {error ? <Alert type="error" message={error} showIcon /> : null}
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>
               Укажите email, которым вы входите в портал. Администратор увидит заявку и отправит вам

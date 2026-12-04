@@ -84,6 +84,9 @@ User-Agent: matcheck-android/1.0 (Build 1; Android 14)
 - `401 invalid_credentials` — неверный email/пароль
 - `401 account_inactive` — аккаунт деактивирован
 - `403 web_only_role` — роль `contractor`/`monitor`/`observer`: только веб-портал
+- `410 sso_only` — режим единого входа su10 (`AUTH_MODE=keycloak`, docs/SSO.md): пароль matcheck остаётся
+  только у ролей планшета (`AUTH_PASSWORD_ROLES`, по умолчанию `inspector_kpp`); офисные роли входят через su10 в
+  браузере. На продлении такой парольной сессии — прежний `401 invalid_refresh`.
 
 Отказать в ответ на **верные** логин и пароль `/auth/login` не может: ни блокировки
 аккаунта, ни rate-limit на этом роуте нет. Раньше были и давали `423 account_locked`

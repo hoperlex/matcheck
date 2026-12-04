@@ -306,6 +306,22 @@ describe('useFactPanels — раскрыт ли факт', () => {
     act(() => result.current.rowAdded('doc'));
     expect(result.current.isOpen('doc', [entry()])).toBe(true);
   });
+
+  it('сверка нашла расхождения — факт раскрыт и у готового ЭДО; выбор человека важнее', () => {
+    const { result } = renderHook(() => useFactPanels());
+    expect(result.current.isOpen('doc', [entry()], true)).toBe(true);
+    expect(result.current.isOpen('doc', [entry()], false)).toBe(false);
+    act(() => result.current.setOpen('doc', false));
+    expect(result.current.isOpen('doc', [entry()], true)).toBe(false);
+  });
+});
+
+describe('предупреждение сверки над фактом', () => {
+  it('видно и при свёрнутом факте', () => {
+    renderBody({ factOpen: false, notice: <div>Проверьте привязку УПД из ЭДО: дата</div> });
+    expect(screen.getByText('Проверьте привязку УПД из ЭДО: дата')).toBeTruthy();
+    expect(screen.queryByText('таблица факта')).toBeNull();
+  });
 });
 
 describe('DeliveryEdoOnlyBlocks — УПД без блока бумажного документа', () => {

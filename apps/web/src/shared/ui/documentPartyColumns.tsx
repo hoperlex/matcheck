@@ -1,5 +1,5 @@
 import { Typography } from 'antd';
-import { isPlaceholderInn } from '@matcheck/contracts';
+import { isPlaceholderInn, type PartyMatch } from '@matcheck/contracts';
 import { stringSorter } from './tableSorters';
 import type { ColumnTools } from './columnTools';
 import { shortenCounterpartyName } from '../utils/companyShortName';
@@ -31,7 +31,45 @@ export type DocumentParties = {
   supplierInn?: string | null;
   buyerInn?: string | null;
   consigneeInn?: string | null;
+  // Единое название (миграция 0158): buyerName/consigneeName — из справочника
+  // «Контрагенты заказчика», а здесь прочитанное в документе и как сторона
+  // сопоставлена. Приходят только при включённом показе.
+  buyerNameRead?: string | null;
+  consigneeNameRead?: string | null;
+  buyerPartyMatch?: PartyMatch | null;
+  consigneePartyMatch?: PartyMatch | null;
 };
+
+/** Отметка второй строки ячейки по сопоставлению со справочником. */
+function partyMatchNote(
+  match: PartyMatch | null | undefined,
+  shownInn: string | null,
+): { text: string; tooltip: string } | null {
+  if (!match) return null;
+  if (match.mode === 'by_name') {
+    return {
+      text: 'ИНН не прочитан',
+      tooltip: 'ИНН в документе не прочитан — сторона сопоставлена со справочником по названию',
+    };
+  }
+  if (match.mode === 'name_inn_conflict') {
+    return {
+      text: `${shownInn ? `ИНН ${shownInn}` : 'ИНН'} ⚠`,
+      tooltip: `Название в документе не совпадает с ИНН: в справочнике этот ИНН у ${
+        match.innOwnerName ? `«${match.innOwnerName}»` : 'другой организации'
+      } — сверьте с документом`,
+    };
+  }
+  if (match.mode === 'inn_suggestion') {
+    return {
+      text: `${shownInn ? `ИНН ${shownInn}` : 'ИНН'} ⚠`,
+      tooltip: `ИНН, похоже, прочитан с ошибкой: у ${
+        match.suggestedName ? `«${match.suggestedName}»` : 'организации с этим названием'
+      } в справочнике ИНН ${match.suggestedInn ?? '—'}`,
+    };
+  }
+  return null;
+}
 
 /**
  * Колонка antd в минимальной форме — таблицы типизируют строки по-своему.
@@ -72,24 +110,38 @@ const PARTY_WIDTH = 170;
 export function partyCell(
   name: string | null | undefined,
   inn: string | null | undefined,
+  extra?: { read?: string | null; match?: PartyMatch | null },
 ): React.ReactNode {
   const trimmedInn = inn?.trim();
   const shownInn = trimmedInn && !isPlaceholderInn(trimmedInn) ? trimmedInn : null;
-  const innText = shownInn ? `ИНН ${shownInn}` : ' ';
+  const note = partyMatchNote(extra?.match, shownInn);
+  const innText = note ? note.text : shownInn ? `ИНН ${shownInn}` : ' ';
+  // Название из справочника, а в документе написано иначе — показываем, как
+  // именно: менеджер сверяет с бумагой.
+  const read = extra?.read?.trim();
+  const nameTooltip: React.ReactNode =
+    name && read && read !== name ? (
+      <span>
+        {name}
+        <br />в документе: {read}
+      </span>
+    ) : (
+      name
+    );
   return (
     <div style={{ width: '100%', minWidth: 0 }}>
       <Typography.Text
         style={{ display: 'block', width: '100%', fontSize: 13, lineHeight: 1.2 }}
         // Тултип с полным названием: в ячейке оно сокращено до ОПФ-префикса
         // (shortenCounterpartyName) и обрезано по ширине колонки.
-        ellipsis={name ? { tooltip: name } : true}
+        ellipsis={name ? { tooltip: nameTooltip } : true}
       >
         {shortenCounterpartyName(name)}
       </Typography.Text>
       <Typography.Text
-        type="secondary"
+        type={note ? 'warning' : 'secondary'}
         style={{ display: 'block', width: '100%', fontSize: 11, lineHeight: 1.2 }}
-        ellipsis={shownInn ? { tooltip: innText } : true}
+        ellipsis={note ? { tooltip: note.tooltip } : shownInn ? { tooltip: innText } : true}
       >
         {innText}
       </Typography.Text>
@@ -115,8 +167,10 @@ export function documentPartyColumns<T>(
   const party = (
     title: string,
     key: string,
-    nameField: keyof DocumentParties,
-    innField: keyof DocumentParties,
+    nameField: 'buyerName' | 'consigneeName' | 'supplierName',
+    innField: 'buyerInn' | 'consigneeInn' | 'supplierInn',
+    readField?: 'buyerNameRead' | 'consigneeNameRead',
+    matchField?: 'buyerPartyMatch' | 'consigneePartyMatch',
   ): PartyColumn<T> => ({
     title,
     key,
@@ -133,16 +187,25 @@ export function documentPartyColumns<T>(
       },
     },
     // partyCell сам отдаёт «—» на пустом имени (через shortenCounterpartyName).
-    render: (_: unknown, r: T) =>
-      partyCell(
-        get(r)[nameField] as string | null | undefined,
-        get(r)[innField] as string | null | undefined,
-      ),
+    render: (_: unknown, r: T) => {
+      const p = get(r);
+      return partyCell(p[nameField], p[innField], {
+        read: readField ? p[readField] : null,
+        match: matchField ? p[matchField] : null,
+      });
+    },
   });
 
   return [
-    party('Покупатель', 'buyer', 'buyerName', 'buyerInn'),
-    party('Грузополучатель', 'consignee', 'consigneeName', 'consigneeInn'),
+    party('Покупатель', 'buyer', 'buyerName', 'buyerInn', 'buyerNameRead', 'buyerPartyMatch'),
+    party(
+      'Грузополучатель',
+      'consignee',
+      'consigneeName',
+      'consigneeInn',
+      'consigneeNameRead',
+      'consigneePartyMatch',
+    ),
     party('Поставщик', 'supplier', 'supplierName', 'supplierInn'),
   ];
 }

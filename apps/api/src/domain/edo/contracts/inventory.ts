@@ -79,7 +79,7 @@ const LIST_CATEGORIES: { category: string; direction: Direction }[] = [
 const CONTROLLED_TYPES = [CONTRACT_TYPE, SUPPLEMENTARY_TYPE] as const;
 
 /** Документ из списка — то, что нужно описи; полный документ не храним. */
-type Listed = Omit<
+export type Listed = Omit<
   SnapshotRow,
   'row' | 'category' | 'nameCategory' | 'selection' | 'reason' | 'contractRef' | 'packageVia' | 'needRecipientSignature' | 'inventorySignatures'
 >;
@@ -92,7 +92,7 @@ function iso(value: unknown): string | null {
   return diadocTimestampToDate(value as string | number | undefined)?.toISOString() ?? null;
 }
 
-function summarize(doc: DiadocListedDocument | DiadocDocumentInfo, ids: { messageId: string; entityId: string }, direction: Direction, fileName?: string | null): Listed {
+export function summarize(doc: DiadocListedDocument | DiadocDocumentInfo, ids: { messageId: string; entityId: string }, direction: Direction, fileName?: string | null): Listed {
   const meta = metadataMap(doc.Metadata);
   const state = listedDocumentState(doc as DiadocListedDocument);
   const at =
@@ -394,20 +394,7 @@ async function collect(
   const boxes = new Set<string>();
   for (const d of drafts.values()) if (d.counteragentBoxId) boxes.add(d.counteragentBoxId);
   log(`Контрагенты: ящиков ${boxes.size}`);
-  const titles = titlesFromMessages(snap.messages, boxId);
-  let orgFailures = 0;
-  for (const box of boxes) {
-    let cp: Counterparty = { boxId: box, inn: null, kpp: null, name: titles.get(box) ?? null, source: titles.has(box) ? 'message' : 'unknown' };
-    try {
-      const org = await call(() => client.getOrganization(box));
-      if (org) cp = { boxId: box, inn: org.inn, kpp: org.kpp, name: org.name ?? cp.name, source: 'organization' };
-    } catch (err) {
-      if (err instanceof EdoLeaseLost) throw err;
-      orgFailures += 1;
-    }
-    snap.counterparties.push(cp);
-  }
-  if (orgFailures > 0) snap.notes.push(`реквизиты не получены у ${orgFailures} ящиков контрагентов — у их строк нет ИНН`);
+  await resolveCounterparties(call, client, boxes, snap, boxId);
 
   // Номера строк — по времени, затем по идентификаторам: устойчиво внутри снимка.
   const ordered = [...drafts.values()].sort(
@@ -433,7 +420,7 @@ function countDocument(snap: InventorySnapshot, s: Listed): void {
   }
 }
 
-function messageInfo(m: DiadocMessage, by: 'anchor' | 'packet'): SnapshotMessage {
+export function messageInfo(m: DiadocMessage, by: 'anchor' | 'packet'): SnapshotMessage {
   return {
     messageId: m.MessageId,
     fromBoxId: m.FromBoxId ?? null,
@@ -442,6 +429,34 @@ function messageInfo(m: DiadocMessage, by: 'anchor' | 'packet'): SnapshotMessage
     toTitle: m.ToTitle ?? null,
     expandedBy: by,
   };
+}
+
+/**
+ * Реквизиты контрагентов — `GetOrganization` по каждому ящику; запасное название —
+ * из раскрытых сообщений. Отказ `GetOrganization` шлюз не трогает: у строк этого
+ * ящика не будет ИНН, в замечаниях — сколько таких ящиков.
+ */
+export async function resolveCounterparties(
+  call: <T>(fn: () => Promise<T>) => Promise<T>,
+  client: Pick<DiadocClient, 'getOrganization'>,
+  boxes: Iterable<string>,
+  snap: Pick<InventorySnapshot, 'messages' | 'counterparties' | 'notes'>,
+  ourBoxId: string,
+): Promise<void> {
+  const titles = titlesFromMessages(snap.messages, ourBoxId);
+  let orgFailures = 0;
+  for (const box of boxes) {
+    let cp: Counterparty = { boxId: box, inn: null, kpp: null, name: titles.get(box) ?? null, source: titles.has(box) ? 'message' : 'unknown' };
+    try {
+      const org = await call(() => client.getOrganization(box));
+      if (org) cp = { boxId: box, inn: org.inn, kpp: org.kpp, name: org.name ?? cp.name, source: 'organization' };
+    } catch (err) {
+      if (err instanceof EdoLeaseLost) throw err;
+      orgFailures += 1;
+    }
+    snap.counterparties.push(cp);
+  }
+  if (orgFailures > 0) snap.notes.push(`реквизиты не получены у ${orgFailures} ящиков контрагентов — у их строк нет ИНН`);
 }
 
 /** Название контрагента из раскрытых сообщений — запасное, если GetOrganization не ответил. */

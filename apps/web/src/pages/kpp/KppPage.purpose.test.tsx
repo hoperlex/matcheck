@@ -66,6 +66,8 @@ vi.mock('../../stores/auth', () => ({
 }));
 
 const { default: KppPage } = await import('./KppPage');
+// Локальная база — своя у каждого пользователя (lib/db.ts): тест работает в базе одного.
+(await import('../../lib/db')).setDbOwner('u-test');
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const FIRST = '22222222-2222-4222-8222-222222222222';

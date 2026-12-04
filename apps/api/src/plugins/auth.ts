@@ -9,6 +9,8 @@ import {
   type ServicePrincipal,
 } from '../domain/auth/service-accounts.js';
 import { clientIpOf } from '../lib/client-ip.js';
+import { pathForLog } from '../lib/log-path.js';
+import { isMobileClient } from '../lib/client-type.js';
 import { loadEnv } from '../lib/env.js';
 
 export type AuthUser = {
@@ -52,6 +54,13 @@ declare module 'fastify' {
      * пользователя, а матрица ролей его не судит (plugins/permissions.ts).
      */
     serviceAccount?: ServicePrincipal;
+    /**
+     * Откуда взят пользовательский токен: заголовок Authorization или cookie
+     * (fallback для EventSource, <img>, <iframe>). Запросы по cookie браузер
+     * подставляет сам — их изменяющие методы проверяет CSRF-гард
+     * (plugins/security.ts).
+     */
+    authVia?: 'bearer' | 'cookie';
   }
   interface FastifyInstance {
     /** preHandler машинного канала: у учётки должно быть право scope, иначе 403. */
@@ -79,7 +88,17 @@ const PUBLIC_PATHS = new Set([
   '/api/v1/auth/login',
   '/api/v1/auth/register',
   '/api/v1/auth/refresh',
+  // Выход сам опознаёт сессию (refresh-cookie или Bearer планшета): повтор
+  // после потерянного ответа должен дойти до обработчика, а не получить 401
+  // здесь — сессия к тому моменту уже погашена (routes/auth.ts).
+  '/api/v1/auth/logout',
+  // Единый вход su10 — навигации браузера (routes/sso.ts). Пути фиксированы
+  // контуром, поэтому живут вне /api/v1/public/.
+  '/api/auth/oidc/login',
+  '/api/auth/oidc/callback',
+  '/api/auth/oidc/end-session',
 ]);
+
 
 /**
  * Namespace роутов, открытых без авторизации.
@@ -129,7 +148,7 @@ export default fp<AuthPluginOptions>(async (app, opts) => {
         userId: userId ?? null,
         statusCode,
         method: req.method,
-        path: req.url,
+        path: pathForLog(req.url),
         ip: req.ip,
         userAgent: req.headers['user-agent'] ?? null,
         errorMessage,
@@ -147,9 +166,13 @@ export default fp<AuthPluginOptions>(async (app, opts) => {
     let token: string | undefined;
     if (header?.startsWith('Bearer ')) {
       token = header.slice(7);
+      req.authVia = 'bearer';
     } else {
       const cookieToken = req.cookies[ACCESS_COOKIE_NAME];
-      if (cookieToken) token = cookieToken;
+      if (cookieToken) {
+        token = cookieToken;
+        req.authVia = 'cookie';
+      }
     }
     if (!token) return null;
     try {
@@ -310,7 +333,12 @@ export default fp<AuthPluginOptions>(async (app, opts) => {
     if (routeUrl?.startsWith(PUBLIC_ROUTE_PREFIX)) {
       return;
     }
-    if (PUBLIC_PATHS.has(req.url.split('?')[0] ?? '') || req.url.startsWith('/health')) {
+    const path = req.url.split('?')[0] ?? '';
+    // Выход планшета (Bearer access) идёт через этот гард, как до единого
+    // входа: мёртвый токен получает прежний 401 { error: 'unauthorized' }
+    // побайтно. Публичным выход сделан только ради веба (refresh-cookie).
+    const tabletLogout = path === '/api/v1/auth/logout' && isMobileClient(req);
+    if ((PUBLIC_PATHS.has(path) && !tabletLogout) || req.url.startsWith('/health')) {
       return;
     }
     const user = await attachUser(req);

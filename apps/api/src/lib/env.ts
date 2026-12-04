@@ -630,6 +630,38 @@ const envSchema = z.object({
     .default('{"v1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}'),
   APP_FIELD_ENCRYPTION_ACTIVE_KEY_VERSION: z.string().default('v1'),
 
+  // ─── Единый вход su10 (Keycloak, OIDC через BFF) — docs/SSO.md ────────────
+  //
+  // Здесь только СТРОКИ без проверок: env общий для api, worker и mail-worker,
+  // и опечатка в настройке единого входа не должна ронять планшеты и воркеры.
+  // Разбор и проверки — domain/sso/config.ts (loadSsoConfig, только в API):
+  // ошибка → sso: misconfigured в /health, вход su10 закрыт, пароль планшетов
+  // работает. Гейт перед переключением — scripts/sso-preflight.ts.
+  //
+  // AUTH_MODE: password (как раньше) | mixed (оба входа) | keycloak (офис — только su10).
+  AUTH_MODE: z.string().optional(),
+  // Роли, которым в режиме keycloak оставлен вход по паролю (планшет). CSV.
+  AUTH_PASSWORD_ROLES: z.string().optional(),
+  // Домены, почты на которых можно привязывать автоматически (и только при
+  // email_verified в su10). CSV.
+  SSO_AUTOLINK_DOMAINS: z.string().optional(),
+  // Через сколько дней обнулять почту и ФИО в отклонённых и брошенных заявках.
+  SSO_REQUEST_PII_DAYS: z.string().optional(),
+  OIDC_ISSUER: z.string().optional(),
+  OIDC_CLIENT_ID: z.string().optional(),
+  OIDC_CLIENT_SECRET: z.string().optional(),
+  OIDC_REDIRECT_URI: z.string().optional(),
+  OIDC_POST_LOGOUT_REDIRECT_URI: z.string().optional(),
+  OIDC_SCOPES: z.string().optional(),
+  OIDC_RECHECK_SEC: z.string().optional(),
+  OIDC_ACTIVITY_WINDOW_SEC: z.string().optional(),
+  OIDC_MAX_OFFLINE_SEC: z.string().optional(),
+  KC_ADMIN_API: z.string().optional(),
+  KC_ADMIN_CLIENT_ID: z.string().optional(),
+  KC_ADMIN_CLIENT_SECRET: z.string().optional(),
+  KC_ACCESS_GROUP: z.string().optional(),
+  KC_ACCESS_SYNC_INTERVAL_SEC: z.string().optional(),
+
   // Sentry (мониторинг ошибок). instrument.ts читает process.env.SENTRY_* напрямую
   // (до цепочки модулей); здесь — только для валидации/документации. DSN публичный.
   SENTRY_DSN: z.string().url().optional(),
@@ -904,6 +936,28 @@ const envSchema = z.object({
     z.enum(['off', 'shadow', 'on']).default('off'),
   ),
 
+  // Автоповтор не выбрасывает второй документ, склеенный в тот же сегмент.
+  //
+  // Боевой случай — приёмка 25546: страницы УПД 1240 и 1241 из двух файлов
+  // попали в один сегмент, первое извлечение вернуло строки «1–8, 1», а повтор
+  // — одну строку 1241. Арбитр принял его: якорь сверки — итог шапки, а он был
+  // только от 1241, и восемь строк 1240 пропали молча. Признак склейки —
+  // нумерация позиций начинается заново с НОВЫМ товаром (дубль «1, 1» с тем же
+  // товаром признаком не считается, починка задвоений работает как раньше).
+  //
+  //   off    — вердикт арбитра прежний;
+  //   shadow — вердикт прежний, в second_pass пишется multiDocGuard: что
+  //            кандидат был бы отклонён;
+  //   on     — кандидат с меньшим числом строк, чем в разборе со склейкой,
+  //            отклоняется (kept_baseline): строки обоих документов остаются.
+  //
+  // Разрезать сегмент на два документа правило не умеет — это задача
+  // UPD_ASSEMBLY_SPLIT_BY_DOC_NUMBER.
+  UPD_SEGMENT_REPAIR_MULTIDOC_GUARD: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.enum(['off', 'shadow', 'on']).default('off'),
+  ),
+
   // Восстановление количества строки из её же арифметики (domain/edo/qty-repair).
   //
   // Модель читает количество не из графы 3: то код ОКЕИ из графы 2 («796 шт»),
@@ -991,6 +1045,16 @@ const envSchema = z.object({
   PARTY_ROLES_CHECK: z.preprocess(
     (v) => (v === '' ? undefined : v),
     z.enum(['off', 'shadow', 'on']).default('off'),
+  ),
+
+  // Единое название покупателя и грузополучателя (миграция 0158,
+  // domain/directories/party-canonical.ts): портал показывает название записи
+  // «Контрагентов заказчика» вместо прочитанного текста; прочитанное — в
+  // подсказке. Данные не меняются: при off показ побайтно прежний
+  // (COALESCE(*_name_raw, контрагент)). Аварийный рубильник — по умолчанию on.
+  PARTY_CANONICAL_DISPLAY: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.enum(['off', 'on']).default('on'),
   ),
 
   // Единица измерения позиции: брать из документа, если планшет прислал «шт».

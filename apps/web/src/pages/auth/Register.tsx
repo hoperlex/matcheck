@@ -3,9 +3,29 @@ import { Form, Input, Button, Typography, Alert, Space } from 'antd';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../../services/api';
 import { localizeApiError } from '../../services/errorMessages';
-import { AuthLayout } from './AuthLayout';
+import { useAuthConfig } from '../../services/authConfig';
+import { AuthLayout, MATBALANS_BRAND } from './AuthLayout';
 
 export default function RegisterPage() {
+  const { config } = useAuthConfig();
+  // Вход только через su10: учётки заводит администратор (заявки на доступ,
+  // «Пользователь планшета»), своя регистрация закрыта — сервер ответит 410.
+  if (config?.mode === 'keycloak') {
+    return (
+      <AuthLayout title="Регистрация" brand={MATBALANS_BRAND}>
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Alert type="info" showIcon message="Регистрация закрыта: доступ выдаёт администратор" />
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+            <Link to="/login">Ко входу</Link>
+          </Typography.Text>
+        </Space>
+      </AuthLayout>
+    );
+  }
+  return <RegisterForm />;
+}
+
+function RegisterForm() {
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);

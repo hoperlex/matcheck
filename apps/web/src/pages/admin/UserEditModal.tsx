@@ -7,7 +7,6 @@ import {
   Input,
   Modal,
   Popconfirm,
-  Select,
   Space,
   Switch,
   Typography,
@@ -16,6 +15,7 @@ import {
 import { DeleteOutlined, KeyOutlined, LinkOutlined } from '@ant-design/icons';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
+  AdminUserDto,
   CustomerCounterparty,
   Site,
   UserAdminPatch,
@@ -24,24 +24,7 @@ import type {
 } from '@matcheck/contracts';
 import { api, ApiError } from '../../services/api';
 import { useAuthStore } from '../../stores/auth';
-import { roleLabel } from '../../shared/constants/roleLabels';
-
-// Список ролей выбора. Дубль UserRoleSchema: компилятор его не сверяет, а
-// typecheck веба сейчас не проверяет файлы вовсе (корневой tsconfig с
-// files: []), поэтому полноту стережёт roleLabels.test.ts.
-const roles: UserRole[] = [
-  'admin',
-  'manager',
-  'inspector_kpp',
-  'contractor',
-  'monitor',
-  'observer',
-];
-
-function hasValidInn(inn: string | null | undefined): boolean {
-  const digits = (inn ?? '').replace(/[^0-9]/g, '');
-  return digits.length > 0 && !/^0+$/.test(digits);
-}
+import { UserScopeFields } from './UserScopeFields';
 
 /**
  * Редактирование пользователя из таблицы Администрирование → Пользователи.
@@ -61,7 +44,8 @@ export function UserEditModal({
   onClose,
   onOpenPasswordReset,
 }: {
-  user: UserDto | null;
+  // AdminUserDto: поле `passwordLogin` решает, показывать ли парольные действия.
+  user: (UserDto & Partial<Pick<AdminUserDto, 'sso' | 'passwordLogin'>>) | null;
   sites: Site[];
   customerCps: CustomerCounterparty[];
   open: boolean;
@@ -214,68 +198,17 @@ export function UserEditModal({
             placeholder="Иванов Иван Иванович"
           />
         </Form.Item>
-        <Form.Item label="Роль">
-          <Select<UserRole>
-            value={role}
-            onChange={(v) => setRole(v)}
-            options={roles.map((r) => ({ value: r, label: roleLabel(r) }))}
-          />
-        </Form.Item>
-        {role === 'inspector_kpp' && (
-          <Form.Item label="Объект">
-            <Select<string>
-              value={siteId ?? undefined}
-              onChange={(v) => setSiteId(v ?? null)}
-              placeholder="Не назначен"
-              showSearch
-              optionFilterProp="label"
-              allowClear
-              options={sites.map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` }))}
-            />
-          </Form.Item>
-        )}
-        {role === 'observer' && (
-          <Form.Item
-            label="Объекты"
-            help="Наблюдатель видит данные только этих объектов; без объектов — не видит ничего. После смены объектов ему нужно войти заново."
-          >
-            <Select<string[]>
-              mode="multiple"
-              value={siteIds}
-              onChange={(v) => setSiteIds(v)}
-              placeholder="Не назначены"
-              showSearch
-              optionFilterProp="label"
-              aria-label="Объекты наблюдателя"
-              options={[
-                ...sites.map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` })),
-                ...siteIds
-                  .filter((id) => !sites.some((s) => s.id === id))
-                  .map((id) => ({ value: id, label: `неактивный объект ${id.slice(0, 8)}` })),
-              ]}
-            />
-          </Form.Item>
-        )}
-        {role === 'contractor' && (
-          <Form.Item
-            label="Подрядчик"
-            help="Записи без ИНН недоступны — по ИНН строится область видимости."
-          >
-            <Select<string>
-              value={contractorCustomerId ?? undefined}
-              onChange={(v) => setContractorCustomerId(v ?? null)}
-              placeholder="Не назначен"
-              showSearch
-              optionFilterProp="label"
-              allowClear
-              options={customerCps.map((c) => ({
-                value: c.id,
-                label: `${c.name} · ИНН ${c.inn || '—'}`,
-                disabled: !hasValidInn(c.inn),
-              }))}
-            />
-          </Form.Item>
-        )}
+        <UserScopeFields
+          value={{ role, siteId, siteIds, contractorCustomerId }}
+          onChange={(v) => {
+            setRole(v.role);
+            setSiteId(v.siteId);
+            setSiteIds(v.siteIds);
+            setContractorCustomerId(v.contractorCustomerId);
+          }}
+          sites={sites}
+          customerCps={customerCps}
+        />
         <Form.Item label="Контактный телефон">
           <Input
             value={phone}
@@ -290,7 +223,14 @@ export function UserEditModal({
       </Form>
 
       <Divider style={{ margin: '8px 0 12px' }} />
-      {!pwdOpen ? (
+      {user.passwordLogin === false ? (
+        // Режим единого входа: у офисной роли пароля в портале нет — входит
+        // через su10, и пароль меняется там же. Парольные действия сервер
+        // отклонил бы (410).
+        <Typography.Text type="secondary">
+          Вход через единый вход su10 — пароль задаётся в su10.
+        </Typography.Text>
+      ) : !pwdOpen ? (
         <Space wrap>
           <Button icon={<KeyOutlined />} onClick={() => setPwdOpen(true)}>
             Сменить пароль

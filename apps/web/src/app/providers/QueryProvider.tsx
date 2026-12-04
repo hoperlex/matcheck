@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useState, type ReactNode } from 'react';
 import { onAuthzChanged } from '../../services/permissionsSync';
+import { onAccountSwitch } from '../../services/session';
 
 export function QueryProvider({ children }: { children: ReactNode }) {
   const [client] = useState(
@@ -29,6 +30,10 @@ export function QueryProvider({ children }: { children: ReactNode }) {
   // выдачу чужого скоупа было бы видно ещё несколько секунд. Сбрасываем всё
   // разом: событие редкое (правка администратором), экономить нечего.
   useEffect(() => onAuthzChanged(() => void client.resetQueries()), [client]);
+
+  // В соседней вкладке вошёл другой человек, и эта переключается на него
+  // (services/session.ts): ответы прежнего не должны дожить до его экрана.
+  useEffect(() => onAccountSwitch(() => client.clear()), [client]);
 
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }

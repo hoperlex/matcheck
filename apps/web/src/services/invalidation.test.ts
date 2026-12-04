@@ -58,6 +58,17 @@ describe('setupInvalidation → photo-recognition', () => {
       expect(invalidatedKeys()).toContain(JSON.stringify(['photo-recognition']));
     },
   );
+
+  // Сверка строк УПД в карточке приёмки: статус и привязки приёмки, факт
+  // соседей по общей УПД, повторное распознавание документа.
+  it.each(['delivery_updated', 'source_document_updated'])(
+    '%s сбрасывает источники сверки приёмки',
+    (type) => {
+      FakeEventSource.last!.emit(type);
+      vi.advanceTimersByTime(500);
+      expect(invalidatedKeys()).toContain(JSON.stringify(['delivery-reconciliation-sources']));
+    },
+  );
 });
 
 describe('поток событий открывается только ролям, которым его отдаёт сервер', () => {

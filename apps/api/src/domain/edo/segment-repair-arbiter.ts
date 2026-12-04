@@ -36,7 +36,15 @@ export type SegmentRepairVerdict = {
   accept: boolean;
   /** Человекочитаемые причины — в лог и в second_pass. */
   reasons: string[];
+  /**
+   * Сработала защита от склейки двух документов (UPD_SEGMENT_REPAIR_MULTIDOC_GUARD).
+   * Есть только когда защита включена (shadow/on) и кандидат был бы отклонён ею;
+   * в shadow вердикт при этом прежний.
+   */
+  multiDocGuard?: { mode: 'shadow' | 'on'; reason: string };
 };
+
+export type MultiDocGuardMode = 'off' | 'shadow' | 'on';
 
 /** Проверки уровня документа: их применимость не зависит от числа строк. */
 const DOCUMENT_CHECKS = new Set(['sum_total', 'vat_total', 'items_count', 'items_sequence']);
@@ -63,9 +71,7 @@ function normalizeName(raw: string | null | undefined): string {
 
 /** Мультимножество строк «наименование + сумма» для сравнения составов. */
 function lineFingerprint(p: UpdPdfParsed): string[] {
-  return p.items
-    .map((i) => `${normalizeName(i.nameRaw)}|${i.sum != null ? round2(i.sum) : 'null'}`)
-    .sort();
+  return p.items.map(lineKey).sort();
 }
 
 function sameLines(base: UpdPdfParsed, candidate: UpdPdfParsed): boolean {
@@ -222,8 +228,81 @@ function lineImprovement(base: UpdPdfParsed, candidate: UpdPdfParsed): string | 
   return 'без итога документа улучшение строк не доказано';
 }
 
-/** Принимать ли результат повтора вместо сохранённого разбора. */
+/** Номер позиции из графы 1 как число; мягкий тип ответа модели допускает строку. */
+function rowNoOf(item: UpdPdfParsed['items'][number]): number | null {
+  const raw = (item as { rowNo?: unknown }).rowNo;
+  if (raw == null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Отпечаток одной строки — тот же, что у сравнения составов. */
+function lineKey(item: UpdPdfParsed['items'][number]): string {
+  return `${normalizeName(item.nameRaw)}|${item.sum != null ? round2(item.sum) : 'null'}`;
+}
+
+/**
+ * В разборе, похоже, НЕСКОЛЬКО документов: нумерация позиций начинается заново,
+ * и с этого места идёт НОВЫЙ товар.
+ *
+ * Так выглядит сегмент, в который сборка склеила страницы двух УПД (приёмка
+ * 25546: «1–8, 1» — восемь строк УПД 1240 и одна строка 1241). За 60 дней на
+ * бою после перезапуска нумерации во всех просмотренных случаях шёл другой
+ * товар — второй документ, а не задвоение.
+ *
+ * Задвоение («1, 1» с той же строкой) признаком НЕ считается: строка с номером 1,
+ * отпечаток которой уже встречался выше, — копия, и её удаление — та самая
+ * починка, ради которой повтор существует.
+ */
+export function numberingRestartsWithNewLine(p: UpdPdfParsed): boolean {
+  const seen = new Set<string>();
+  for (const [idx, item] of p.items.entries()) {
+    const key = lineKey(item);
+    if (idx > 0 && rowNoOf(item) === 1 && !seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
+/**
+ * Почему кандидата нельзя принимать, если в базе склеены два документа.
+ *
+ * Якорь арбитра — итог шапки — в таком сегменте принадлежит ОДНОМУ из
+ * документов, и кандидат, оставивший только его строки, «приближается» к
+ * якорю, теряя строки второго. Поэтому при склейке кандидат с меньшим числом
+ * строк не принимается вовсе: лучше документ со строками обоих УПД и видимым
+ * расхождением итога, чем молча пропавший материал.
+ */
+function multiDocGuardReason(base: UpdPdfParsed, candidate: UpdPdfParsed): string | null {
+  if (!numberingRestartsWithNewLine(base)) return null;
+  if (candidate.items.length >= base.items.length) return null;
+  return (
+    `нумерация строк начинается заново с новым товаром — похоже, в сегменте два документа; ` +
+    `кандидат потерял строки (${base.items.length} → ${candidate.items.length})`
+  );
+}
+
+/**
+ * Принимать ли результат повтора вместо сохранённого разбора.
+ *
+ * `multiDocGuard` (UPD_SEGMENT_REPAIR_MULTIDOC_GUARD) проверяется ПОСЛЕ основного
+ * решения и только когда оно «принять»: при `off` вердикт побайтово прежний.
+ */
 export function decideSegmentRepair(
+  base: UpdPdfParsed,
+  candidate: UpdPdfParsed,
+  opts: { multiDocGuard?: MultiDocGuardMode } = {},
+): SegmentRepairVerdict {
+  const verdict = decideSegmentRepairCore(base, candidate);
+  const mode = opts.multiDocGuard ?? 'off';
+  if (mode === 'off' || !verdict.accept) return verdict;
+  const reason = multiDocGuardReason(base, candidate);
+  if (!reason) return verdict;
+  if (mode === 'shadow') return { ...verdict, multiDocGuard: { mode, reason } };
+  return { accept: false, reasons: [reason], multiDocGuard: { mode, reason } };
+}
+
+function decideSegmentRepairCore(
   base: UpdPdfParsed,
   candidate: UpdPdfParsed,
 ): SegmentRepairVerdict {

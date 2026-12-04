@@ -16,9 +16,58 @@ export type RotateResult = {
   expiresAt: Date;
   /** true — идемпотентный повтор (replay), новой ротации не было. */
   replayed: boolean;
+  /** Срок access-токена, назначенный политикой сессии (SSO); нет — обычный. */
+  accessTtlSec?: number;
 };
 
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Политика продления (единый вход su10, domain/sso/oidc-session.ts).
+ *
+ * Вызывается ВНУТРИ транзакции ротации, после `sessions … FOR UPDATE` и ДО
+ * replay и ротации — одна для всех путей. Так проверка режима, сроков и
+ * результата перепроверки в Keycloak читает состояние под той же блокировкой,
+ * под которой выдаётся токен, и replay её не обходит.
+ *
+ * - `allow` — продолжить как обычно (accessTtlSec — свой срок access-токена);
+ * - `kill`  — погасить сессию в этой же транзакции и ответить status/error;
+ * - `deny`  — временный отказ (503) без ротации и без отзыва: токен в браузере
+ *             остаётся годным для повтора.
+ */
+export type SessionPolicyInput = {
+  sessionId: string;
+  userId: string;
+  authMethod: 'password' | 'oidc';
+};
+export type SessionPolicyVerdict =
+  | { kind: 'allow'; accessTtlSec?: number }
+  | {
+      kind: 'kill';
+      status: 401 | 403;
+      error: string;
+      reason: string;
+      /** id_token для кнопки «Выйти» на странице «Нет доступа» (прочитан до гашения). */
+      logoutIdToken?: string | null;
+    }
+  | { kind: 'deny'; status: 503; error: string; retryAfterSec?: number };
+export type SessionPolicy = (tx: Tx, s: SessionPolicyInput) => Promise<SessionPolicyVerdict>;
+export type RotateDenied = { denied: Exclude<SessionPolicyVerdict, { kind: 'allow' }> };
+
+export type RotateOptions = {
+  sessionPolicy?: SessionPolicy;
+  /** Веб-запрос от сборки без метки sso_v1 — отметить sessions.legacy_web_seen_at. */
+  legacyWeb?: boolean;
+};
+
+export type CreateSessionOptions = {
+  /** Транзакция вызывающего (вход su10 создаёт сессию вместе со связью и токенами). */
+  tx?: Tx;
+  authMethod?: 'password' | 'oidc';
+  /** Событие входа в auth_events (по умолчанию login_success). */
+  event?: string;
+  legacyWeb?: boolean;
+};
 
 function generateOpaqueToken(): string {
   return randomBytes(32).toString('base64url');
@@ -30,25 +79,29 @@ export async function createSessionAndRefresh(
   userAgent: string | undefined,
   /** Заголовок X-Matcheck-Capabilities — что умеет клиент (миграция 0155). */
   capabilities?: string,
+  opts: CreateSessionOptions = {},
 ): Promise<IssueResult> {
+  const ex = opts.tx ?? db;
   const token = generateOpaqueToken();
   const tokenHash = sha256Hex(token);
   const now = Date.now();
   const expiresAt = new Date(now + ENV.REFRESH_TOKEN_TTL_DAYS * 86400_000);
   const absoluteExpiresAt = new Date(now + ENV.REFRESH_TOKEN_ABSOLUTE_MAX_DAYS * 86400_000);
 
-  const [session] = await db
+  const [session] = await ex
     .insert(sessions)
     .values({
       userId,
       lastSeenIp: ip,
       lastSeenUa: userAgent,
       lastSeenCapabilities: capabilities ?? null,
+      ...(opts.authMethod ? { authMethod: opts.authMethod } : {}),
+      ...(opts.legacyWeb ? { legacyWebSeenAt: new Date() } : {}),
     })
     .returning();
   if (!session) throw new Error('Failed to create session');
 
-  await db.insert(refreshTokens).values({
+  await ex.insert(refreshTokens).values({
     sessionId: session.id,
     tokenHash,
     expiresAt,
@@ -57,11 +110,11 @@ export async function createSessionAndRefresh(
     userAgent,
   });
 
-  await db.insert(authEvents).values({
+  await ex.insert(authEvents).values({
     userId,
     ip,
     userAgent,
-    event: 'login_success',
+    event: opts.event ?? 'login_success',
   });
 
   return { token, sessionId: session.id, expiresAt };
@@ -85,6 +138,20 @@ export async function rotateRefreshToken(
   /** Заголовок X-Matcheck-Capabilities — что умеет клиент (миграция 0155). */
   capabilities?: string,
 ): Promise<RotateResult | null> {
+  // Без политики отказа «denied» не бывает: тип прежний для старых вызовов.
+  return (await rotateRefreshTokenWithPolicy(presentedToken, ip, userAgent, capabilities, {})) as
+    | RotateResult
+    | null;
+}
+
+/** Ротация с политикой сессии (единый вход su10). См. SessionPolicy. */
+export async function rotateRefreshTokenWithPolicy(
+  presentedToken: string,
+  ip: string | undefined,
+  userAgent: string | undefined,
+  capabilities: string | undefined,
+  opts: RotateOptions,
+): Promise<RotateResult | RotateDenied | null> {
   const tokenHash = sha256Hex(presentedToken);
 
   return db.transaction(async (tx) => {
@@ -115,7 +182,7 @@ export async function rotateRefreshToken(
     // исход гонки «повтор старого токена против ротации нового» зависел бы от
     // случайного порядка внутри Postgres.
     const [session] = await tx
-      .select({ id: sessions.id, userId: sessions.userId })
+      .select({ id: sessions.id, userId: sessions.userId, authMethod: sessions.authMethod })
       .from(sessions)
       .where(and(eq(sessions.id, found.sessionId), isNull(sessions.invalidatedAt)))
       .limit(1)
@@ -128,8 +195,54 @@ export async function rotateRefreshToken(
     const current = await readTokenState(tx, found.id);
     if (!current) return null;
 
+    // Политика сессии — до replay и до ротации, под той же блокировкой. Только
+    // для токена, который может привести к выдаче: живого (не отозван, не
+    // просрочен) или родителя внутри grace-окна. Просроченный токен и так даст
+    // 401, а отозванный вне окна обязан дойти до tryReplay → killSession
+    // (refresh_reuse_detected): 503 «повторите» отложил бы гашение украденной
+    // цепочки.
+    const grace = ENV.REFRESH_REUSE_GRACE_SECONDS;
+    const mayIssue = current.revokedAt
+      ? grace > 0 && current.revokedAgeSec !== null && current.revokedAgeSec <= grace
+      : !current.expired;
+    let accessTtlSec: number | undefined;
+    if (opts.sessionPolicy && mayIssue) {
+      const verdict = await opts.sessionPolicy(tx, {
+        sessionId: session.id,
+        userId: session.userId,
+        authMethod: session.authMethod,
+      });
+      if (verdict.kind === 'kill') {
+        await tx
+          .update(sessions)
+          .set({ invalidatedAt: sql`clock_timestamp()` })
+          .where(eq(sessions.id, session.id));
+        await tx
+          .update(refreshTokens)
+          .set({ revokedAt: sql`clock_timestamp()` })
+          .where(and(eq(refreshTokens.sessionId, session.id), isNull(refreshTokens.revokedAt)));
+        await tx.insert(authEvents).values({
+          userId: session.userId,
+          event: 'sso_recheck_denied',
+          ip,
+          userAgent,
+          meta: { sessionId: session.id, reason: verdict.reason },
+        });
+        return { denied: verdict };
+      }
+      if (verdict.kind === 'deny') return { denied: verdict };
+      accessTtlSec = verdict.accessTtlSec;
+    }
+    if (opts.legacyWeb) {
+      await tx
+        .update(sessions)
+        .set({ legacyWebSeenAt: sql`clock_timestamp()` })
+        .where(eq(sessions.id, session.id));
+    }
+
     if (current.revokedAt) {
-      return tryReplay(tx, current, session.userId, presentedToken, ip, userAgent, capabilities);
+      const replayed = await tryReplay(tx, current, session.userId, presentedToken, ip, userAgent, capabilities);
+      return replayed && accessTtlSec !== undefined ? { ...replayed, accessTtlSec } : replayed;
     }
     if (current.expired) return null;
 
@@ -155,7 +268,8 @@ export async function rotateRefreshToken(
       // и идём тем же путём, что и обычный повтор.
       const after = await readTokenState(tx, current.id);
       if (!after) return null;
-      return tryReplay(tx, after, session.userId, presentedToken, ip, userAgent, capabilities);
+      const replayed = await tryReplay(tx, after, session.userId, presentedToken, ip, userAgent, capabilities);
+      return replayed && accessTtlSec !== undefined ? { ...replayed, accessTtlSec } : replayed;
     }
 
     const [newRow] = await tx
@@ -188,6 +302,7 @@ export async function rotateRefreshToken(
       newToken,
       expiresAt,
       replayed: false,
+      ...(accessTtlSec !== undefined ? { accessTtlSec } : {}),
     };
   });
 }
@@ -420,7 +535,7 @@ export const REFRESH_COOKIE_NAME = ENV.COOKIE_SECURE ? '__Host-refresh' : 'refre
 // основным способом авторизации; cookie — fallback.
 export const ACCESS_COOKIE_NAME = ENV.COOKIE_SECURE ? '__Host-access' : 'access';
 
-export function accessCookieOptions(): {
+export function accessCookieOptions(ttlSeconds?: number): {
   path: string;
   httpOnly: true;
   sameSite: 'strict';
@@ -432,6 +547,7 @@ export function accessCookieOptions(): {
     httpOnly: true,
     sameSite: 'strict',
     secure: ENV.COOKIE_SECURE,
-    maxAge: ENV.ACCESS_TOKEN_TTL_SECONDS,
+    // SSO-сессия получает свой короткий срок (перепроверка в Keycloak).
+    maxAge: ttlSeconds ?? ENV.ACCESS_TOKEN_TTL_SECONDS,
   };
 }

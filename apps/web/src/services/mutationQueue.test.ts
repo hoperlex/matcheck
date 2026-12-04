@@ -44,6 +44,8 @@ vi.mock('../stores/auth', () => ({
 const { ApiError, ConflictError } = await import('./api');
 const { flushMutation, withQueueLock } = await import('./mutationQueue');
 const { db } = await import('../lib/db');
+// Локальная база — своя у каждого пользователя (lib/db.ts): тест работает в базе одного.
+(await import('../lib/db')).setDbOwner('u-test');
 
 const MUTATION_ID = 'mutation-1';
 
@@ -129,7 +131,12 @@ describe('flushMutation', () => {
     const result = await flushMutation(MUTATION_ID);
 
     expect(result.outcome).toBe('server_acked');
-    expect(mocks.apiPost).toHaveBeenCalledWith('/deliveries', { id: 'delivery-1' });
+    // От имени владельца базы, из которой взята правка.
+    expect(mocks.apiPost).toHaveBeenCalledWith(
+      '/deliveries',
+      { id: 'delivery-1' },
+      { asUser: 'u-test' },
+    );
     expect(await readMutation()).toBeUndefined();
   });
 

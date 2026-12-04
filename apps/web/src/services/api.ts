@@ -5,7 +5,7 @@ import type {
   ExtraOnlyBundleListResponse,
 } from '@matcheck/contracts';
 import { useAuthStore } from '../stores/auth';
-import { refreshAccessToken } from './authRefresh';
+import { refreshSession } from './session';
 import { CAPABILITIES_HEADER, PORTAL_CAPABILITIES } from './clientCapabilities';
 
 export class ApiError extends Error {
@@ -67,21 +67,61 @@ function transientRefreshMessage(reason: string): string {
       return 'Слишком много запросов. Повторите чуть позже.';
     case 'server':
       return 'Сервер временно недоступен. Повторите попытку.';
+    case 'sso_pending':
+      return 'Проверяем доступ в едином входе su10. Повторите через несколько секунд.';
     default:
       return 'Нет соединения с сервером. Повторите попытку.';
   }
 }
 
+/**
+ * Вкладка простаивает (refresh ответил `sso_idle`): запрос не уходит вовсе и
+ * ничего не ждёт — ни замка, ни продления. Транзиентная ошибка: очередь правок
+ * и фото остаются как есть, а первое действие человека продлит сессию
+ * (services/session.ts) и запустит синхронизацию.
+ */
+export function idleError(): ApiError {
+  return new ApiError(0, 'idle', 'Вкладка простаивала — продолжим после первого действия');
+}
+
+/**
+ * Запрос начат от имени одного человека, а во вкладке уже другой: правку или
+ * фото первого нельзя отправлять с токеном второго.
+ */
+export function accountChangedError(): ApiError {
+  return new ApiError(0, 'account_changed', 'Во вкладке сменился пользователь');
+}
+
+// Пути, которым простой не помеха: вход, регистрация и публичные страницы
+// живут без сессии вкладки.
+function idleExempt(path: string): boolean {
+  return (
+    path === '/auth/login' ||
+    path === '/auth/register' ||
+    path === '/auth/logout' ||
+    path.startsWith('/public/')
+  );
+}
+
 async function request<T>(
   path: string,
-  init: RequestInit & { retried?: boolean; timeoutMs?: number | null } = {},
+  init: RequestInit & {
+    retried?: boolean;
+    timeoutMs?: number | null;
+    // Запрос от имени конкретного пользователя (очередь правок, фото, /sync):
+    // если во вкладке уже другой, запрос не уходит (account_changed).
+    asUser?: string | null;
+  } = {},
 ): Promise<T> {
-  const { retried, timeoutMs, signal: externalSignal, ...fetchInit } = init;
+  const { retried, timeoutMs, asUser, signal: externalSignal, ...fetchInit } = init;
+  const auth = useAuthStore.getState();
+  if (auth.idle && !idleExempt(path)) throw idleError();
+  if (asUser !== undefined && (!asUser || auth.user?.id !== asUser)) throw accountChangedError();
   const headers = new Headers(init.headers);
   if (!headers.has('Content-Type') && init.body && typeof init.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
-  const token = useAuthStore.getState().accessToken;
+  const token = auth.accessToken;
   if (token) headers.set('Authorization', `Bearer ${token}`);
   headers.set(CAPABILITIES_HEADER, PORTAL_CAPABILITIES);
 
@@ -130,27 +170,17 @@ async function request<T>(
     res.status === 401 &&
     path !== '/auth/login' &&
     path !== '/auth/register' &&
+    path !== '/auth/logout' &&
     path !== '/auth/refresh';
 
   if (canRefresh) {
-    const r = await refreshAccessToken();
-    if (r.ok) {
-      useAuthStore.getState().setAccessToken(r.accessToken);
-      return request<T>(path, { ...init, retried: true });
-    }
-    // Разлогиниваем ТОЛЬКО если сервер явно сказал «сессия мертва» (401 от
-    // /auth/refresh). Транзиент (timeout/сеть/429/5xx) сессию не убивает и НЕ
-    // выдаёт ложное «Session expired» — пробрасываем ошибку по причине,
-    // следующий sync/refetch повторит, когда refresh снова пройдёт.
-    if (r.sessionDead) {
-      useAuthStore.getState().expireSession();
-      throw new ApiError(401, 'unauthorized', 'Session expired');
-    }
-    throw new ApiError(
-      0,
-      r.reason === 'timeout' ? 'timeout' : r.reason,
-      transientRefreshMessage(r.reason),
-    );
+    // Исход продления уже применён к стору (services/session.ts). Разлогин —
+    // ТОЛЬКО если сервер явно сказал «сессия мертва». Транзиент (timeout/сеть/
+    // 429/5xx/перепроверка su10) сессию не убивает и НЕ выдаёт ложное «Session
+    // expired» — следующий sync/refetch повторит, когда refresh снова пройдёт.
+    const r = await refreshSession();
+    throwUnlessRefreshed(r);
+    return request<T>(path, { ...init, retried: true });
   }
 
   if (res.status === 409) {
@@ -209,32 +239,69 @@ async function request<T>(
   return (await res.json()) as T;
 }
 
+/**
+ * Продление не дало токена — исходный запрос не повторяем.
+ *  - switched: во вкладке теперь другой человек, повтор ушёл бы от его имени;
+ *  - idle: простой, транзиент — продлит первое действие человека;
+ *  - dead: сессия мертва, стор уже помечен expireSession();
+ *  - no_access: доступ отозван в su10, вкладка уходит на /no-access.
+ */
+function throwUnlessRefreshed(r: Awaited<ReturnType<typeof refreshSession>>): void {
+  switch (r.kind) {
+    case 'ok':
+      return;
+    case 'switched':
+      throw accountChangedError();
+    case 'idle':
+      throw idleError();
+    case 'dead':
+      throw new ApiError(401, 'unauthorized', 'Session expired');
+    case 'no_access':
+      throw new ApiError(403, 'sso_no_access', 'Нет доступа к порталу');
+    case 'transient':
+      throw new ApiError(
+        0,
+        r.reason === 'timeout' ? 'timeout' : r.reason,
+        transientRefreshMessage(r.reason),
+      );
+  }
+}
+
 // opts.timeoutMs: number — свой бюджет; null — без таймаута (длинные операции);
 // omit — дефолт 20с. Нужен для распознавания (600с), sync почты/ЭДО, теста
 // LLM-провайдера — иначе дефолт оборвал бы штатную длинную операцию.
-type ReqOpts = { timeoutMs?: number | null };
+// opts.asUser — запрос от имени конкретного пользователя (см. request()).
+type ReqOpts = { timeoutMs?: number | null; asUser?: string | null };
+
+// Передаём только заданные опции: вызовы без них выглядят ровно как раньше.
+function reqOpts(opts?: ReqOpts): ReqOpts {
+  const out: ReqOpts = { timeoutMs: opts?.timeoutMs };
+  if (opts && 'asUser' in opts) out.asUser = opts.asUser;
+  return out;
+}
+
 export const api = {
-  get: <T>(path: string, opts?: ReqOpts) => request<T>(path, { timeoutMs: opts?.timeoutMs }),
+  get: <T>(path: string, opts?: ReqOpts) => request<T>(path, reqOpts(opts)),
   post: <T>(path: string, body?: unknown, opts?: ReqOpts) =>
     request<T>(path, {
       method: 'POST',
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      timeoutMs: opts?.timeoutMs,
+      ...reqOpts(opts),
     }),
   put: <T>(path: string, body?: unknown, opts?: ReqOpts) =>
     request<T>(path, {
       method: 'PUT',
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      timeoutMs: opts?.timeoutMs,
+      ...reqOpts(opts),
     }),
   patch: <T>(path: string, body?: unknown, opts?: ReqOpts) =>
     request<T>(path, {
       method: 'PATCH',
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      timeoutMs: opts?.timeoutMs,
+      ...reqOpts(opts),
     }),
   delete: <T>(path: string, opts?: ReqOpts) =>
-    request<T>(path, { method: 'DELETE', timeoutMs: opts?.timeoutMs }),
+    request<T>(path, { method: 'DELETE', ...reqOpts(opts) }),
 };
 
 /**
@@ -247,8 +314,11 @@ export async function apiDownload(
   path: string,
   opts?: { signal?: AbortSignal },
 ): Promise<{ blob: Blob; filename: string }> {
+  const auth = useAuthStore.getState();
+  // Простой — сразу транзиентная ошибка, без ожиданий (см. request()).
+  if (auth.idle) throw idleError();
   const headers = new Headers();
-  const token = useAuthStore.getState().accessToken;
+  const token = auth.accessToken;
   if (token) headers.set('Authorization', `Bearer ${token}`);
   // signal — отмена ненужной загрузки (просмотрщик фото пролистали дальше).
   // Уходит в оба fetch, включая повтор после обновления токена.
@@ -261,9 +331,10 @@ export async function apiDownload(
   });
 
   if (res.status === 401) {
-    const r = await refreshAccessToken();
-    if (r.ok) {
-      useAuthStore.getState().setAccessToken(r.accessToken);
+    // Исход продления применён к стору; смена аккаунта — без повтора.
+    const r = await refreshSession();
+    throwUnlessRefreshed(r);
+    if (r.kind === 'ok') {
       const retryHeaders = new Headers();
       retryHeaders.set('Authorization', `Bearer ${r.accessToken}`);
       res = await fetch(`${BASE}${path}`, {
@@ -271,16 +342,6 @@ export async function apiDownload(
         credentials: 'include',
         signal,
       });
-    } else if (r.sessionDead) {
-      useAuthStore.getState().expireSession();
-      throw new ApiError(401, 'unauthorized', 'Session expired');
-    } else {
-      // Транзиент — сессия жива, не выдаём ложное «Session expired».
-      throw new ApiError(
-        0,
-        r.reason === 'timeout' ? 'timeout' : r.reason,
-        transientRefreshMessage(r.reason),
-      );
     }
   }
 
@@ -377,7 +438,7 @@ export async function apiUploadPhoto<T>(
   path: string,
   main: Blob,
   thumb?: Blob | null,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; asUser?: string | null } = {},
 ): Promise<T> {
   const fd = new FormData();
   fd.append('file', main, 'photo.jpg');
@@ -387,6 +448,7 @@ export async function apiUploadPhoto<T>(
     body: fd,
     signal: opts.signal,
     timeoutMs: 120_000,
+    ...('asUser' in opts ? { asUser: opts.asUser } : {}),
   });
 }
 

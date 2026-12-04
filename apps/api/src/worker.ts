@@ -121,6 +121,7 @@ import {
   buildRepairHint,
   decideSegmentRepair,
   preserveDocumentIdentity,
+  type SegmentRepairVerdict,
 } from './domain/edo/segment-repair-arbiter.js';
 import { deriveUpdParseOutcome } from './domain/edo/upd-outcome.js';
 import { chooseBetterUpdResult, mergeParties } from './domain/edo/upd-result-compare.js';
@@ -202,6 +203,9 @@ import {
 } from './domain/jobs/job-outbox.js';
 import { loadEnv } from './lib/env.js';
 import { bundleSegments, ingestEvents, jobOutbox, recognitionEvidenceEvents } from './db/schema.js';
+import type { PartyCanonicalTrace } from './db/schema.js';
+import { canonicalCounterpartyId, canonicalParty } from './domain/directories/party-canonical.js';
+import { loadPartyDirectoryIndex } from './domain/directories/party-canonical-load.js';
 import {
   classifyPages,
   pageClassifyPrompt,
@@ -1871,13 +1875,34 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
       // Снимка нет только у документов, поставленных на второй проход версией
       // кода без него. Для них поведение прежнее: статус не трогаем, документ
       // подберёт восстановление — иначе мы бы гадали, чем он был до попытки.
-      const restoreValues = restore?.status
+      //
+      // Снимок «в очереди» терминальным исходом не является: его пишет ветка
+      // обрыва текстового разбора, у которой своего результата нет. Вернуть его
+      // при «равном» исходе значило оставить документ в очереди без задания —
+      // на бою так 5 из 6 УПД ушли в recovery_exhausted (26.10–24.11.2026), все
+      // с распознанными номером и строками. Оставлен сохранённый разбор —
+      // значит, и исход его: считаем тем же правилом, что и при разборе.
+      const restoreIsTerminal =
+        restore?.status != null && restore.status !== 'queued' && restore.status !== 'processing';
+      const derivedFromBaseline =
+        restore?.status != null && !restoreIsTerminal
+          ? deriveUpdParseOutcome(baseline, validateUpdTotals(baseline), {
+              parsedViaVision: true,
+            })
+          : null;
+      const restoreValues = restoreIsTerminal
         ? {
-            status: restore.status,
-            parseErrorCode: restore.parseErrorCode ?? null,
-            parseErrorDetails: restore.parseErrorDetails ?? null,
+            status: restore!.status!,
+            parseErrorCode: restore!.parseErrorCode ?? null,
+            parseErrorDetails: restore!.parseErrorDetails ?? null,
           }
-        : {};
+        : derivedFromBaseline
+          ? {
+              status: derivedFromBaseline.status,
+              parseErrorCode: derivedFromBaseline.parseErrorCode,
+              parseErrorDetails: derivedFromBaseline.parseErrorDetails,
+            }
+          : {};
       await db
         .update(sourceDocuments)
         .set({
@@ -1898,7 +1923,11 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
         })
         .where(generationScoped(sourceDocumentId, jobGeneration));
       log.info(
-        { reasons: decision.reasons, restored: Boolean(restore?.status) },
+        {
+          reasons: decision.reasons,
+          restored: Boolean(restore?.status),
+          ...(derivedFromBaseline ? { derivedStatus: derivedFromBaseline.status } : {}),
+        },
         'vision second pass worse than baseline — kept',
       );
       await notifySourceDocumentUpdated(sourceDocumentId);
@@ -1917,6 +1946,7 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
   // оставлять после себя ни поставщика, ни материалов. На № 53 первый разбор
   // уже завёл в справочник два одинаковых «ВРУ2.2(ПОН)» — повторять это на
   // каждой неудачной попытке нельзя.
+  let segmentRepairMultiDocGuard: SegmentRepairVerdict['multiDocGuard'] | null = null;
   if (segmentRepairJob && repairBaseline) {
     const repairMode = loadEnv().UPD_SEGMENT_REPAIR;
     // Снимок проходит то же правило ×1000, что и кандидат выше: если первичный
@@ -1927,7 +1957,12 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
         ? qtyScaleBaselineForArbiter(repairBaseline.parsed, log)
         : repairBaseline.parsed,
       parsed,
+      { multiDocGuard: loadEnv().UPD_SEGMENT_REPAIR_MULTIDOC_GUARD },
     );
+    // В shadow защита от склейки вердикт не меняет, но её решение должно
+    // остаться в second_pass и у ПРИНЯТОГО кандидата — по нему и решается,
+    // включать ли её.
+    segmentRepairMultiDocGuard = verdict.multiDocGuard ?? null;
     // В shadow победивший кандидат НЕ применяется: решение только записывается,
     // чтобы его можно было разобрать до того, как хоть один боевой документ
     // изменится.
@@ -1947,6 +1982,7 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
             mode: 'segment_repair',
             outcome: verdict.accept ? 'shadow_would_replace' : 'kept_baseline',
             reasons: verdict.reasons,
+            ...(verdict.multiDocGuard ? { multiDocGuard: verdict.multiDocGuard } : {}),
             candidateItems: parsed.items.length,
             baselineItems: repairBaseline.parsed.items.length,
             finishedAt: new Date().toISOString(),
@@ -2177,11 +2213,35 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
           'customer',
         )
       : null;
+  // Единое название сторон по «Контрагентам заказчика» (миграция 0158):
+  // только ссылка и след, прочитанное и buyer_id/consignee_id не меняются.
+  // Сбой сопоставления разбор не роняет — стороны тогда показываются как раньше.
+  let partyCanonicalFields: {
+    buyerCustomerCounterpartyId: string | null;
+    consigneeCustomerCounterpartyId: string | null;
+    partyCanonical: PartyCanonicalTrace | null;
+  } = { buyerCustomerCounterpartyId: null, consigneeCustomerCounterpartyId: null, partyCanonical: null };
+  try {
+    const partyIndex = await loadPartyDirectoryIndex(db);
+    const buyerCanon = canonicalParty({ name: buyer?.name ?? null, inn: buyer?.inn ?? null }, partyIndex);
+    const consigneeCanon = canonicalParty(
+      { name: consigneeName ?? null, inn: consigneeIdentity.inn ?? null },
+      partyIndex,
+    );
+    partyCanonicalFields = {
+      buyerCustomerCounterpartyId: canonicalCounterpartyId(buyerCanon),
+      consigneeCustomerCounterpartyId: canonicalCounterpartyId(consigneeCanon),
+      partyCanonical: { buyer: buyerCanon, consignee: consigneeCanon },
+    };
+  } catch (err) {
+    log.warn({ err }, 'party canonical: сбой сопоставления сторон, показ как раньше');
+  }
   const documentParties = {
     buyerId: recipientId,
     buyerNameRaw: buyer?.name ?? null,
     consigneeId,
     consigneeNameRaw: consigneeName,
+    ...partyCanonicalFields,
     // ИНН пишем сырым, как распознали, — ровно по той же причине, что и имя:
     // сторона без FK (графа 4 без ИНН) иначе осталась бы совсем без реквизитов,
     // а справочную запись потом правят люди, и она перестаёт отвечать на вопрос
@@ -2736,6 +2796,7 @@ export async function handleJob(job: Job<UpdParseJobData>): Promise<void> {
             state: 'done',
             mode: 'segment_repair',
             outcome: 'replaced',
+            ...(segmentRepairMultiDocGuard ? { multiDocGuard: segmentRepairMultiDocGuard } : {}),
             finishedAt: new Date().toISOString(),
           },
         }

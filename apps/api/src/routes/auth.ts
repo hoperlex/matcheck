@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { ssoClientOf, ssoConfigOf } from '../plugins/sso.js';
 import { eq, and, ne, isNull, sql } from 'drizzle-orm';
 import { asZod } from '../lib/fastify.js';
 import { isMobileClient } from '../lib/client-type.js';
@@ -22,13 +23,22 @@ import {
   createSessionAndRefresh,
   refreshCookieOptions,
   legacyRefreshCookieOptions,
-  rotateRefreshToken,
+  rotateRefreshTokenWithPolicy,
   REFRESH_COOKIE_NAME,
   ACCESS_COOKIE_NAME,
   accessCookieOptions,
-  revokeByToken,
   revokeBySessionId,
 } from '../domain/auth/refresh.js';
+import { IDLE_SECONDS_HEADER, LogoutRequestSchema, LogoutResponseSchema } from '@matcheck/contracts';
+import { effectiveMode, passwordAllowedForRole } from '../domain/sso/config.js';
+import {
+  logoutWebSession,
+  recheckBeforeRotate,
+  ssoSessionPolicy,
+} from '../domain/sso/oidc-session.js';
+import { isLegacyWebRequest, OIDC_END_SESSION_PATH } from './sso.js';
+import { setRefusalIdToken } from '../domain/sso/cookies.js';
+import { verifyAccessToken } from '../domain/auth/jwt.js';
 import { sha256Hex } from '../domain/auth/crypto.js';
 import { loadEnv } from '../lib/env.js';
 import { createBurstyRateLimit } from '../lib/auth-rate-limit.js';
@@ -123,6 +133,21 @@ function refreshExpiresInSeconds(expiresAt: Date): number {
   return Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
 }
 
+/** Ответ «вход и пароли — через единый вход» (режим keycloak). */
+const SSO_ONLY = {
+  error: 'sso_only',
+  message: 'Вход и пароли — через единый вход su10',
+} as const;
+
+/** Секунд без действий пользователя во вкладке (заголовок веба); null — не прислан. */
+function idleSecondsOf(headers: Record<string, string | string[] | undefined>): number | null {
+  const raw = headers[IDLE_SECONDS_HEADER];
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  if (v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), 365 * 86_400) : null;
+}
+
 function extractBearerToken(authHeader: string | undefined): string | null {
   if (!authHeader) return null;
   const m = /^Bearer\s+(.+)$/i.exec(authHeader);
@@ -151,11 +176,15 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
           200: RegisterResponseSchema,
           400: ErrorResponseSchema,
           409: ErrorResponseSchema,
+          410: ErrorResponseSchema,
           429: ErrorResponseSchema,
         },
       },
     },
     async (req, reply) => {
+      // Самостоятельной регистрации в режиме единого входа нет: людей заводит
+      // администратор доступа su10, а пользователей планшета — админ портала.
+      if (effectiveMode(ssoConfigOf(app)) === 'keycloak') return reply.code(410).send(SSO_ONLY);
       const { email, password, fullName } = req.body;
       const check = await checkPasswordStrength(password, email);
       if (!check.ok) {
@@ -215,11 +244,20 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
           200: LoginResponseSchema,
           401: ErrorResponseSchema,
           403: ErrorResponseSchema,
+          410: ErrorResponseSchema,
         },
       },
     },
     async (req, reply) => {
       const { email, password } = req.body;
+      const ssoCfg = ssoConfigOf(app);
+      // Режим keycloak: офис входит только через su10. Веб — сразу 410, до
+      // проверки пароля (форма входа в этом режиме и так уводит на su10).
+      // Планшет — после проверки: пароль остаётся у ролей AUTH_PASSWORD_ROLES.
+      // X-Client-Type здесь выбирает только формат ответа; защиту даёт роль.
+      if (effectiveMode(ssoCfg) === 'keycloak' && !isMobileClient(req)) {
+        return reply.code(410).send(SSO_ONLY);
+      }
       const [user] = await app.db.select().from(users).where(eq(users.email, email)).limit(1);
 
       const ok = await withVerifySlot(() => verifyPassword(password, user?.passwordHash ?? null));
@@ -265,6 +303,10 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
           .send({ error: 'web_only_role', message: 'This role is web-only' });
       }
 
+      if (!passwordAllowedForRole(user.role, ssoCfg)) {
+        return reply.code(410).send(SSO_ONLY);
+      }
+
       // Успешный вход обнуляет всё, что влияло на паузы: следующая опечатка
       // снова стоит один базовый шаг, а не тридцать секунд. lockedUntil больше
       // никогда не выставляется, но старые значения из БД надо гасить — иначе
@@ -290,6 +332,7 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
         req.ip,
         req.headers['user-agent'] ?? undefined,
         capabilityHeader,
+        { legacyWeb: isLegacyWebRequest(req, isMobileClient(req)) },
       );
       const access = await signAccessToken({
         sub: user.id,
@@ -326,9 +369,13 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
         response: {
           200: RefreshResponseSchema,
           401: ErrorResponseSchema,
+          // 403 sso_no_access — в su10 отозван доступ к порталу (только SSO-сессии).
+          403: ErrorResponseSchema,
           // 429 отдаёт плагин rate-limit. Клиенту важно не спутать его с 401:
           // сессия жива, нужен повтор позже, токены сбрасывать нельзя.
           429: ErrorResponseSchema,
+          // 503 sso_unavailable / sso_recheck_pending — временно, без ротации.
+          503: ErrorResponseSchema,
         },
       },
     },
@@ -341,18 +388,47 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
         return reply.code(401).send({ error: 'no_refresh' });
       }
       const capabilityHeader = capabilitiesHeaderOf(req.headers);
-      const result = await rotateRefreshToken(
+      const ssoCfg = ssoConfigOf(app);
+      const idleSec = mobile ? null : idleSecondsOf(req.headers);
+
+      // Фаза А (domain/sso/oidc-session.ts): перепроверка SSO-сессии в Keycloak
+      // ДО ротации. Отказ «простой» ничего не поворачивает и не гасит.
+      const client = ssoClientOf(app);
+      if (client) {
+        const phase = await recheckBeforeRotate({
+          db: app.db,
+          presented,
+          idleSec,
+          cfg: ssoCfg,
+          client,
+          log: req.log,
+        });
+        if (phase === 'idle') return reply.code(401).send({ error: 'sso_idle' });
+      }
+
+      // Фаза Б — политика под блокировкой ротации, одна для ротации и replay.
+      const result = await rotateRefreshTokenWithPolicy(
         presented,
         req.ip,
         req.headers['user-agent'] ?? undefined,
         capabilityHeader,
+        {
+          sessionPolicy: ssoSessionPolicy(ssoCfg, { isMobile: mobile, idleSec }),
+          legacyWeb: isLegacyWebRequest(req, mobile),
+        },
       );
-      if (!result) {
-        if (!mobile) {
-          reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions());
-          reply.clearCookie(REFRESH_COOKIE_NAME, legacyRefreshCookieOptions());
+      // Cookie на 401 больше не очищаем: запоздалый ответ старой вкладки стёр бы
+      // cookie человека, только что вошедшего во второй вкладке. Мёртвая cookie
+      // безвредна — её перезапишет следующий вход; выход очищает её явно.
+      if (!result) return reply.code(401).send({ error: 'invalid_refresh' });
+      if ('denied' in result) {
+        const d = result.denied;
+        if (d.kind === 'deny') {
+          if (d.retryAfterSec) reply.header('retry-after', String(d.retryAfterSec));
+          return reply.code(503).send({ error: d.error });
         }
-        return reply.code(401).send({ error: 'invalid_refresh' });
+        if (d.status === 403 && d.logoutIdToken && !mobile) setRefusalIdToken(reply, d.logoutIdToken);
+        return reply.code(d.status).send({ error: d.error });
       }
       // Повтор потерянного ответа — не ошибка и не ротация: ни один токен не
       // выпущен, клиент получает ту же замену. В логе видно отдельно от штатных
@@ -372,17 +448,21 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
         .limit(1);
       if (!user) return reply.code(401).send({ error: 'invalid_refresh' });
 
-      const access = await signAccessToken({
-        sub: result.userId,
-        role: user.role,
-        sid: result.sessionId,
-        aal: 'aal1',
-      });
+      const ttl = result.accessTtlSec ?? env.ACCESS_TOKEN_TTL_SECONDS;
+      const access = await signAccessToken(
+        {
+          sub: result.userId,
+          role: user.role,
+          sid: result.sessionId,
+          aal: 'aal1',
+        },
+        result.accessTtlSec,
+      );
 
       if (mobile) {
         return {
           accessToken: access,
-          expiresIn: env.ACCESS_TOKEN_TTL_SECONDS,
+          expiresIn: ttl,
           refreshToken: result.newToken,
           refreshExpiresIn: refreshExpiresInSeconds(result.expiresAt),
         };
@@ -390,32 +470,78 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
 
       reply.clearCookie(REFRESH_COOKIE_NAME, legacyRefreshCookieOptions());
       reply.setCookie(REFRESH_COOKIE_NAME, result.newToken, refreshCookieOptions());
-      reply.setCookie(ACCESS_COOKIE_NAME, access, accessCookieOptions());
-      return { accessToken: access, expiresIn: env.ACCESS_TOKEN_TTL_SECONDS };
+      reply.setCookie(ACCESS_COOKIE_NAME, access, accessCookieOptions(result.accessTtlSec));
+      return { accessToken: access, expiresIn: ttl };
     },
   );
 
+  // Выход. Маршрут публичный (PUBLIC_PATHS в plugins/auth.ts): повтор после
+  // потерянного ответа должен дойти до обработчика, а не получить 401 от
+  // глобального гарда — сессия к тому моменту уже погашена. Подделка с чужого
+  // сайта отсекается CSRF-гардом (plugins/security.ts).
+  //
+  // Планшет (X-Client-Type: mobile, Bearer access) — прежнее поведение побайтно:
+  // живой access-токен обязателен, сессия гасится по sid.
+  //
+  // Веб — по refresh-cookie: гасим только сессию, из которой начат выход (её id
+  // в теле — sessionId, и он же в sid Bearer, если тот прислан). Иначе 409
+  // session_changed: в браузере уже вошёл другой человек, его не трогаем.
   app.post(
     '/api/v1/auth/logout',
     {
-      preHandler: [app.authenticate],
-      schema: { response: { 200: { type: 'object', properties: { ok: { type: 'boolean' } } } } },
+      schema: {
+        // nullable: планшет шлёт POST без тела (Retrofit, Content-Length: 0), и
+        // Fastify отдаёт валидатору null — без этого выход планшета падал в 500.
+        body: LogoutRequestSchema.nullable(),
+        response: {
+          200: LogoutResponseSchema,
+          401: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+        },
+      },
     },
     async (req, reply) => {
+      if (isMobileClient(req)) {
+        await app.authenticate(req, reply);
+        if (reply.sent) return reply;
+        if (req.user) await revokeBySessionId(req.user.sessionId);
+        if (req.user) {
+          await app.db.insert(authEvents).values({
+            userId: req.user.id,
+            event: 'logout',
+            ip: req.ip,
+          });
+        }
+        return { ok: true };
+      }
+
       const presented = req.cookies[REFRESH_COOKIE_NAME];
-      if (presented) await revokeByToken(presented);
-      else if (req.user) await revokeBySessionId(req.user.sessionId);
+      if (!presented) return reply.code(401).send({ error: 'unauthorized' });
+      let bearerSid: string | undefined;
+      const bearer = extractBearerToken(req.headers.authorization);
+      if (bearer) {
+        try {
+          bearerSid = (await verifyAccessToken(bearer)).sid;
+        } catch {
+          // Просроченный access не мешает выходу: опознаём по cookie и sessionId.
+        }
+      }
+      const outcome = await logoutWebSession(app.db, {
+        refreshToken: presented,
+        sessionId: req.body?.sessionId,
+        bearerSid,
+        everywhere: req.body?.everywhere === true,
+        ip: req.ip,
+        userAgent: req.headers['user-agent'] ?? undefined,
+      });
+      if (outcome.kind === 'session_changed') {
+        return reply.code(409).send({ error: 'session_changed' });
+      }
+      if (outcome.kind === 'unknown') return reply.code(401).send({ error: 'unauthorized' });
       reply.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions());
       reply.clearCookie(REFRESH_COOKIE_NAME, legacyRefreshCookieOptions());
       reply.clearCookie(ACCESS_COOKIE_NAME, accessCookieOptions());
-      if (req.user) {
-        await app.db.insert(authEvents).values({
-          userId: req.user.id,
-          event: 'logout',
-          ip: req.ip,
-        });
-      }
-      return { ok: true };
+      return outcome.sso ? { ok: true, endSessionUrl: OIDC_END_SESSION_PATH } : { ok: true };
     },
   );
 
@@ -482,6 +608,7 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
           200: UserDtoSchema,
           400: ErrorResponseSchema,
           401: ErrorResponseSchema,
+          410: ErrorResponseSchema,
         },
       },
     },
@@ -490,6 +617,16 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
       const { currentPassword, newPassword } = req.body;
       const [user] = await app.db.select().from(users).where(eq(users.id, req.user.id)).limit(1);
       if (!user) return reply.code(401).send({ error: 'unauthorized' });
+      // Пароль SSO-сессии — в кабинете su10; в режиме keycloak пароль matcheck
+      // остаётся только у ролей планшета.
+      const [current] = await app.db
+        .select({ authMethod: sessions.authMethod })
+        .from(sessions)
+        .where(eq(sessions.id, req.user.sessionId))
+        .limit(1);
+      if (current?.authMethod === 'oidc' || !passwordAllowedForRole(user.role, ssoConfigOf(app))) {
+        return reply.code(410).send(SSO_ONLY);
+      }
       const ok = await verifyPassword(currentPassword, user.passwordHash);
       if (!ok) {
         await app.db.insert(authEvents).values({

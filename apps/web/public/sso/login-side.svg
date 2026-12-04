@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720" role="img" aria-label="Матбаланс — приёмка материалов на объектах">
+  <title>Матбаланс — приёмка материалов на объектах</title>
+  <!-- Фон прозрачный: страница входа su10 подкладывает свой. Всё содержимое
+       прижато влево и крупное — картинку показывают и высотой ~160 px. -->
+  <g font-family="Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+    <text x="64" y="196" font-size="104" font-weight="700" fill="#1f2a44">Матбаланс</text>
+    <text x="68" y="266" font-size="40" font-weight="500" fill="#4a5875">Приёмка материалов на объектах</text>
+  </g>
+  <!-- Дорога -->
+  <rect x="64" y="618" width="600" height="10" rx="5" fill="#d7deea"/>
+  <!-- Грузовик -->
+  <g>
+    <rect x="96" y="414" width="300" height="168" rx="14" fill="#1677ff"/>
+    <rect x="120" y="440" width="252" height="10" rx="5" fill="#4d96ff"/>
+    <path d="M396 470 h86 l58 58 v54 h-144 z" fill="#0f5fd6"/>
+    <path d="M414 488 h58 l40 40 h-98 z" fill="#e6f0ff"/>
+    <circle cx="170" cy="590" r="38" fill="#1f2a44"/>
+    <circle cx="170" cy="590" r="16" fill="#e6ecf5"/>
+    <circle cx="470" cy="590" r="38" fill="#1f2a44"/>
+    <circle cx="470" cy="590" r="16" fill="#e6ecf5"/>
+  </g>
+  <!-- Коробки -->
+  <g>
+    <rect x="566" y="508" width="104" height="104" rx="8" fill="#f2b84b"/>
+    <rect x="566" y="508" width="104" height="22" rx="8" fill="#e0a033"/>
+    <rect x="608" y="508" width="20" height="104" fill="#e0a033"/>
+    <rect x="590" y="412" width="88" height="96" rx="8" fill="#f6c96d"/>
+    <rect x="626" y="412" width="16" height="96" fill="#e9b04a"/>
+  </g>
+  <!-- Галочка «принято» -->
+  <g>
+    <circle cx="676" cy="380" r="58" fill="#22a06b"/>
+    <path d="M646 382 l20 20 l40 -42" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -18,10 +18,11 @@
  */
 
 import { api, ApiError, ConflictError } from './api';
-import { withDb, type MutationRecord } from '../lib/db';
+import { getDbOwner, withDb, type MutationRecord } from '../lib/db';
 import { buildUpsertPayload } from './deliveries';
 import { buildUpsertPayload as buildShipmentUpsertPayload } from './shipments';
 import { useAuthStore } from '../stores/auth';
+import { isSessionHold } from './sessionHold';
 
 /**
  * `server_acked`    — сервер принял запись, мутация снята с очереди;
@@ -33,7 +34,12 @@ import { useAuthStore } from '../stores/auth';
  */
 export type MutationOutcome = 'server_acked' | 'conflict' | 'queued' | 'terminal_error';
 
-export type MutationResult = { outcome: MutationOutcome; error?: Error };
+export type MutationResult = {
+  outcome: MutationOutcome;
+  error?: Error;
+  // `queued` из-за сессии (sessionHold.ts): проход очереди прерывается.
+  sessionHold?: boolean;
+};
 
 /**
  * Последовательная очередь доступа к отправке. Два прохода не должны идти
@@ -74,19 +80,31 @@ export async function getMutation(id: string): Promise<MutationRecord | undefine
 /**
  * Исход неудачной ОТПРАВКИ. Вынесен из `processMutation`, чтобы разбор ошибки
  * не накрывал работу с базой: см. комментарий к фазам ниже.
+ *
+ * Отказ из-за сессии (401, 403 sso_no_access, простой, смена аккаунта —
+ * sessionHold.ts) проверяется ПЕРВЫМ: раньше 401 попадал в «прочие 4xx» и
+ * мутация удалялась — правка пропадала вместе с сессией. Теперь запись
+ * остаётся в очереди нетронутой (без attempts++) до следующего входа.
  */
-async function recordSendFailure(m: MutationRecord, err: unknown): Promise<MutationResult> {
+async function recordSendFailure(
+  m: MutationRecord,
+  err: unknown,
+  owner: string | null,
+): Promise<MutationResult> {
+  if (isSessionHold(err)) {
+    return { outcome: 'queued', error: err as Error, sessionHold: true };
+  }
   if (err instanceof ConflictError) {
-    await withDb((dbi) => dbi.put('mutations', { ...m, conflictPending: true }));
+    await withDb((dbi) => dbi.put('mutations', { ...m, conflictPending: true }), owner);
     return { outcome: 'conflict', error: err };
   }
   if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
     // 4xx — повтор не поможет (сломанное локальное состояние либо отказ по
     // правам). Мутацию снимаем, но исход возвращаем как отказ.
-    await withDb((dbi) => dbi.delete('mutations', m.id));
+    await withDb((dbi) => dbi.delete('mutations', m.id), owner);
     return { outcome: 'terminal_error', error: err };
   }
-  await withDb((dbi) => dbi.put('mutations', { ...m, attempts: m.attempts + 1 }));
+  await withDb((dbi) => dbi.put('mutations', { ...m, attempts: m.attempts + 1 }), owner);
   return { outcome: 'queued', error: err as Error };
 }
 
@@ -103,7 +121,7 @@ async function recordSendFailure(m: MutationRecord, err: unknown): Promise<Mutat
  * разбиралось как сетевой сбой: мутация возвращалась в `queued` с ростом
  * attempts и уходила на сервер второй раз, хотя тот её принял.
  */
-async function processMutation(m: MutationRecord): Promise<MutationResult> {
+async function processMutation(m: MutationRecord, owner: string | null): Promise<MutationResult> {
   const isUpsert = m.kind === 'delivery_upsert' || m.kind === 'shipment_upsert';
   const isDelete = m.kind === 'delivery_delete' || m.kind === 'shipment_delete';
   if (!isUpsert && !isDelete) return { outcome: 'server_acked' };
@@ -114,12 +132,12 @@ async function processMutation(m: MutationRecord): Promise<MutationResult> {
   // ── Фаза 1. Читаем то, что предстоит отправить.
   let payload: unknown = null;
   if (isUpsert) {
-    const rec = await withDb((dbi) => dbi.get(store, m.entityId));
+    const rec = await withDb((dbi) => dbi.get(store, m.entityId), owner);
     if (!rec) {
       // Записи, ради которой ставилась мутация, в хранилище нет — отправлять
       // нечего. Для вызывающего это отказ: молчаливым успехом такое считать
       // нельзя, иначе правка «сохранится» в никуда.
-      await withDb((dbi) => dbi.delete('mutations', m.id));
+      await withDb((dbi) => dbi.delete('mutations', m.id), owner);
       return {
         outcome: 'terminal_error',
         error: new Error('Черновик не найден в локальном хранилище'),
@@ -135,12 +153,13 @@ async function processMutation(m: MutationRecord): Promise<MutationResult> {
           );
   }
 
-  // ── Фаза 2. Ровно один сетевой вызов, и под catch — только он.
+  // ── Фаза 2. Ровно один сетевой вызов, и под catch — только он. От имени
+  // владельца базы: если во вкладке уже другой человек, запрос не уйдёт.
   try {
-    if (isUpsert) await api.post(`/${store}`, payload);
-    else await api.delete(`/${store}/${m.entityId}`);
+    if (isUpsert) await api.post(`/${store}`, payload, { asUser: owner });
+    else await api.delete(`/${store}/${m.entityId}`, { asUser: owner });
   } catch (err) {
-    return await recordSendFailure(m, err);
+    return await recordSendFailure(m, err, owner);
   }
 
   // ── Фаза 3. Сервер принял — фиксируем это локально одной транзакцией на оба
@@ -157,7 +176,7 @@ async function processMutation(m: MutationRecord): Promise<MutationResult> {
       }
       await tx.objectStore('mutations').delete(m.id);
       await tx.done;
-    });
+    }, owner);
   } catch (err) {
     // Сервер запись ПРИНЯЛ — значит исход именно `server_acked`, и человеку
     // нельзя показывать «не сохранилось». Не трогаем attempts и не переводим в
@@ -173,15 +192,20 @@ async function processMutation(m: MutationRecord): Promise<MutationResult> {
 const MAX_ATTEMPTS = 6;
 
 export async function pushPendingMutations(): Promise<{ pushed: number; conflicts: number }> {
-  const all = await withDb((dbi) => dbi.getAll('mutations'));
+  // Владелец фиксируется на весь проход: очередь — его, и отправляется она
+  // только от его имени (processMutation → asUser).
+  const owner = getDbOwner();
+  const all = await withDb((dbi) => dbi.getAll('mutations'), owner);
   const pending = all.filter((m) => !m.conflictPending);
   let pushed = 0;
   let conflicts = 0;
   for (const m of pending) {
-    const result = await processMutation(m);
+    const result = await processMutation(m, owner);
     rememberOutcome(m.id, result);
     if (result.outcome === 'server_acked') pushed += 1;
     else if (result.outcome === 'conflict') conflicts += 1;
+    // Сессия кончилась или простаивает — остальные упрутся в то же самое.
+    else if (result.sessionHold) break;
     else if (result.outcome === 'queued' && m.attempts + 1 > MAX_ATTEMPTS) break;
   }
   return { pushed, conflicts };
@@ -195,7 +219,8 @@ export async function pushPendingMutations(): Promise<{ pushed: number; conflict
  */
 export async function flushMutation(mutationId: string): Promise<MutationResult> {
   return withQueueLock(async () => {
-    const m = await withDb((dbi) => dbi.get('mutations', mutationId));
+    const owner = getDbOwner();
+    const m = await withDb((dbi) => dbi.get('mutations', mutationId), owner);
     if (!m) {
       // Очередь пуста: запись обработал предыдущий проход — берём его исход.
       // Если памяти о нём нет (другая вкладка, перезапуск), считаем принятой:
@@ -203,8 +228,10 @@ export async function flushMutation(mutationId: string): Promise<MutationResult>
       return lastOutcomes.get(mutationId) ?? { outcome: 'server_acked' as const };
     }
     if (m.conflictPending) return { outcome: 'conflict' as const };
-    if (!useAuthStore.getState().accessToken) return { outcome: 'queued' as const };
-    const result = await processMutation(m);
+    // Нет токена (вход не завершён) или простой — правка ждёт в очереди.
+    const auth = useAuthStore.getState();
+    if (!auth.accessToken || auth.idle) return { outcome: 'queued' as const };
+    const result = await processMutation(m, owner);
     rememberOutcome(mutationId, result);
     return result;
   });

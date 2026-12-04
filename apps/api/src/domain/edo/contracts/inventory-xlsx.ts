@@ -64,6 +64,11 @@ export async function writeContractsXlsx(
   for (const cat of ['contract', 'supplementary', 'package'] as const) {
     add(`Берём: ${CATEGORY_LABELS[cat]}`, auto.filter((r) => r.category === cat).length);
   }
+  // Опись по списку CSV: письма и прочие документы тех же писем.
+  for (const cat of ['letter', 'letter_extra'] as const) {
+    const n = auto.filter((r) => r.category === cat).length;
+    if (n > 0) add(`Берём: ${CATEGORY_LABELS[cat]}`, n);
+  }
   for (const cat of REVIEW_CATEGORIES) {
     add(`На просмотр: ${CATEGORY_LABELS[cat]} (--include ${cat})`, by('review').filter((r) => r.category === cat).length);
   }

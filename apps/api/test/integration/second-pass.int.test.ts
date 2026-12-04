@@ -232,6 +232,63 @@ suite('второй проход распознавания (реальный Po
     expect((await outboxRows(docId)).length).toBe(1);
   });
 
+  it('распознанный документ после «Заменить»: обрыв текста + «равный» второй проход → обработано, не очередь', async () => {
+    // Бой, 26.10–24.11.2026, 5 случаев из 5: «Заменить» в окне дубликата
+    // переводил распознанную копию в queued и ставил разбор файла; текстовая
+    // модель обрывалась на лимите токенов, второй проход картинкой давал то же
+    // самое, kept_baseline возвращал снимок `queued` — и сторож ставил
+    // recovery_exhausted документу с верными номером и строками.
+    const docId = await seedDoc();
+    parseUpdPdf.mockResolvedValue(parsedResult({}));
+    await handleJob(job(docId));
+    expect((await docRow(docId)).status).toBe('parsed');
+
+    // Ровно то, что делает ветка replace маршрута resolve-duplicate.
+    await db`UPDATE source_documents SET status = 'queued', parse_error_code = NULL,
+               parse_error_details = NULL WHERE id = ${docId}`;
+
+    parseUpdPdf.mockReset();
+    parseUpdPdf.mockRejectedValue(
+      new Error('OpenRouter: JSON.parse failed (likely truncated by max_tokens=32000)'),
+    );
+    await handleJob(job(docId));
+    const queued = await docRow(docId);
+    expect(queued.status).toBe('queued');
+    expect(queued.second_pass?.restore?.status).toBe('queued');
+
+    // Картинка прочитала то же самое, только неувереннее — база остаётся
+    // (kept_baseline, как на бою).
+    parseUpdVision.mockResolvedValue({
+      parsed: { ...parsedResult({ confidence: 0.3 }).parsed, itemsCount: null },
+      llmProviderId: null,
+    });
+    await handleJob(job(docId, 'vision'));
+
+    const r = await docRow(docId);
+    expect(r.second_pass?.outcome).toBe('kept_baseline');
+    expect(r.status).toBe('parsed');
+    expect(r.parse_error_code).toBeNull();
+    expect(r.doc_number).toBe('UT-100');
+    expect(await itemCount(docId)).toBe(1);
+  });
+
+  it('новый документ: обрыв текста и пустой второй проход → «требует решения», не вечная очередь', async () => {
+    const docId = await seedDoc();
+    parseUpdPdf.mockRejectedValue(
+      new Error('OpenRouter: JSON.parse failed (likely truncated by max_tokens=32000)'),
+    );
+    await handleJob(job(docId));
+    parseUpdVision.mockResolvedValue({
+      parsed: parsedResult({ items: [], totalSum: null, docNumber: null }).parsed,
+      llmProviderId: null,
+    });
+    await handleJob(job(docId, 'vision'));
+
+    const r = await docRow(docId);
+    expect(r.status).not.toBe('queued');
+    expect(r.status).not.toBe('processing');
+  });
+
   it('хороший результат → второй проход не заказывается', async () => {
     const docId = await seedDoc();
     parseUpdPdf.mockResolvedValue(parsedResult({}));

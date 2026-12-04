@@ -283,6 +283,49 @@ type DupRow = Pick<
 >;
 
 /**
+ * Исход документа по СОХРАНЁННОМУ разбору — тем же правилом, что и воркер
+ * (deriveUpdParseOutcome), по сохранённой validation. Нужен там, где пометка
+ * дубля затёрла исходный исход, а распознавать документ заново нельзя или
+ * незачем: «Оставить» копию и «Заменить» оригинал копией из сборки (файл копии
+ * — целый многостраничный PDF, его повторный разбор потерял бы границы УПД).
+ * null — у документа нет сохранённой validation (старые записи).
+ */
+export async function outcomeFromSavedParse(
+  db: Db,
+  sd: Pick<
+    typeof sourceDocuments.$inferSelect,
+    'id' | 'docNumber' | 'totalSum' | 'llmConfidence' | 'validation'
+  >,
+): Promise<ReturnType<typeof deriveUpdParseOutcome> | null> {
+  const validation = sd.validation as UpdValidation | null;
+  if (!validation) return null;
+  const items = await db
+    .select({
+      qty: sourceDocumentItems.qty,
+      price: sourceDocumentItems.price,
+      sum: sourceDocumentItems.sum,
+      vatRate: sourceDocumentItems.vatRate,
+    })
+    .from(sourceDocumentItems)
+    .where(eq(sourceDocumentItems.sourceDocumentId, sd.id));
+  return deriveUpdParseOutcome(
+    {
+      items: items.map((i) => ({
+        qty: i.qty != null ? Number(i.qty) : null,
+        price: i.price != null ? Number(i.price) : null,
+        sum: i.sum != null ? Number(i.sum) : null,
+        vatRate: i.vatRate != null ? Number(i.vatRate) : null,
+      })),
+      docNumber: sd.docNumber,
+      totalSum: sd.totalSum != null ? Number(sd.totalSum) : null,
+      confidence: sd.llmConfidence != null ? Number(sd.llmConfidence) : null,
+      itemsCount: expectedItemsCountOf(validation),
+    },
+    validation,
+  );
+}
+
+/**
  * Можно ли оставить копию как новую поставку. Порядок отказов:
  * legacy → incomplete → sibling_not_accepted → same_machine.
  *
@@ -299,30 +342,7 @@ export async function duplicateKeepVerdict(db: Db, sd: DupRow): Promise<KeepVerd
     return { allowed: false, reason: 'legacy', missing: [], blockingIds: [], siblings: [] };
   }
 
-  const items = await db
-    .select({
-      qty: sourceDocumentItems.qty,
-      price: sourceDocumentItems.price,
-      sum: sourceDocumentItems.sum,
-      vatRate: sourceDocumentItems.vatRate,
-    })
-    .from(sourceDocumentItems)
-    .where(eq(sourceDocumentItems.sourceDocumentId, sd.id));
-  const outcome = deriveUpdParseOutcome(
-    {
-      items: items.map((i) => ({
-        qty: i.qty != null ? Number(i.qty) : null,
-        price: i.price != null ? Number(i.price) : null,
-        sum: i.sum != null ? Number(i.sum) : null,
-        vatRate: i.vatRate != null ? Number(i.vatRate) : null,
-      })),
-      docNumber: sd.docNumber,
-      totalSum: sd.totalSum != null ? Number(sd.totalSum) : null,
-      confidence: sd.llmConfidence != null ? Number(sd.llmConfidence) : null,
-      itemsCount: expectedItemsCountOf(validation),
-    },
-    validation,
-  );
+  const outcome = (await outcomeFromSavedParse(db, sd))!;
 
   const siblings = await loadDuplicateSiblings(db, sd.id);
 

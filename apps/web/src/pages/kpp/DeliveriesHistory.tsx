@@ -1,7 +1,7 @@
 import type { MouseEvent, ReactNode } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Alert, Button, Card, Input, Popconfirm, Space, Tooltip, Typography, message } from 'antd';
+import { Alert, Button, Card, Input, Popconfirm, Space, Tag, Tooltip, Typography, message } from 'antd';
 import {
   ApartmentOutlined,
   CheckSquareOutlined,
@@ -1024,6 +1024,16 @@ export function DeliveriesHistory({
           {r.docAttention === true && (
             <Tooltip title="Разбор документа нашёл расхождение или подозрение — откройте приёмку">
               <WarningOutlined style={{ color: '#fa8c16' }} />
+            </Tooltip>
+          )}
+          {/* УПД из ЭДО с тем же номером, а строк в ней больше, чем распознано:
+              часть материалов могла не попасть в приёмку. Приходит только тем,
+              кто видит ЭДО; построчно — в таблице материалов карточки. */}
+          {r.edoRowsMore === true && (
+            <Tooltip title="По ЭДО строк больше, чем в распознанном документе — откройте приёмку и сверьте материалы">
+              <Tag color="orange" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 4px' }}>
+                ЭДО: строк больше
+              </Tag>
             </Tooltip>
           )}
           {/* Значок проверки — приходит в DTO только менеджменту (иначе null →

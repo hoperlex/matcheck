@@ -1,0 +1,7 @@
+**/__pycache__
+.venv
+artifacts
+examples
+tests
+requirements-test.txt
+README.md

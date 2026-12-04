@@ -42,9 +42,12 @@ const AdminEdoAccounts = lazy(() => import('../pages/admin/EdoAccounts'));
 const AdminMailAccounts = lazy(() => import('../pages/admin/MailAccounts'));
 const AdminApiAccess = lazy(() => import('../pages/admin/ApiAccess'));
 const AdminSortCategories = lazy(() => import('../pages/admin/SortCategories'));
+const AdminAccessRequests = lazy(() => import('../pages/admin/AccessRequests'));
 const Settings = lazy(() => import('../pages/settings/Settings'));
 const ForgotPassword = lazy(() => import('../pages/auth/ForgotPassword'));
 const ResetPassword = lazy(() => import('../pages/auth/ResetPassword'));
+const SsoNoAccess = lazy(() => import('../pages/auth/NoAccess'));
+const SsoAccessRequested = lazy(() => import('../pages/auth/AccessRequested'));
 const PublicSharePage = lazy(() => import('../pages/share/PublicSharePage'));
 const PublicUploadPage = lazy(() => import('../pages/public-upload/PublicUploadPage'));
 const OperationsPage = lazy(() => import('../pages/operations/OperationsPage'));
@@ -185,6 +188,10 @@ export const router = sentryCreateBrowserRouter([
   // не уходит на сервер, поэтому не оседает в логах прокси и Referer. Отсюда и
   // маршрут без параметра.
   { path: '/reset-password', element: suspense(<ResetPassword />) },
+  // Итоги входа через единый вход su10 без сессии портала: доступа нет или
+  // заявка ждёт администратора. Вне ProtectedRoute — сессии здесь нет.
+  { path: '/no-access', element: suspense(<SsoNoAccess />) },
+  { path: '/access-requested', element: suspense(<SsoAccessRequested />) },
   // Публичная страница просмотра приёмки/отгрузки по share-токену.
   // Вне ProtectedRoute: доступ по знанию unguessable токена, без логина.
   { path: '/share/:token', element: suspense(<PublicSharePage />) },
@@ -426,6 +433,14 @@ export const router = sentryCreateBrowserRouter([
             element: (
               <ProtectedRoute page="admin.sort_categories">
                 {suspense(<AdminSortCategories />)}
+              </ProtectedRoute>
+            ),
+          },
+          {
+            path: 'access-requests',
+            element: (
+              <ProtectedRoute page="admin.access_requests">
+                {suspense(<AdminAccessRequests />)}
               </ProtectedRoute>
             ),
           },

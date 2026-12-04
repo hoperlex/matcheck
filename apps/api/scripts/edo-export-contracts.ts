@@ -4,6 +4,9 @@
  *
  * Три режима, по одному за запуск:
  *   --inventory  опись без скачивания: inventory.json, опись.xlsx, summary.json;
+ *                с --from-csv — опись по списку из веба Диадока (CSV «Выгрузить
+ *                список»): документы из списка + прочие документы тех же писем
+ *                (list-inventory.ts); скачивание и проверка дальше те же;
  *   --download   скачивание по ПОЛНОЙ описи (неполную не берёт), частями;
  *   --verify     проверка, что выгрузка завершена, — без Диадока, по файлам.
  *
@@ -39,6 +42,14 @@
  *               [--limit 5] [--chunk-minutes 20] [--max-minutes 480] [--pause-ms 150] [--min-free-gb 5]
  *               [--max-file-mb 50]
  *   … --verify --out-dir /data/edo-contracts
+ *
+ * Письма по списку CSV (файл положить в /srv/matcheck/tmp, chmod 644). Опись, как и
+ * скачивание, сначала ждёт завершённый проход автовыгрузки УПД (не дольше
+ * --wait-pass-minutes, по умолчанию 35) и только потом берёт учётку — так она не
+ * попадает в слот автовыгрузки. Не дождалась — опись не начата, Диадок не тронут:
+ *   … --inventory --from-csv /data/letters.csv --out-dir /data/edo-letters [--pause-ms 150] [--wait-pass-minutes 35]
+ *   … --download --out-dir /data/edo-letters
+ *   … --verify --out-dir /data/edo-letters
  */
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, statfs } from 'node:fs/promises';
@@ -56,7 +67,9 @@ import {
   runContractDownload,
   type DownloadState,
 } from '../src/domain/edo/contracts/download.js';
+import { parseDiadocListCsv } from '../src/domain/edo/contracts/csv-list.js';
 import { runContractInventory } from '../src/domain/edo/contracts/inventory.js';
+import { runListInventory } from '../src/domain/edo/contracts/list-inventory.js';
 import { writeContractsXlsx } from '../src/domain/edo/contracts/inventory-xlsx.js';
 import {
   INVENTORY_FILE,
@@ -87,6 +100,8 @@ const FLAGS_WITH_VALUE = new Set([
   '--chunk-minutes',
   '--pause-ms',
   '--min-free-gb',
+  '--from-csv',
+  '--wait-pass-minutes',
 ]);
 
 function parseArgs(argv: string[]): { mode: string; args: Map<string, string> } {
@@ -204,19 +219,14 @@ function printDownloadState(state: DownloadState): void {
   if (state.pending > unfinished.length) console.info(`  … и ещё ${state.pending - unfinished.length}`);
 }
 
-async function inventory(outDir: string, args: Map<string, string>): Promise<number> {
-  const since = args.get('--since');
-  const m = since ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(since) : null;
-  if (!m) throw new Error('укажите --since ГГГГ-ММ-ДД');
+async function assertFreshOutDir(outDir: string): Promise<void> {
   if ((await exists(path.join(outDir, PROGRESS_FILE))) || (await exists(path.join(outDir, SELECTION_FILE)))) {
     throw new Error(`в ${outDir} уже начата выгрузка — новую опись составляйте в другой папке`);
   }
-  const account = await resolveAccount(args.get('--account'));
-  const sinceDate = moscowMidnight(Number(m[1]), Number(m[2]), Number(m[3]));
-  const until = new Date();
-  const outcome = await runWithEdoClient(runnerDeps(), account.id, (session) =>
-    runContractInventory(session, { since: sinceDate, until, log: (l) => console.info(l) }),
-  );
+}
+
+/** Записать опись, напечатать итог; код выхода — как у описи за период. */
+async function finishInventory(outDir: string, outcome: unknown, extra: string[] = []): Promise<number> {
   const skipped = skippedCode(outcome);
   if (skipped !== null) return skipped;
   const snapshot = outcome as InventorySnapshot;
@@ -228,6 +238,7 @@ async function inventory(outDir: string, args: Map<string, string>): Promise<num
       `Опись: ${path.join(outDir, XLSX_FILE)}`,
       `Запросов к Диадоку: ${snapshot.requests}`,
       `Берём: ${count('auto')}, на просмотр: ${count('review')}, похожие — исключены: ${count('excluded')}, не распознаны: ${count('unrecognized')}`,
+      ...extra,
       ...snapshot.notes.map((n) => `Замечание: ${n}`),
       snapshot.complete ? 'Опись ПОЛНАЯ — по ней можно выгружать.' : 'Опись НЕПОЛНАЯ — выгрузка по ней запрещена:',
       ...snapshot.reasons.map((r) => `  — ${r}`),
@@ -235,6 +246,53 @@ async function inventory(outDir: string, args: Map<string, string>): Promise<num
   );
   if (snapshot.complete) return 0;
   return snapshot.reasons.some((r) => r.includes('лиз')) ? 2 : 1;
+}
+
+async function inventory(outDir: string, args: Map<string, string>): Promise<number> {
+  const csv = args.get('--from-csv');
+  const since = args.get('--since');
+  if (csv && since) throw new Error('--from-csv и --since вместе не указываются: опись либо по списку, либо за период');
+  if (csv) return inventoryFromCsv(outDir, csv, args);
+  const m = since ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(since) : null;
+  if (!m) throw new Error('укажите --since ГГГГ-ММ-ДД или --from-csv <файл>');
+  await assertFreshOutDir(outDir);
+  const account = await resolveAccount(args.get('--account'));
+  const sinceDate = moscowMidnight(Number(m[1]), Number(m[2]), Number(m[3]));
+  const until = new Date();
+  const outcome = await runWithEdoClient(runnerDeps(), account.id, (session) =>
+    runContractInventory(session, { since: sinceDate, until, log: (l) => console.info(l) }),
+  );
+  return finishInventory(outDir, outcome);
+}
+
+/** Опись по списку из веба Диадока. CSV разбирается до базы и Диадока: битый список — отказ сразу. */
+async function inventoryFromCsv(outDir: string, file: string, args: Map<string, string>): Promise<number> {
+  const list = parseDiadocListCsv(await readFile(file), path.basename(file));
+  console.info(`Список ${list.source}: строк ${list.entries.length}, писем ${list.letters}, ящик ${list.boxGuid}`);
+  const pauseMs = nonNegativeInt(args.get('--pause-ms'), '--pause-ms', 150);
+  const waitMinutes = positiveInt(args.get('--wait-pass-minutes'), '--wait-pass-minutes', 35)!;
+  await assertFreshOutDir(outDir);
+  const account = await resolveAccount(args.get('--account'));
+  // Учётку берём сразу после прохода автовыгрузки УПД: до следующего слота ~30 мин,
+  // опись укладывается в минуты — реестр ЭДО в приёмке не отстаёт.
+  if (loadEnv().EDO_EXPORT_AUTO_ENABLED) {
+    console.info(`Жду проход автовыгрузки УПД (не дольше ${waitMinutes} мин), чтобы не занять учётку в её слот…`);
+    if (!(await waitAutoExportPass({ sql, sleep }, account.id, new Date(), waitMinutes * 60_000))) {
+      console.info(`Автовыгрузка УПД не прошла за ${waitMinutes} мин — опись не начата, Диадок не тронут. Проверьте автовыгрузку и запустите снова.`);
+      return 1;
+    }
+    console.info('Автовыгрузка прошла — начинаю опись.');
+  } else {
+    console.info('Автовыгрузка УПД выключена — опись без ожидания.');
+  }
+  const outcome = await runWithEdoClient(runnerDeps(), account.id, (session) =>
+    runListInventory(session, list, { pauseMs, log: (l) => console.info(l) }),
+  );
+  const rows = isRunnerSkipped(outcome) ? [] : outcome.rows;
+  const by = (cat: string) => rows.filter((r) => r.category === cat).length;
+  return finishInventory(outDir, outcome, [
+    `Из них документов из списка: ${by('letter')} (в списке ${list.entries.length}), прочих документов тех же писем: ${by('letter_extra')}`,
+  ]);
 }
 
 async function readAddRows(file: string | undefined): Promise<number[]> {

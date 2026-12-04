@@ -42,6 +42,9 @@ function startPolling(): void {
   timer = setInterval(() => {
     // В свёрнутой вкладке опрашивать нечего: вернётся — сработает focus.
     if (typeof document !== 'undefined' && document.hidden) return;
+    // Простой: токена нет, запрос ушёл бы без него. Вернётся человек —
+    // focus или следующий тик после продления.
+    if (useAuthStore.getState().idle) return;
     void syncPermissions(useAuthStore.getState().user);
   }, POLL_MS);
   // Опрос прав не должен держать процесс живым (актуально для SSR/тестов).
@@ -49,8 +52,9 @@ function startPolling(): void {
 }
 
 function onFocus(): void {
-  if (!useAuthStore.getState().user) return;
-  void syncPermissions(useAuthStore.getState().user);
+  const { user, idle } = useAuthStore.getState();
+  if (!user || idle) return;
+  void syncPermissions(user);
 }
 
 if (typeof window !== 'undefined') {
@@ -62,6 +66,7 @@ if (typeof window !== 'undefined') {
 
 // Сервер отказал по матрице — наши права заведомо устарели.
 onForbidden(() => {
+  if (useAuthStore.getState().idle) return;
   const now = Date.now();
   if (now - lastForbiddenSync < FORBIDDEN_COOLDOWN_MS) return;
   lastForbiddenSync = now;

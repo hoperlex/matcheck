@@ -96,6 +96,28 @@ function effectiveDocVatRate(
 }
 
 /**
+ * Итог документа (и НДС, если он есть) побайтно равен сумме последней строки,
+ * строк больше одной, а их сумма с итогом не сходится.
+ *
+ * Почерк документа, у которого строка «Всего к оплате» не видна — чаще всего не
+ * сфотографирован второй лист, — и модель берёт итогом последнюю позицию. Один
+ * документ из одной строки сюда не попадает: там итог законно равен строке.
+ */
+export function totalEqualsLastRow(parsed: UpdLikeForValidation): boolean {
+  const items = parsed.items;
+  if (items.length < 2) return false;
+  const total = parsed.totalSum ?? null;
+  const last = items[items.length - 1]!;
+  if (total == null || last.sum == null) return false;
+  if (round2(total) !== round2(last.sum)) return false;
+  const vat = parsed.vatSum ?? null;
+  if (vat != null && (last.vatSum == null || round2(vat) !== round2(last.vatSum))) return false;
+  const itemsSum = sumNullable(items.map((i) => i.sum ?? null));
+  const tolerance = Math.max(ROW_TOLERANCE, items.length * ROW_TOLERANCE);
+  return Math.abs(round2(total) - itemsSum) > tolerance;
+}
+
+/**
  * Опции сверки.
  *
  * `detectRecognitionWarnings` включает эвристику подозрения на перестановку
@@ -423,6 +445,12 @@ export function validateUpdTotals(
         warnings.push({ name: 'unit_price_one', scope: { row } });
       }
     });
+  }
+
+  // Итог документа побайтно равен последней строке — см. total_equals_last_row
+  // в контракте. Только отметка: числа не меняются.
+  if (opts.detectRecognitionWarnings && totalEqualsLastRow(parsed)) {
+    warnings.push({ name: 'total_equals_last_row', scope: 'document' });
   }
 
   // Грузополучатель повторяет покупателя, а сырая графа 4 этого не

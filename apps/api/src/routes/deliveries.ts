@@ -439,6 +439,21 @@ function selectDeliveryHeaders(app: any) {
             drSql`${deliveries.statusId}`,
           )
         : drSql<boolean>`false`,
+      // «По ЭДО строк больше, чем в документе»: УПД из ЭДО привязана к блоку
+      // документа, номер совпал по цифрам, а строк в ЭДО больше, чем распознано.
+      // Дешёвый признак для списка (без чтения XML); построчно — в карточке
+      // (reconciliation-sources). В DTO попадает только при праве на ЭДО.
+      edoRowsMore: drSql<boolean>`EXISTS (
+        SELECT 1 FROM delivery_edo_matches m
+          JOIN edo_export_documents e ON e.id = m.export_document_id
+          JOIN source_documents sd ON sd.id = m.section_document_id
+         WHERE m.delivery_id = ${deliveries.id}
+           AND e.items_count IS NOT NULL
+           AND regexp_replace(coalesce(e.document_number, ''), '\D', '', 'g') <> ''
+           AND regexp_replace(coalesce(e.document_number, ''), '\D', '', 'g')
+             = regexp_replace(coalesce(sd.doc_number, ''), '\D', '', 'g')
+           AND e.items_count >
+             (SELECT count(*) FROM source_document_items i WHERE i.source_document_id = sd.id))`,
     })
     .from(deliveries)
     .innerJoin(statuses, eq(deliveries.statusId, statuses.id))
@@ -471,6 +486,7 @@ type DeliveryHeaderRow = {
   contractorName: string | null;
   recipientMolName: string | null;
   docAttention: boolean;
+  edoRowsMore: boolean;
 };
 
 /** Один загрузчик собственных значений документов для одиночного и пакетного DTO. */
@@ -707,6 +723,7 @@ function assembleDeliveryDto(
     // значка в списке. Приходит из общего селекта заголовков, поэтому
     // одиночный и батч-путь не могут разойтись.
     docAttention: r.docAttention === true,
+    edoRowsMore: r.edoRowsMore === true,
     sourceDocumentIds: sources.map((x) => x.sourceDocumentId),
     sourceShipmentId: d.sourceShipmentId,
     sourceShipmentShippedAt: r.srcShippedAt?.toISOString() ?? null,
@@ -736,6 +753,12 @@ async function buildDeliveryDto(app: any, id: string, viewerRole?: string | null
   const rows = await selectDeliveryHeaders(app).where(eq(deliveries.id, id)).limit(1);
   const r = rows[0] as DeliveryHeaderRow | undefined;
   if (!r) return null;
+  // Признак из ЭДО — только тем, кто видит ЭДО (то же право, что у фильтра «УПД из ЭДО»).
+  if (!(await roleHasCapability(
+      app,
+      viewerRole as Parameters<typeof roleHasCapability>[1],
+      'operations.edit.link_source',
+    ))) r.edoRowsMore = false;
   // Сортировки явные и совпадают с батч-путём ниже. Без них порядок задавала
   // бы физическая выкладка строк: lineNo дублируется (две строки могут иметь
   // один номер), а sources/photos не сортировались вовсе — и «форма одиночного
@@ -822,6 +845,14 @@ async function buildDeliveryDtosBatch(app: any, ids: string[], viewerRole?: stri
   const headerRows = (await selectDeliveryHeaders(app).where(
     inArray(deliveries.id, ids),
   )) as DeliveryHeaderRow[];
+  // Признак из ЭДО — только тем, кто видит ЭДО (то же право, что у фильтра «УПД из ЭДО»).
+  if (!(await roleHasCapability(
+      app,
+      viewerRole as Parameters<typeof roleHasCapability>[1],
+      'operations.edit.link_source',
+    ))) {
+    for (const h of headerRows) h.edoRowsMore = false;
+  }
   const itemRows: (typeof deliveryItems.$inferSelect)[] = await app.db
     .select()
     .from(deliveryItems)

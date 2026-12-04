@@ -7,6 +7,7 @@ import type {
 } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { localizeApiError } from '../../services/errorMessages';
+import { ssoEnabled, useAuthConfig } from '../../services/authConfig';
 import { AuthLayout } from './AuthLayout';
 
 /**
@@ -20,6 +21,7 @@ import { AuthLayout } from './AuthLayout';
  */
 export default function ResetPasswordPage(): JSX.Element {
   const navigate = useNavigate();
+  const { config } = useAuthConfig();
   const tokenRef = useRef<string>('');
   const [email, setEmail] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
@@ -96,6 +98,26 @@ export default function ResetPasswordPage(): JSX.Element {
           </>
         ) : (
           <>
+            {ssoEnabled(config) ? (
+              <Alert
+                type="info"
+                showIcon
+                message="Сотрудникам офиса — пароль в su10"
+                description="Если вы входите через единый вход su10, пароль меняется в кабинете su10, а не здесь."
+                action={
+                  config?.accountUrl ? (
+                    <Button
+                      size="small"
+                      href={config.accountUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Кабинет su10
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : null}
             {error ? <Alert type="error" message={error} showIcon /> : null}
             <Form layout="vertical" onFinish={onFinish} disabled={submitting} size="large">
               <Form.Item

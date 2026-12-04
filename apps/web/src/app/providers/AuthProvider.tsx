@@ -4,6 +4,7 @@ import type { UserDto } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
 import { api, ApiError } from '../../services/api';
 import { refreshAccessToken } from '../../services/authRefresh';
+import { enterNoAccess } from '../../services/session';
 import { syncPermissions } from '../../services/permissionsSync';
 // Импорт активирует подписку на store: при появлении/смене access-токена
 // планируется проактивный refresh за 60с до истечения. Без этого 401 на
@@ -12,6 +13,9 @@ import '../../services/authScheduler';
 // Аналогично для прав: подписка на смену пользователя (загрузить/очистить),
 // polling, обновление по focus и после 403.
 import '../../services/permissionsScheduler';
+// Локальная база (IndexedDB) — своя у каждого пользователя: подписка
+// переключает её при смене пользователя в сторе.
+import '../../services/localDbOwner';
 
 /**
  * Страницы, которые работают без логина.
@@ -19,8 +23,12 @@ import '../../services/permissionsScheduler';
  * На них bootstrap не нужен и вреден: POST /auth/refresh без cookie всё равно
  * вернёт 401, а до его завершения провайдер рендерит null — на медленной
  * мобильной сети поставщик несколько секунд смотрит на белый экран.
+ *
+ * «Нет доступа» и «Заявка отправлена» — итог входа через su10 без сессии
+ * портала: refresh там бессмыслен, а отказ 403 вёл бы обратно на ту же
+ * страницу по кругу.
  */
-const PUBLIC_PATH_PREFIXES = ['/share/', '/uploads'];
+const PUBLIC_PATH_PREFIXES = ['/share/', '/uploads', '/no-access', '/access-requested'];
 
 function isPublicPath(pathname: string): boolean {
   return PUBLIC_PATH_PREFIXES.some((p) => pathname === p || pathname.startsWith(p));
@@ -35,6 +43,15 @@ function isPublicPath(pathname: string): boolean {
  */
 const RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 15_000] as const;
 const MAX_RETRY_DELAY_MS = 15_000;
+
+/**
+ * Сервер перепроверяет доступ в su10 (503 sso_recheck_pending/sso_unavailable,
+ * обычно с Retry-After: 1). Это не «нет связи»: первые повторы идут молча и
+ * быстро, экран переподключения — только если перепроверка затянулась.
+ */
+const SSO_PENDING_SILENT_RETRIES = 3;
+const SSO_PENDING_MIN_DELAY_MS = 1_000;
+const SSO_PENDING_MAX_DELAY_MS = 5_000;
 
 /**
  * Сервер не ответил по существу: таймаут, обрыв, 5xx, 429. Сессия при этом
@@ -54,10 +71,15 @@ function isTransient(err: unknown): boolean {
  */
 type BootState = 'loading' | 'ready' | 'unavailable';
 
+type BootOutcome = 'done' | 'transient' | { ssoPending: true; retryAfterMs?: number };
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const setAuth = useAuthStore((s) => s.setAuth);
   const setAccessToken = useAuthStore((s) => s.setAccessToken);
   const setUser = useAuthStore((s) => s.setUser);
+  // Смена аккаунта во вкладке (services/session.ts → restartSession) —
+  // bootstrap проходит заново для того, кто теперь вошёл в браузере.
+  const bootEpoch = useAuthStore((s) => s.bootEpoch);
   const [state, setState] = useState<BootState>(() =>
     isPublicPath(window.location.pathname) ? 'ready' : 'loading',
   );
@@ -72,18 +94,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
+    let ssoPendingAttempt = 0;
+    // Повторный bootstrap (смена аккаунта): экран прежнего человека снят.
+    setState((prev) => (prev === 'ready' && bootEpoch > 0 ? 'loading' : prev));
 
     // Раньше любой неуспех refresh здесь означал «не вошёл»: user оставался
     // null, и ProtectedRoute уводил на /login. Так перезагрузка страницы, пока
     // API перезапускается при деплое (nginx отдаёт 502), выкидывала человека
     // на вход при живой сессии и валидной cookie — открытые вкладки тот же
     // простой переживали. Теперь «сессии нет» — только явный 401.
-    async function attemptBootstrap(): Promise<'done' | 'transient'> {
+    async function attemptBootstrap(): Promise<BootOutcome> {
       // Через общий refreshAccessToken → под тем же Web Lock, что scheduler и
       // реактивный 401. Иначе вкладка, грузящаяся пока другая рефрешит, слала бы
       // конкурентный refresh с той же cookie → reuse-detection убил бы сессию.
       const r = await refreshAccessToken();
-      if (!r.ok) return r.sessionDead ? 'done' : 'transient';
+      if (!r.ok) {
+        // Доступ к порталу в su10 отозван — не вход, а страница «Нет доступа».
+        if (r.reason === 'no_access') {
+          if (!cancelled) enterNoAccess();
+          return 'done';
+        }
+        if (r.sessionDead) return 'done';
+        if (r.reason === 'sso_pending') return { ssoPending: true, retryAfterMs: r.retryAfterMs };
+        // Простой при загрузке страницы почти невозможен (загрузка — уже
+        // действие), но и он — не разлогин: повторяем как транзиент.
+        return 'transient';
+      }
       if (cancelled) return 'done';
       setAccessToken(r.accessToken);
       let me: UserDto;
@@ -112,7 +148,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     async function bootstrap() {
       setChecking(true);
-      let outcome: 'done' | 'transient';
+      let outcome: BootOutcome;
       try {
         outcome = await attemptBootstrap();
       } catch (err) {
@@ -127,6 +163,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setState('ready');
         return;
       }
+      if (typeof outcome === 'object' && ssoPendingAttempt < SSO_PENDING_SILENT_RETRIES) {
+        ssoPendingAttempt += 1;
+        const delay = Math.min(
+          SSO_PENDING_MAX_DELAY_MS,
+          Math.max(SSO_PENDING_MIN_DELAY_MS, outcome.retryAfterMs ?? 0),
+        );
+        timer = setTimeout(() => void bootstrap(), delay);
+        return;
+      }
       setState('unavailable');
       const delay = RETRY_DELAYS_MS[attempt] ?? MAX_RETRY_DELAY_MS;
       attempt += 1;
@@ -137,7 +182,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [setAuth, setAccessToken, setUser, retryNonce]);
+  }, [setAuth, setAccessToken, setUser, retryNonce, bootEpoch]);
 
   if (state === 'loading') {
     return null;

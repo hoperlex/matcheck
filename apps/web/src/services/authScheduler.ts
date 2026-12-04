@@ -1,10 +1,15 @@
 import { useAuthStore } from '../stores/auth';
-import { refreshAccessToken } from './authRefresh';
+import { refreshSession } from './session';
 
 // Обновляем access JWT за 60с до истечения. Это убирает 401 на интервал-driven
 // запросах (sync, focus-refetch react-query): к моменту истечения у клиента
 // уже лежит свежий токен. Реактивный refresh в api.ts остаётся как safety net.
 const SKEW_MS = 60_000;
+
+// Нижняя граница задержки до продления. Токен SSO-сессии живёт от 120 с (срок
+// = остаток свежести проверки в su10); короткий токен дал бы немедленный
+// повтор и петлю продлений. Истечёт раньше — подхватит реактивный 401.
+const MIN_DELAY_MS = 30_000;
 
 // Транзиентная осечка refresh (сеть моргнула, 429, 5xx) НЕ должна разлогинивать —
 // refresh-cookie ещё валидна. Вместо expireSession планируем короткий ретрай с
@@ -29,17 +34,13 @@ function parseExpMs(token: string): number | null {
 
 async function attemptRefresh(): Promise<void> {
   timer = null;
-  const r = await refreshAccessToken();
-  if (r.ok) {
+  // Исход уже применён к стору (services/session.ts): ok → setAccessToken, и
+  // подписка ниже перепланирует на новый exp; мертвая сессия → expireSession;
+  // простой → markIdle (НЕ разлогин: продлит первое действие человека); смена
+  // аккаунта → bootstrap заново; отзыв доступа → /no-access.
+  const r = await refreshSession();
+  if (r.kind !== 'transient') {
     retryCount = 0;
-    // setAccessToken → подписка ниже перепланирует на новый exp.
-    useAuthStore.getState().setAccessToken(r.accessToken);
-    return;
-  }
-  if (r.sessionDead) {
-    // Сервер явно сказал «сессия мертва» (401 от /auth/refresh) — только тут выходим.
-    retryCount = 0;
-    useAuthStore.getState().expireSession();
     return;
   }
   // Транзиент: сессию не трогаем, планируем ретрай.
@@ -58,7 +59,7 @@ export function schedulePreemptiveRefresh(): void {
   if (!token) return;
   const expMs = parseExpMs(token);
   if (!expMs) return;
-  const delay = Math.max(0, expMs - Date.now() - SKEW_MS);
+  const delay = Math.max(MIN_DELAY_MS, expMs - Date.now() - SKEW_MS);
   timer = window.setTimeout(() => void attemptRefresh(), delay);
 }
 

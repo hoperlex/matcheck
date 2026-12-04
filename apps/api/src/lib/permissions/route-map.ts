@@ -336,6 +336,12 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/auth/me', always(SELF_SERVICE, { matrixOnly: SELF })],
   ['PATCH /api/v1/auth/me', always(SELF_SERVICE, { matrixOnly: SELF })],
   ['POST /api/v1/auth/change-password', always(SELF_SERVICE, { matrixOnly: SELF })],
+  // Единый вход su10 (routes/sso.ts): навигации браузера вне /api/v1, вход до
+  // авторизации по определению; настройка страницы входа — публичная.
+  ['GET /api/auth/oidc/login', always('Вход через единый вход su10.', { matrixOnly: SELF })],
+  ['GET /api/auth/oidc/callback', always('Возврат из единого входа su10.', { matrixOnly: SELF })],
+  ['GET /api/auth/oidc/end-session', always('Выход из единого входа su10.', { matrixOnly: SELF })],
+  ['GET /api/v1/public/auth-config', always('Режим входа для страницы входа.', { matrixOnly: SELF })],
   [
     'GET /api/v1/me/permissions',
     always('Свои же права: закрыв, лишим UI возможности их узнать.', { matrixOnly: SELF }),
@@ -373,6 +379,10 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   // ─────────────────────────── Операции: приёмки ──────────────────────────
   ['GET /api/v1/deliveries', st('operations.deliveries', 'view')],
   ['GET /api/v1/deliveries/:id', st('operations.deliveries', 'view')],
+  // Источники сверки строк УПД — часть карточки: читают те же, кто её видит
+  // (скоуп инспектора, наблюдателя и подрядчика — в хендлере, как у :id).
+  // Блок ЭДО внутри ответа — только с возможностью link_source (EDO_READ).
+  ['GET /api/v1/deliveries/:id/reconciliation-sources', st('operations.deliveries', 'view')],
   ['GET /api/v1/deliveries/export.xlsx', st('operations.deliveries', 'view')],
   [
     'POST /api/v1/deliveries',
@@ -1062,6 +1072,16 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['POST /api/v1/admin/rd/runs/:id/send', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/rd/runs/:id/cancel', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/sorting/run', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
+  // «Заявки на доступ» единого входа su10 (routes/admin/identity-requests.ts).
+  ['GET /api/v1/admin/identity-requests', st('admin.access_requests', 'view')],
+  ['POST /api/v1/admin/identity-requests/sync', st('admin.access_requests', 'view')],
+  ['POST /api/v1/admin/identity-requests/:id/create-user', st('admin.access_requests', 'edit')],
+  ['POST /api/v1/admin/identity-requests/:id/link', st('admin.access_requests', 'edit')],
+  ['POST /api/v1/admin/identity-requests/:id/reject', st('admin.access_requests', 'edit')],
+  ['POST /api/v1/admin/identity-requests/:id/reopen', st('admin.access_requests', 'edit')],
+  ['DELETE /api/v1/admin/users/:id/identity', st('admin.access_requests', 'edit')],
+  // «Пользователь планшета» — правка пользователей (admin.users:edit, NEVER_GRANTABLE).
+  ['POST /api/v1/admin/users', st('admin.users', 'edit')],
 
   [
     'GET /api/v1/admin/settings',

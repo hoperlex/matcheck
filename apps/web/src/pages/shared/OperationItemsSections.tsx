@@ -71,6 +71,7 @@ export function OperationItemsSections<T extends RowBase>({
   renderSectionBody,
   sectionLabel,
   autoOpenKeys,
+  sectionColumns,
 }: {
   items: T[];
   /** Сводка документов операции: связанные и оставшиеся в происхождении строк. */
@@ -117,6 +118,14 @@ export function OperationItemsSections<T extends RowBase>({
    * дальше блоком управляет человек. Без пропа все блоки свёрнуты.
    */
   autoOpenKeys?: readonly string[];
+  /**
+   * Свои колонки блока — например, сверка строк УПД с ЭДО и фото в карточке
+   * приёмки. undefined — общие `columns`. `scrollX` — минимальная ширина
+   * таблицы: лишние колонки не должны сжимать наименование в полоску.
+   */
+  sectionColumns?: (
+    section: ItemSection<T>,
+  ) => { columns: NonNullable<TableProps<T>['columns']>; scrollX?: number } | undefined;
 }) {
   const sections = useMemo(() => buildItemSections<T>({ items, documents }), [items, documents]);
 
@@ -177,6 +186,7 @@ export function OperationItemsSections<T extends RowBase>({
           ) : null;
         const extraContent = sectionExtra?.(section);
         const defaultLabel = sectionTitle(section, hasDocuments);
+        const own = sectionColumns?.(section);
         const table =
           section.items.length === 0 ? (
             <Typography.Text type="secondary">
@@ -185,7 +195,8 @@ export function OperationItemsSections<T extends RowBase>({
           ) : (
             <ResponsiveTable<T>
               items={section.items}
-              columns={columns}
+              columns={own?.columns ?? columns}
+              scrollX={own?.scrollX}
               rowKey="clientKey"
               // Один и тот же класс, что у карточки документа: подсветка
               // «этой строке не верь» должна выглядеть одинаково в обоих

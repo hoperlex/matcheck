@@ -28,6 +28,7 @@ const ENFORCED = [
   'GET /api/v1/deliveries',
   'GET /api/v1/deliveries/export.xlsx',
   'GET /api/v1/deliveries/:id',
+  'GET /api/v1/deliveries/:id/reconciliation-sources',
   'GET /api/v1/deliveries/:id/supplier-orders',
   'GET /api/v1/deliveries/:id/supplier-orders/:orderId/items',
   'GET /api/v1/deliveries/:id/contract',
