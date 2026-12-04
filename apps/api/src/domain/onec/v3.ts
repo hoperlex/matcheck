@@ -5,7 +5,8 @@
  *
  * Отличия от версии 2:
  *   - new — подтверждена, с даты начала, не перемещение, не в корзине, нет ack
- *     И стоит свежая ②. sortAt — время ②;
+ *     И стоит свежая ② И в снимке есть УПД для 1С (УПД с признаком из
+ *     ONEC_EXCLUDED_PURPOSES в снимок не попадают). sortAt — время ②;
  *   - changed — только повторной ② с другим содержимым: фаза B сравнивает хеш
  *     текущей проверки с подтверждённым (окно в 30 дней не нужно). pending_hash
  *     держится равным хешу проверки: иначе changed от фазы A2 не снялся бы ack;
@@ -20,7 +21,7 @@ import { isoUtc, readInSnapshot, uuidList, type Executor } from './export-loader
 import { edoXmlPath } from './export-payload.js';
 import { loadExportRows, type ExportRow } from './export-read.js';
 import { decodeCursor, encodeCursor, type QueuePage } from './queue.js';
-import { buildVerifiedBodies } from '../dispatcher/verified-body.js';
+import { buildVerifiedBodies, onecBody } from '../dispatcher/verified-body.js';
 import { verificationStaleness } from '../dispatcher/stages.js';
 
 export const PAYLOAD_V3 = 3 as const;
@@ -73,6 +74,9 @@ export async function listQueueV3(
              and (${opts.confirmedBefore ?? null}::timestamptz is null
                   or d.confirmed_by_mol_at < ${opts.confirmedBefore ?? null}::timestamptz)
              and (e.delivery_id is null or e.content_hash is null)
+             -- В снимке нет УПД для 1С (все — «Материалы подрядчика»): новой не
+             -- выдаём. Выгруженная уходит фазой B как changed с documents: [].
+             and jsonb_array_length(coalesce(v.snapshot->'documents', '[]'::jsonb)) > 0
           union all
           select e.delivery_id, e.display_id, e.queue_reason, e.queue_since,
                  e.content_hash, e.pending_hash, e.last_error
@@ -266,7 +270,9 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
     for (const id of unique) {
       const h = byId.get(id);
       if (!h) continue;
-      const body = h.snapshot ?? previews.get(id)?.body;
+      // Снимок уже без исключённых УПД; предпросмотр без ② — через то же правило.
+      const preview = previews.get(id)?.body;
+      const body = h.snapshot ?? (preview ? onecBody(preview) : undefined);
       if (!body) continue;
       const contentHash = h.snapshot ? h.snapshot_hash : null;
       items.push({

@@ -3,7 +3,9 @@
  *
  * Обещания:
  *   - ② ставится только при ①, подтверждённой приёмке, юридической УПД с
- *     прочитанными строками и признаке; иначе — код причины;
+ *     прочитанными строками, признаке и получателе; иначе — код причины;
+ *   - «Материалы подрядчика»: ② ставится и без получателя, в снимок (то, что
+ *     уйдёт в 1С) такая УПД не попадает;
  *   - снимок — ровно то, что уйдёт в 1С: строки из XML УПД реестра, признак
  *     кодом и названием; факт приёмки не уходит;
  *   - отпечаток не равен ожидаемому — 409 `changed` (смотрел одно, отметил другое);
@@ -84,6 +86,7 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
   const scanId = randomUUID();
   const factItemId = randomUUID();
   const manualId = randomUUID();
+  const molId = randomUUID();
 
   const manager = { id: managerId, role: 'manager', siteId: null } as unknown as AuthUser;
   const inspector = { id: randomUUID(), role: 'inspector_kpp', siteId } as unknown as AuthUser;
@@ -144,9 +147,10 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
       SELECT id FROM statuses WHERE entity_type = 'delivery' AND code = 'confirmed_mol' LIMIT 1`;
     const [filled] = await sql<{ id: string }[]>`
       SELECT id FROM statuses WHERE entity_type = 'delivery' AND code = 'filled' LIMIT 1`;
+    await sql`INSERT INTO responsible_persons (id, full_name) VALUES (${molId}, 'МОЛ этапов')`;
     for (const id of [a, b]) {
-      await sql`INSERT INTO deliveries (id, site_id, inspector_id, status_id, arrived_at, confirmed_by_mol_at, purpose, version)
-                VALUES (${id}, ${siteId}, ${managerId}, ${confirmed!.id}, '2031-11-27T07:00:00Z', '2031-11-27T09:00:00Z', 'tolling_act', 1)`;
+      await sql`INSERT INTO deliveries (id, site_id, inspector_id, status_id, arrived_at, confirmed_by_mol_at, purpose, recipient_mol_id, version)
+                VALUES (${id}, ${siteId}, ${managerId}, ${confirmed!.id}, '2031-11-27T07:00:00Z', '2031-11-27T09:00:00Z', 'tolling_act', ${molId}, 1)`;
     }
     await sql`INSERT INTO deliveries (id, site_id, inspector_id, status_id, arrived_at, version)
               VALUES (${notConfirmed}, ${siteId}, ${managerId}, ${filled!.id}, '2031-11-27T07:00:00Z', 1)`;
@@ -184,6 +188,7 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
     await sql`UPDATE deliveries SET dispatcher_verification_id = NULL, dispatcher_verified_at = NULL WHERE id = ANY(${ids})`;
     await sql`DELETE FROM delivery_dispatcher_events WHERE delivery_id = ANY(${ids})`;
     await sql`DELETE FROM deliveries WHERE id = ANY(${ids})`;
+    await sql`DELETE FROM responsible_persons WHERE id = ${molId}`;
     await sql`DELETE FROM edo_export_documents WHERE id = ${exportId}`;
     await sql`DELETE FROM edo_accounts WHERE id = ${accountId}`;
     await sql`DELETE FROM source_documents WHERE site_id = ${siteId}`;
@@ -325,6 +330,27 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
     expect(res.statusCode).toBe(422);
     await sql`DELETE FROM delivery_edo_matches WHERE source_document_id = ${manualId}`;
     await sql`UPDATE deliveries SET purpose = 'tolling_act' WHERE id = ${a}`;
+  });
+
+  it('нет получателя — no_recipient (422); «Материалы подрядчика» — ② и без него, в снимке УПД нет', async () => {
+    await sql`UPDATE deliveries SET recipient_mol_id = NULL WHERE id = ${a}`;
+    const s = await state();
+    expect(s.blockers).toEqual([
+      { code: 'no_recipient', message: expect.stringContaining('Укажите получателя') },
+    ]);
+    const res = await verify(s.fingerprint);
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toMatchObject({ error: 'no_recipient' });
+    await sql`UPDATE deliveries SET purpose = 'contractor_materials' WHERE id = ${a}`;
+    const cm = await state();
+    expect(cm.blockers).toEqual([]);
+    const ok = await verify(cm.fingerprint);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect((ok.json() as State).stage2).toMatchObject({ stale: false });
+    const snap = (await currentVerification()).snapshot as { purpose: string; documents: unknown[] };
+    expect(snap.purpose).toBe('contractor_materials');
+    expect(snap.documents).toEqual([]);
+    await sql`UPDATE deliveries SET purpose = 'tolling_act', recipient_mol_id = ${molId} WHERE id = ${a}`;
   });
 
   it('не подтверждена МОЛ — not_confirmed', async () => {

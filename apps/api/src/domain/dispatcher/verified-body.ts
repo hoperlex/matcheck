@@ -19,9 +19,11 @@
  * документе; суммы УПД не пересчитываются, если документ их дал.
  */
 import { createHash } from 'node:crypto';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import {
   DELIVERY_PURPOSE_LABELS,
+  isOnecExcludedPurpose,
+  ONEC_EXCLUDED_PURPOSES,
   type DeliveryPurpose,
   type OnecContract,
   type OnecLine,
@@ -206,10 +208,23 @@ type SourceLine = {
   vat_sum: string | null;
 };
 
+/** Признаки, с которыми УПД в 1С не уходит, — параметром SQL (text[]). */
+export function onecExcludedPurposesSql(): SQL {
+  return sql`string_to_array(${ONEC_EXCLUDED_PURPOSES.join(',')}, ',')::text[]`;
+}
+
 /**
  * Владелец строк общей УПД: приёмка с наименьшим номером среди привязанных к
  * этой УПД и годных для 1С (подтверждена, не в корзине, не перемещение, не
- * раньше начала выгрузки). Ключ — `edo:<id>` или `src:<id>`.
+ * раньше начала выгрузки, у этой УПД признак не из ONEC_EXCLUDED_PURPOSES).
+ * Ключ — `edo:<id>` или `src:<id>`.
+ *
+ * Признак УПД у приёмки — правило `buildOne` + effectiveDocumentRecipient:
+ * у УПД к блоку — блока (delivery_sources), иначе свой у привязки; не свой —
+ * общий признак приёмки. Своего признака у привязки к блоку не бывает
+ * (delivery_edo_matches_section_chk). Теоретически правило расходится с
+ * `buildOne` только у технического документа пакета со своим признаком в
+ * delivery_sources: `buildOne` такой документ блоком не считает.
  */
 async function lineOwners(
   db: Executor,
@@ -225,16 +240,24 @@ async function lineOwners(
       from (
         select case when m.export_document_id is not null then 'edo:' || m.export_document_id
                     else 'src:' || m.source_document_id end as key,
-               m.delivery_id
+               m.delivery_id, m.section_document_id, m.own_purpose, m.purpose
           from delivery_edo_matches m
          where m.export_document_id = any(${uuidList(exportIds)})
             or m.source_document_id = any(${uuidList(sourceIds)})
       ) k
       join deliveries d on d.id = k.delivery_id
       join statuses s on s.id = d.status_id and s.entity_type = 'delivery' and s.code = 'confirmed_mol'
+      left join delivery_sources ds
+        on ds.delivery_id = k.delivery_id and ds.source_document_id = k.section_document_id
      where d.pending_deletion_at is null
        and d.source_shipment_id is null
        and (${since}::timestamptz is null or d.confirmed_by_mol_at >= ${since}::timestamptz)
+       and not coalesce(
+             (case when k.section_document_id is not null
+                   then (case when ds.own_purpose then ds.purpose else d.purpose end)
+                   else (case when k.own_purpose then k.purpose else d.purpose end)
+              end) = any(${onecExcludedPurposesSql()}),
+             false)
      order by k.key, d.display_id`)),
   ] as unknown as { key: string; id: string; display_id: number }[];
   for (const row of rows) out.set(row.key, { id: row.id, displayId: Number(row.display_id) });
@@ -432,9 +455,27 @@ async function buildOne(
     recipient: recipientOf(header.contractor, header.mol),
     contract: generalContract ? toContract(generalContract) : null,
     documents,
-    totals: buildTotals(documents.flatMap((d) => (d.linesIn ? [] : d.lines))),
+    totals: bodyTotals(documents),
   };
   return { body, upds };
+}
+
+/** Итоги приёмки: строки документов, кроме ссылок на чужие строки (linesIn). */
+function bodyTotals(documents: readonly OnecUpdDocument[]) {
+  return buildTotals(documents.flatMap((d) => (d.linesIn ? [] : d.lines)));
+}
+
+/**
+ * То, что из проверенного тела уходит в 1С: без УПД с признаком из
+ * ONEC_EXCLUDED_PURPOSES, итоги — по оставшимся. Снимок ② и его хеш — от
+ * этого тела; проверка диспетчера (причины, отпечаток) — по полному: правка
+ * исключённой УПД тоже делает ② устаревшей. Без исключённых УПД тело
+ * возвращается как есть.
+ */
+export function onecBody(body: OnecVerifiedBody): OnecVerifiedBody {
+  const documents = body.documents.filter((d) => !isOnecExcludedPurpose(d.purpose));
+  if (documents.length === body.documents.length) return body;
+  return { ...body, documents, totals: bodyTotals(documents) };
 }
 
 // ─────────────────────────── Отпечаток и хеш ─────────────────────────────

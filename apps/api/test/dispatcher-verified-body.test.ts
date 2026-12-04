@@ -11,10 +11,13 @@ import type { OnecLine, OnecUpdDocument, OnecVerifiedBody } from '@matcheck/cont
 import {
   buildUpdLine,
   decString,
+  onecBody,
   snapshotHash,
   verificationFingerprint,
   type UpdRow,
+  type VerifiedBodyResult,
 } from '../src/domain/dispatcher/verified-body.js';
+import { dispatcherBlockers, type DispatcherHeader } from '../src/domain/dispatcher/stages.js';
 
 const row: UpdRow = {
   lineNo: 1,
@@ -162,5 +165,101 @@ describe('отпечаток и хеш снимка', () => {
       });
     expect(verificationFingerprint(registry([line()]))).toBe(verificationFingerprint(registry([])));
     expect(snapshotHash(registry([line()]))).not.toBe(snapshotHash(registry([])));
+  });
+});
+
+describe('тело для 1С без «Материалов подрядчика»', () => {
+  const realization = doc();
+  const cm = doc({
+    key: 'manual:44444444-4444-4444-8444-444444444444',
+    purpose: 'contractor_materials',
+    purposeLabel: 'Материалы подрядчика',
+    lines: [line({ sumWithVat: '1.00' })],
+  });
+
+  it('нет УПД «МП» — тело то же', () => {
+    const b = body();
+    expect(onecBody(b)).toBe(b);
+  });
+
+  it('смешанная: остаётся УПД с другим признаком, итоги — по ней; хеш снимка — другой', () => {
+    const full = body({ documents: [realization, cm], totals: { ...realization.totals, linesTotal: 2 } });
+    const out = onecBody(full);
+    expect(out.documents.map((d) => d.key)).toEqual([realization.key]);
+    expect(out.totals).toEqual(body().totals);
+    expect(snapshotHash(out)).toBe(snapshotHash(body()));
+    expect(snapshotHash(out)).not.toBe(snapshotHash(full));
+    // Полное тело не тронуто: отпечаток считается по нему.
+    expect(full.documents).toHaveLength(2);
+  });
+
+  it('все УПД «МП» — documents пустой, итоги нулевые', () => {
+    const out = onecBody(body({ purpose: 'contractor_materials', documents: [cm] }));
+    expect(out.documents).toEqual([]);
+    expect(out.totals).toMatchObject({ linesTotal: 0, sumWithVat: null });
+  });
+
+  it('решает признак УПД, а не приёмки: у приёмки «МП», у УПД свой — уходит', () => {
+    const out = onecBody(body({ purpose: 'contractor_materials', documents: [realization] }));
+    expect(out.documents).toHaveLength(1);
+  });
+});
+
+describe('② без получателя', () => {
+  const header: DispatcherHeader = {
+    id: 'd1',
+    displayId: 28903,
+    siteId: 's1',
+    statusCode: 'confirmed_mol',
+    pendingDeletion: false,
+    transfer: false,
+    stage1At: '2026-12-04T08:00:00.000Z',
+    stage1By: null,
+    stage2At: null,
+    stage2By: null,
+    verificationId: null,
+    verificationFingerprint: null,
+    verificationSnapshotHash: null,
+    verificationSnapshotExcluded: false,
+  };
+  const none = { kind: 'none' as const, inn: null, kpp: null, name: null, molId: null };
+  const codes = (documents: OnecUpdDocument[]) => {
+    const result: VerifiedBodyResult = {
+      body: body({ documents }),
+      upds: documents.map((d) => ({
+        key: d.key,
+        matchId: d.matchId,
+        operator: d.operator,
+        label: `УПД № ${d.number}`,
+        state: 'ready',
+        number: d.number,
+        sectionDocumentId: d.sectionDocumentId,
+      })),
+    };
+    return dispatcherBlockers(header, result);
+  };
+
+  it('у УПД для 1С нет получателя — no_recipient с номером УПД', () => {
+    expect(codes([doc({ recipient: none })])).toEqual([
+      { code: 'no_recipient', message: 'Укажите получателя — подрядчика или МОЛ (УПД № 153)' },
+    ]);
+  });
+
+  it('получатель — подрядчик или МОЛ — ② доступна', () => {
+    expect(codes([doc()])).toEqual([]);
+    expect(codes([doc({ recipient: { ...none, kind: 'mol', name: 'Иванов', molId: 'm1' } })])).toEqual([]);
+  });
+
+  it('«Материалы подрядчика» без получателя — ② доступна, в том числе в смешанной', () => {
+    const cm = doc({ key: 'manual:5', number: '154', purpose: 'contractor_materials', recipient: none });
+    expect(codes([cm])).toEqual([]);
+    expect(codes([doc(), cm])).toEqual([]);
+    expect(codes([doc({ recipient: none }), cm]).map((b) => b.message)).toEqual([
+      'Укажите получателя — подрядчика или МОЛ (УПД № 153)',
+    ]);
+  });
+
+  it('нет ни признака, ни получателя — обе причины', () => {
+    expect(codes([doc({ purpose: null, recipient: none })]).map((b) => b.code)).toEqual(['no_purpose', 'no_recipient']);
   });
 });

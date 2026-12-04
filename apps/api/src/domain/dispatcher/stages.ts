@@ -12,11 +12,18 @@
  * предупреждения), свежесть ② для списка и запись ② в транзакции.
  */
 import { sql } from 'drizzle-orm';
-import type { DispatcherBlockerCode, DispatcherState, DispatcherWarningCode } from '@matcheck/contracts';
+import {
+  isOnecExcludedPurpose,
+  type DispatcherBlockerCode,
+  type DispatcherState,
+  type DispatcherWarningCode,
+} from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
 import { uuidList, type Executor } from '../onec/export-loader.js';
 import {
   buildVerifiedBodies,
+  onecBody,
+  onecExcludedPurposesSql,
   snapshotHash,
   verificationFingerprint,
   VERIFIED_BODY_VERSION,
@@ -38,6 +45,11 @@ export type DispatcherHeader = {
   verificationId: string | null;
   verificationFingerprint: string | null;
   verificationSnapshotHash: string | null;
+  /**
+   * В снимке ② есть УПД с признаком, который в 1С не уходит: снимок сделан до
+   * исключения (04.12.2026). Такая ② устарела — до повторной проверки.
+   */
+  verificationSnapshotExcluded: boolean;
 };
 
 type HeaderRow = {
@@ -54,6 +66,7 @@ type HeaderRow = {
   verification_id: string | null;
   fingerprint: string | null;
   snapshot_hash: string | null;
+  snapshot_excluded: boolean;
 };
 
 /** Состояние этапов приёмок. `forUpdate` — под блокировкой строки приёмки. */
@@ -74,7 +87,11 @@ export async function loadDispatcherHeaders(
              to_char(d.dispatcher_verified_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as stage2_at,
              u2.email as stage2_by,
              d.dispatcher_verification_id::text as verification_id,
-             v.fingerprint, v.snapshot_hash
+             v.fingerprint, v.snapshot_hash,
+             exists (
+               select 1 from jsonb_array_elements(coalesce(v.snapshot->'documents', '[]'::jsonb)) x
+                where x->>'purpose' = any(${onecExcludedPurposesSql()})
+             ) as snapshot_excluded
         from deliveries d
         join statuses s on s.id = d.status_id
         left join users u1 on u1.id = d.dispatcher_checked_by_user_id
@@ -98,12 +115,21 @@ export async function loadDispatcherHeaders(
       verificationId: r.verification_id,
       verificationFingerprint: r.fingerprint,
       verificationSnapshotHash: r.snapshot_hash,
+      verificationSnapshotExcluded: r.snapshot_excluded,
     });
   }
   return out;
 }
 
 type Note<C> = { code: C; message: string };
+
+/**
+ * ② устарела: живой отпечаток не равен сохранённому, или в снимке есть УПД,
+ * которая в 1С не уходит (снимок до исключения «Материалов подрядчика»).
+ */
+function isStale(header: DispatcherHeader, liveFingerprint: string): boolean {
+  return header.verificationFingerprint !== liveFingerprint || header.verificationSnapshotExcluded;
+}
 
 /** Причины, по которым ② недоступна. Пусто — можно ставить. */
 export function dispatcherBlockers(
@@ -140,12 +166,22 @@ export function dispatcherBlockers(
       });
     }
   }
+  const labelOf = (d: VerifiedBodyResult['body']['documents'][number]) =>
+    result.upds.find((u) => u.key === d.key)?.label ?? `УПД № ${d.number ?? 'без номера'}`;
   const noPurpose = result.body.documents.filter((d) => !d.purpose);
   if (noPurpose.length > 0) {
-    const labels = noPurpose
-      .map((d) => result.upds.find((u) => u.key === d.key)?.label ?? `УПД № ${d.number ?? 'без номера'}`)
-      .join(', ');
-    out.push({ code: 'no_purpose', message: `Укажите признак (${labels})` });
+    out.push({ code: 'no_purpose', message: `Укажите признак (${noPurpose.map(labelOf).join(', ')})` });
+  }
+  // Получатель нужен только УПД, которые уходят в 1С: у «Материалов
+  // подрядчика» его может и не быть.
+  const noRecipient = result.body.documents.filter(
+    (d) => !isOnecExcludedPurpose(d.purpose) && d.recipient.kind === 'none',
+  );
+  if (noRecipient.length > 0) {
+    out.push({
+      code: 'no_recipient',
+      message: `Укажите получателя — подрядчика или МОЛ (${noRecipient.map(labelOf).join(', ')})`,
+    });
   }
   return out;
 }
@@ -220,7 +256,7 @@ export async function dispatcherState(db: Db, deliveryId: string): Promise<Dispa
       ? {
           at: header.stage2At,
           byEmail: header.stage2By,
-          stale: header.verificationFingerprint !== fingerprint,
+          stale: isStale(header, fingerprint),
         }
       : null,
     fingerprint,
@@ -236,8 +272,8 @@ export async function dispatcherState(db: Db, deliveryId: string): Promise<Dispa
 }
 
 /**
- * Устарела ли ② у приёмок (для списка и очереди 1С): живой отпечаток не равен
- * сохранённому. В ответе только приёмки, где ② стоит.
+ * Устарела ли ② у приёмок (для списка и очереди 1С) — `isStale`. В ответе
+ * только приёмки, где ② стоит.
  */
 export async function verificationStaleness(
   db: Executor,
@@ -254,7 +290,7 @@ export async function verificationStaleness(
   );
   for (const h of verified) {
     const result = bodies.get(h.id);
-    out.set(h.id, !result || verificationFingerprint(result.body) !== h.verificationFingerprint);
+    out.set(h.id, !result || isStale(h, verificationFingerprint(result.body)));
   }
   return out;
 }
@@ -307,7 +343,10 @@ export async function verifyDelivery(
   if (fingerprint !== input.expectedFingerprint) {
     throw new DispatcherVerifyError(409, 'changed', 'Приёмка изменилась — обновите карточку и проверьте снова');
   }
-  const hash = snapshotHash(full.body);
+  // Снимок — то, что уходит в 1С (без «Материалов подрядчика»); отпечаток и
+  // причины — по полному телу, которое видит диспетчер.
+  const snapshot = onecBody(full.body);
+  const hash = snapshotHash(snapshot);
 
   return db.transaction(async (tx) => {
     const locked = (await loadDispatcherHeaders(tx, [input.deliveryId], { forUpdate: true })).get(
@@ -340,7 +379,7 @@ export async function verifyDelivery(
         insert into delivery_dispatcher_verifications
           (delivery_id, created_by_user_id, fingerprint, snapshot, snapshot_hash, body_version)
         values (${input.deliveryId}, ${input.actorUserId}, ${fingerprint},
-                ${JSON.stringify(full.body)}::jsonb, ${hash}, ${VERIFIED_BODY_VERSION})
+                ${JSON.stringify(snapshot)}::jsonb, ${hash}, ${VERIFIED_BODY_VERSION})
         returning id::text as id`)),
     ] as unknown as { id: string }[];
     await tx.execute(sql`

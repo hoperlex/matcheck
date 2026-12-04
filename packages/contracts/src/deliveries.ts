@@ -98,6 +98,19 @@ export const DELIVERY_PURPOSE_LABELS: Record<DeliveryPurpose, string> = {
 };
 
 /**
+ * Признаки, с которыми УПД в 1С не уходит (выгрузка версии 3): «Материалы
+ * подрядчика» — решение владельца 04.12.2026. Признак бывает свой у каждой УПД
+ * (режим «Разные получатели»), поэтому исключается документ, а не приёмка
+ * целиком.
+ */
+export const ONEC_EXCLUDED_PURPOSES: readonly DeliveryPurpose[] = ['contractor_materials'];
+
+/** УПД с таким признаком в 1С не уходит. */
+export function isOnecExcludedPurpose(purpose: string | null | undefined): boolean {
+  return purpose != null && (ONEC_EXCLUDED_PURPOSES as readonly string[]).includes(purpose);
+}
+
+/**
  * Пункты фильтра «Признак приёмки» в «Принятых»: пять признаков и «Не указан»
  * (признак не выбран). Приёмка подходит, если хоть один из её признаков — общий
  * или свой у документа в режиме «Разные получатели» — среди выбранных.

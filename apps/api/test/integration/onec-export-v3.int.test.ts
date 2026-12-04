@@ -11,7 +11,13 @@
  *   - changed от фазы A2 снимается ack тем же хешем (нет вечного repeat);
  *   - общая УПД: строки у приёмки с меньшим номером, у других linesIn;
  *   - устаревшие строки очередь пропускает, курсор идёт дальше;
- *   - файл ручной УПД — своим маршрутом; XML-маршрут ЭДО её не отдаёт.
+ *   - файл ручной УПД — своим маршрутом; XML-маршрут ЭДО её не отдаёт;
+ *   - «Материалы подрядчика» в 1С не уходят: ② ставится (и без получателя),
+ *     в очереди нет, в теле таких УПД нет; у смешанной — только другие УПД;
+ *     сменили на «МП» после выгрузки и ② снова — changed без УПД;
+ *   - общая УПД: строки у приёмки, где эта УПД уходит в 1С, — по всем трём
+ *     путям признака (общий, свой у УПД, свой у блока);
+ *   - снимок ② до исключения (с УПД «МП») — устаревший, пока не перепроверят.
  */
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -27,6 +33,7 @@ import { integrationTokenRoutes } from '../../src/routes/integration-token.js';
 import { integrationOnecRoutes } from '../../src/routes/integration-onec.js';
 import { hashClientSecret } from '../../src/domain/auth/service-accounts.js';
 import { dispatcherState, verifyDelivery, revokeVerification } from '../../src/domain/dispatcher/stages.js';
+import { buildVerifiedBodies, snapshotHash } from '../../src/domain/dispatcher/verified-body.js';
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
@@ -47,6 +54,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
   const siteId = randomUUID();
   const userId = randomUUID();
   const accountId = randomUUID();
+  const molId = randomUUID();
   let confirmedStatus = '';
   const created: string[] = [];
   const docs: string[] = [];
@@ -76,6 +84,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
 
     await sql`INSERT INTO sites (id, code, name) VALUES (${siteId}, ${`V3${RUN.slice(0, 6)}`}, 'Объект 1С v3')`;
     await sql`INSERT INTO users (id, email, password_hash, role) VALUES (${userId}, ${`onec3-${RUN}@t.local`}, 'x', 'monitor')`;
+    await sql`INSERT INTO responsible_persons (id, full_name) VALUES (${molId}, 'МОЛ 1С v3')`;
     await sql`INSERT INTO service_accounts (id, client_id, name, secret_hash, scopes)
               VALUES (${accountId}, ${CLIENT_ID}, '1С v3', ${hashClientSecret(SECRET)},
                       string_to_array('onec.deliveries:read,onec.deliveries:ack', ','))`;
@@ -102,7 +111,9 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await sql`UPDATE deliveries SET dispatcher_verification_id = NULL, dispatcher_verified_at = NULL WHERE id = ANY(${created})`;
     await sql`DELETE FROM delivery_dispatcher_events WHERE delivery_id = ANY(${created})`;
     await sql`DELETE FROM delivery_items WHERE delivery_id = ANY(${created})`;
+    await sql`DELETE FROM delivery_sources WHERE delivery_id = ANY(${created})`;
     await sql`DELETE FROM deliveries WHERE id = ANY(${created})`;
+    await sql`DELETE FROM responsible_persons WHERE id = ${molId}`;
     await sql`DELETE FROM entity_deletions WHERE entity_id = ANY(${created})`;
     await sql`DELETE FROM source_documents WHERE id = ANY(${docs})`;
     await sql`DELETE FROM users WHERE id = ${userId}`;
@@ -112,11 +123,16 @@ suite('выгрузка в 1С, версия 3: только проверенн�
 
   // ─────────────────────────── Сиды ───────────────────────────
 
-  async function delivery(purpose: string | null = 'tolling_act'): Promise<string> {
+  /** Приёмка с ①; получатель — МОЛ (без получателя ② недоступна, кроме «МП»). */
+  async function delivery(
+    purpose: string | null = 'tolling_act',
+    opts: { recipient?: boolean } = {},
+  ): Promise<string> {
     const id = randomUUID();
     created.push(id);
-    await sql`INSERT INTO deliveries (id, site_id, status_id, confirmed_by_mol_at, purpose, dispatcher_checked_at)
-      VALUES (${id}, ${siteId}, ${confirmedStatus}, clock_timestamp(), ${purpose}, now())`;
+    const mol = opts.recipient === false ? null : molId;
+    await sql`INSERT INTO deliveries (id, site_id, status_id, confirmed_by_mol_at, purpose, recipient_mol_id, dispatcher_checked_at)
+      VALUES (${id}, ${siteId}, ${confirmedStatus}, clock_timestamp(), ${purpose}, ${mol}, now())`;
     // Факт приёмки — в 1С версии 3 не уходит.
     await sql`INSERT INTO delivery_items (delivery_id, name_raw, line_no, qty_actual, unit, price, vat_rate, vat_sum)
       VALUES (${id}, 'ФАКТ СО СКАНА', 1, 9, 'м3', 100, 20, 20)`;
@@ -325,5 +341,126 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     expect(file.rawPayload.toString()).toContain(docId);
     const xml = await get(`/api/v1/integration/1c/deliveries/${id}/edo/${matchId}/xml`, tok);
     expect(xml.statusCode).toBe(404);
+  });
+
+  // ─────────────────── «Материалы подрядчика» в 1С не уходят ───────────────────
+
+  it('«МП»: ② ставится и без получателя, в очереди нет; по номеру — без УПД', async () => {
+    const tok = await token();
+    const preview = await delivery('contractor_materials', { recipient: false });
+    await manualUpd(preview);
+    // Без ② — предпросмотр тем же правилом.
+    expect(await one(tok, preview)).toMatchObject({ contentHash: null, documents: [] });
+    const id = await delivery('contractor_materials', { recipient: false });
+    await manualUpd(id);
+    await verify(id);
+    expect(reasonOf(await queue(tok), id)).toBeNull();
+    const body = await one(tok, id);
+    expect(body).toMatchObject({
+      purpose: 'contractor_materials',
+      documents: [],
+      totals: { linesTotal: 0 },
+      dispatcher: { stale: false },
+    });
+    expect(body.contentHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('смешанная: в 1С только УПД с другим признаком, итоги — по ней', async () => {
+    const tok = await token();
+    const id = await delivery();
+    const keep = await manualUpd(id);
+    const drop = await manualUpd(id, '3');
+    await sql`UPDATE delivery_edo_matches SET own_purpose = true, purpose = 'contractor_materials' WHERE id = ${drop.matchId}`;
+    await verify(id);
+    expect(reasonOf(await queue(tok), id)).toBe('new');
+    const body = await one(tok, id);
+    expect(body.documents.map((d: { matchId: string }) => d.matchId)).toEqual([keep.matchId]);
+    expect(body.totals.linesTotal).toBe(1);
+  });
+
+  it('выгружена, потом «МП» и ② снова — changed без УПД; признак вернули — changed с УПД', async () => {
+    const tok = await token();
+    const id = await delivery();
+    await manualUpd(id);
+    await verify(id);
+    const first = (await one(tok, id)).contentHash as string;
+    await ack(tok, id, first);
+    await sql`UPDATE deliveries SET purpose = 'contractor_materials' WHERE id = ${id}`;
+    await verify(id);
+    expect(reasonOf(await queue(tok), id)).toBe('changed');
+    const empty = await one(tok, id);
+    expect(empty.documents).toEqual([]);
+    await ack(tok, id, empty.contentHash);
+    expect(reasonOf(await queue(tok), id)).toBeNull();
+    await sql`UPDATE deliveries SET purpose = 'tolling_act' WHERE id = ${id}`;
+    await verify(id);
+    expect(reasonOf(await queue(tok), id)).toBe('changed');
+    const back = await one(tok, id);
+    expect(back.documents).toHaveLength(1);
+    expect(back.contentHash).toBe(first);
+  });
+
+  it.each<[string, (first: string, matchId: string) => Promise<void>]>([
+    [
+      'общий признак приёмки',
+      async (first) => {
+        await sql`UPDATE deliveries SET purpose = 'contractor_materials' WHERE id = ${first}`;
+      },
+    ],
+    [
+      'свой признак у УПД',
+      async (_first, matchId) => {
+        await sql`UPDATE delivery_edo_matches SET own_purpose = true, purpose = 'contractor_materials' WHERE id = ${matchId}`;
+      },
+    ],
+    [
+      'свой признак у блока',
+      async (first, matchId) => {
+        const scanId = randomUUID();
+        docs.push(scanId);
+        await sql`INSERT INTO source_documents (id, kind, direction, status, origin, site_id, doc_number, doc_date)
+          VALUES (${scanId}, 'upd', 'inbound', 'parsed', 'manual_pdf', ${siteId}, '153', '2031-12-02')`;
+        await sql`INSERT INTO delivery_sources (delivery_id, source_document_id, own_purpose, purpose)
+          VALUES (${first}, ${scanId}, true, 'contractor_materials')`;
+        await sql`UPDATE delivery_edo_matches SET section_document_id = ${scanId} WHERE id = ${matchId}`;
+      },
+    ],
+  ])('общая УПД, у первой приёмки «МП» (%s) — строки у второй', async (_name, makeCm) => {
+    const tok = await token();
+    const first = await delivery();
+    const second = await delivery();
+    const { docId, matchId } = await manualUpd(first);
+    await sql`INSERT INTO delivery_edo_matches (delivery_id, source_document_id) VALUES (${second}, ${docId})`;
+    await makeCm(first, matchId);
+    await verify(first);
+    await verify(second);
+    expect((await one(tok, first)).documents).toEqual([]);
+    const b = await one(tok, second);
+    expect(b.documents[0].linesIn).toBeNull();
+    expect(b.documents[0].lines).toHaveLength(1);
+    const q = await queue(tok);
+    expect(reasonOf(q, first)).toBeNull();
+    expect(reasonOf(q, second)).toBe('new');
+  });
+
+  it('снимок ② до исключения (с УПД «МП») — устаревший: в очереди нет; повторная ② заменяет', async () => {
+    const tok = await token();
+    const id = await delivery('contractor_materials');
+    await manualUpd(id);
+    await verify(id);
+    // Так снимок выглядел до 04.12.2026: полное тело с УПД «МП» и его хеш.
+    const full = (await buildVerifiedBodies(db, [id])).get(id)!.body;
+    expect(full.documents).toHaveLength(1);
+    await sql`UPDATE delivery_dispatcher_verifications v
+                 SET snapshot = ${JSON.stringify(full)}::jsonb, snapshot_hash = ${snapshotHash(full)}
+                FROM deliveries d
+               WHERE d.id = ${id} AND v.id = d.dispatcher_verification_id`;
+    expect(reasonOf(await queue(tok), id)).toBeNull();
+    expect((await one(tok, id)).dispatcher.stale).toBe(true);
+    expect((await dispatcherState(db, id))!.stage2!.stale).toBe(true);
+    await verify(id);
+    expect((await dispatcherState(db, id))!.stage2!.stale).toBe(false);
+    expect((await one(tok, id)).documents).toEqual([]);
+    expect(reasonOf(await queue(tok), id)).toBeNull();
   });
 });

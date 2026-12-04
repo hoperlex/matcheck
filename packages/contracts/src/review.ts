@@ -123,6 +123,8 @@ export const DispatcherBlockerCodeSchema = z.enum([
   'no_legal_upd',
   'upd_not_ready',
   'no_purpose',
+  // У УПД, которая уходит в 1С, нет получателя — ни подрядчика, ни МОЛ.
+  'no_recipient',
 ]);
 export type DispatcherBlockerCode = z.infer<typeof DispatcherBlockerCodeSchema>;
 
