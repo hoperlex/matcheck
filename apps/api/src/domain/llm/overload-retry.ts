@@ -118,9 +118,16 @@ export async function llmFetchWithOverloadRetry(
     sleep?: (ms: number) => Promise<void>;
     random?: () => number;
     onRetry?: (info: { attempt: number; status: number | null; delayMs: number }) => void;
+    /**
+     * Какие статусы повторять. По умолчанию — `isOverloadStatus` (воркер).
+     * Сортировка строк повторяет ещё и прочие 5xx: её вызов — кнопка в окне,
+     * а не очередь воркера.
+     */
+    retryOnStatus?: (status: number) => boolean;
   } = {},
 ): Promise<Response> {
   const maxAttempts = opts.maxAttempts ?? OVERLOAD_MAX_ATTEMPTS;
+  const retryOnStatus = opts.retryOnStatus ?? isOverloadStatus;
   const sleep = opts.sleep ?? defaultSleep;
   const totalBudgetMs = opts.totalBudgetMs ?? OVERLOAD_TOTAL_BUDGET_MS;
   let spentMs = 0;
@@ -143,7 +150,7 @@ export async function llmFetchWithOverloadRetry(
       spentMs += delayMs;
       continue;
     }
-    if (!isOverloadStatus(res.status) || i >= maxAttempts) return res;
+    if (!retryOnStatus(res.status) || i >= maxAttempts) return res;
 
     const delayMs = overloadDelayMs({
       attempt: i,

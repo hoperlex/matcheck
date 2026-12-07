@@ -1,0 +1,11 @@
+{
+  "_source": "Форма ответа эмбеддингов OpenRouter (как у OpenAI; документация OpenRouter, рецепт RAG), векторы сокращены до 4 чисел, порядок data перемешан намеренно. НЕ записанный ответ: живых вызовов не было (решение владельца 07.12). Заменить записанным ответом из режима probe скрипта sorting-bench.ts.",
+  "object": "list",
+  "model": "google/gemini-embedding-001",
+  "data": [
+    { "object": "embedding", "index": 1, "embedding": [0.0, 1.0, 0.0, 0.0] },
+    { "object": "embedding", "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] },
+    { "object": "embedding", "index": 2, "embedding": [0.0, 0.0, 0.6, 0.8] }
+  ],
+  "usage": { "prompt_tokens": 21, "total_tokens": 21, "cost": 0.00000315 }
+}

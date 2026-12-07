@@ -1,0 +1,28 @@
+{
+  "_source": "Пример ответа из документации OpenRouter Decisions API (docs/guides/features/decisions, «Response example»), снят 07.12.2026. НЕ записанный ответ: живых вызовов не было (решение владельца 07.12). Заменить записанным ответом из режима probe скрипта sorting-bench.ts.",
+  "id": "gen-dec-1791209504-cXRBLHSCBmsjQX93jkWe",
+  "model": "typesafe/jev-1.14",
+  "provider": "TypeSafe",
+  "answers": {
+    "is_churn_risk": { "type": "noul", "noul": 0.0412, "confidence": 0.9588 },
+    "department": {
+      "type": "choice",
+      "choice": "billing",
+      "probabilities": { "billing": 0.9821, "technical_support": 0.0142, "sales": 0.0037 },
+      "confidence": 0.9821
+    },
+    "urgency": {
+      "type": "score",
+      "score": 1.84,
+      "probabilities": { "0": 0.01, "1": 0.14, "2": 0.85 },
+      "confidence": 0.85
+    },
+    "flagged_question": { "type": "refusal" }
+  },
+  "usage": {
+    "input_tokens": 128,
+    "output_tokens": 0,
+    "cost": 0.0000384,
+    "input_tokens_details": { "cached_tokens": 0 }
+  }
+}

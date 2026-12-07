@@ -41,4 +41,5 @@ export * from './api-keys.js';
 export * from './rd-extraction.js';
 export * from './sort-categories.js';
 export * from './sorting.js';
+export * from './sorting-classification.js';
 export * from './sso.js';
