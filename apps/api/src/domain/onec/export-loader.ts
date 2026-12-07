@@ -102,6 +102,7 @@ export async function loadDeliveryBundles(
     status_code: string;
     confirmed_at: string | null;
     arrived_at: string | null;
+    vehicle_plate: string | null;
     pending_deletion_at: string | null;
     site_code: string;
     site_name: string;
@@ -127,6 +128,7 @@ export async function loadDeliveryBundles(
              s.code as status_code,
              ${isoUtc('d.confirmed_by_mol_at')} as confirmed_at,
              ${isoUtc('d.arrived_at')} as arrived_at,
+             nullif(btrim(d.vehicle_plate), '') as vehicle_plate,
              ${isoUtc('d.pending_deletion_at')} as pending_deletion_at,
              st.code as site_code,
              st.name as site_name,
@@ -448,6 +450,7 @@ export async function loadDeliveryBundles(
       statusCode: h.status_code,
       confirmedAt: h.confirmed_at,
       arrivedAt: h.arrived_at,
+      vehiclePlate: h.vehicle_plate,
       pendingDeletionAt: h.pending_deletion_at,
       siteCode: h.site_code,
       siteName: h.site_name,

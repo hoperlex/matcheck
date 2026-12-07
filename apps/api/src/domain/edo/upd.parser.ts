@@ -138,11 +138,22 @@ const ItemSchema = z.object({
   sumExVat: z.number().nullable(),
   vatRate: z.number().nullable(),
   vatSum: z.number().nullable(),
+  /**
+   * В НалСт написано «без НДС». Ставка при этом null (числа нет), и без флага
+   * «без НДС» неотличим от нераспознанной ставки. Только у разбора XML; поле
+   * есть лишь при true.
+   */
+  vatExempt: z.literal(true).optional(),
   lineNo: z.number(),
   kind: z.number().int().min(1).max(5).nullable(),
   productCode: z.string().nullable(),
 });
 export type UpdItem = z.infer<typeof ItemSchema>;
+
+/** НалСт «без НДС» (формат допускает регистр и пробелы как угодно). */
+function isVatExempt(rate: string | undefined): boolean {
+  return rate !== undefined && /^\s*без\s*ндс\s*$/i.test(rate);
+}
 
 export const UpdParsedSchema = z.object({
   docNumber: z.string(),
@@ -435,6 +446,7 @@ export function parseUpdXml(xml: string): UpdParsed {
       sum: withVat(num(attr(item, '@_СтТовУчНал', '@_СтоимТовУчНал')), exVat, vatSum),
       sumExVat: exVat,
       vatRate: num(attr(item, '@_НалСт')),
+      ...(isVatExempt(attr(item, '@_НалСт')) ? { vatExempt: true as const } : {}),
       vatSum,
       lineNo: Number(attr(item, '@_НомСтр') ?? idx + 1),
       kind: itemKind(attr(extra, '@_ПрТовРаб')),

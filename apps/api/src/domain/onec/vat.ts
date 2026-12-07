@@ -14,7 +14,12 @@
  */
 import { abs, cmp, mul, parseDec, shift, sub, ZERO, type Dec } from './money.js';
 
-export type VatRateKind = 'percent' | 'zero_or_exempt' | 'unknown';
+/**
+ * `exempt` — «Без НДС», прямо написанное в XML ЭДО (строки версии 3 из XML,
+ * verified-body.ts). vatRateKind() его не возвращает: по одному числу ставки
+ * «без НДС» не узнать.
+ */
+export type VatRateKind = 'percent' | 'zero_or_exempt' | 'exempt' | 'unknown';
 
 export function vatRateKind(rate: string | null): VatRateKind {
   const d = parseDec(rate);

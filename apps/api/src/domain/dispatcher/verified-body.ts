@@ -46,7 +46,7 @@ import {
 import { canonicalJson } from '../onec/content-hash.js';
 import { parseExportSince } from '../onec/queue.js';
 import { add, format, mul, parseDec, round, shift, sub, type Dec } from '../onec/money.js';
-import { vatMismatch, vatRateKind } from '../onec/vat.js';
+import { vatMismatch, vatRateKind, type VatRateKind } from '../onec/vat.js';
 import type { LinkedEdoItemsResult } from '../edo/linked-edo-items.js';
 
 /** Версия тела, которое хранит снимок проверки. */
@@ -62,6 +62,8 @@ export type UpdRow = {
   price: string | null;
   sumExVat: string | null;
   vatRate: string | null;
+  /** «Без НДС» прямо в XML ЭДО (vatRate при этом null). */
+  vatExempt?: boolean;
   vatSum: string | null;
   /** С НДС. */
   sum: string | null;
@@ -116,24 +118,29 @@ function fmt2(d: Dec | null): string | null {
 
 /**
  * Строка 1С из строки УПД. Суммы — из документа; нет суммы без НДС — «с НДС
- * минус НДС», нет и её — количество × цена. Ставка 0 / без НДС — НДС ноль.
+ * минус НДС», нет и её — количество × цена. Ставка 0 / без НДС — НДС ноль,
+ * цена с НДС = цене. «Без НДС» из XML — свой вид ставки `exempt`.
  */
 export function buildUpdLine(row: UpdRow): OnecLine {
   const qty = parseDec(row.qty);
   const price = parseDec(row.price);
   const rate = parseDec(row.vatRate);
-  const kind = vatRateKind(row.vatRate);
+  const kind: VatRateKind = row.vatExempt ? 'exempt' : vatRateKind(row.vatRate);
+  const noVat = kind === 'zero_or_exempt' || kind === 'exempt';
   const docVat = parseDec(row.vatSum);
   const docSum = parseDec(row.sum);
   const docExVat = parseDec(row.sumExVat);
   const sumExVat: Dec | null =
     docExVat ?? (docSum && docVat ? sub(docSum, docVat) : qty && price ? round(mul(qty, price), 2) : null);
-  const vatSum: Dec | null = docVat ?? (kind === 'zero_or_exempt' ? { v: 0n, s: 2 } : null);
+  const vatSum: Dec | null = docVat ?? (noVat ? { v: 0n, s: 2 } : null);
   const sumWithVat: Dec | null = docSum ?? (sumExVat && vatSum ? add(sumExVat, vatSum) : null);
-  const priceWithVat =
-    price && rate && kind !== 'unknown'
-      ? round(shift(mul(price, add({ v: 100n, s: 0 }, rate)), 2), 4)
-      : null;
+  const priceWithVat = !price
+    ? null
+    : noVat
+      ? round(price, 4)
+      : kind === 'percent' && rate
+        ? round(shift(mul(price, add({ v: 100n, s: 0 }, rate)), 2), 4)
+        : null;
   const warnings: OnecLineWarning[] = [];
   if (!qty) warnings.push('no_qty');
   if (!price) warnings.push('no_price');
@@ -166,7 +173,8 @@ export function buildUpdLine(row: UpdRow): OnecLine {
   };
 }
 
-function rowsFromExport(result: LinkedEdoItemsResult): UpdRow[] {
+/** Строки XML реестра → строки УПД для 1С. Экспорт — для сквозного теста. */
+export function rowsFromExport(result: LinkedEdoItemsResult): UpdRow[] {
   return result.items.map((item, index) => ({
     lineNo: item.lineNo ?? index + 1,
     name: item.nameRaw,
@@ -176,6 +184,7 @@ function rowsFromExport(result: LinkedEdoItemsResult): UpdRow[] {
     price: decString(item.price),
     sumExVat: decString(item.sumExVat),
     vatRate: decString(item.vatRate),
+    vatExempt: item.vatExempt === true,
     vatSum: decString(item.vatSum),
     sum: decString(item.sum),
     itemKind: item.itemKind,
@@ -448,6 +457,7 @@ async function buildOne(
     status: header.statusCode,
     confirmedAt: header.confirmedAt,
     arrivedAt: header.arrivedAt,
+    vehiclePlate: header.vehiclePlate,
     site: { code: header.siteCode, name: header.siteName, fotSiteId: header.fotSiteId },
     purpose: header.purpose,
     purposeLabel: purposeLabel(header.purpose),
@@ -516,6 +526,9 @@ function core(body: OnecVerifiedBody, withExportLines: boolean) {
     status: body.status,
     confirmedAt: body.confirmedAt,
     arrivedAt: body.arrivedAt,
+    // Снимки ② до 07.12 поля не имеют: undefined canonicalJson пропускает, их
+    // хеш прежний, а отпечаток живого тела с номером другой — ② устаревает.
+    vehiclePlate: body.vehiclePlate,
     site: { code: body.site.code, fotSiteId: body.site.fotSiteId },
     purpose: body.purpose,
     supplier: body.supplier ? { inn: body.supplier.inn, kpp: body.supplier.kpp } : null,

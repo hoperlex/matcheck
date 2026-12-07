@@ -104,7 +104,12 @@ export const OnecLineSchema = z.object({
   /** Только при ставке в строке; 4 знака. */
   priceWithVat: MoneyString.nullable(),
   vatRate: z.string().nullable(),
-  vatRateKind: z.enum(['percent', 'zero_or_exempt', 'unknown']),
+  /**
+   * percent — ставка известна; zero_or_exempt — ставка 0 («0 %» или «Без НДС»,
+   * если источник их не различает); exempt — «Без НДС» прямо в XML ЭДО (только
+   * версия 3); unknown — ставки нет.
+   */
+  vatRateKind: z.enum(['percent', 'zero_or_exempt', 'exempt', 'unknown']),
   sumExVat: MoneyString.nullable(),
   vatSum: MoneyString.nullable(),
   sumWithVat: MoneyString.nullable(),
@@ -261,6 +266,8 @@ export const OnecVerifiedBodySchema = z.object({
   status: z.string(),
   confirmedAt: z.string().nullable(),
   arrivedAt: z.string().nullable(),
+  /** Госномер машины из приёмки как ввели (без пробелов по краям); null — не указан. */
+  vehiclePlate: z.string().nullable(),
   site: z.object({ code: z.string(), name: z.string(), fotSiteId: z.number().int().nullable() }),
   purpose: z.string().nullable(),
   purposeLabel: z.string().nullable(),

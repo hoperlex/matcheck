@@ -12,12 +12,15 @@ import {
   buildUpdLine,
   decString,
   onecBody,
+  rowsFromExport,
   snapshotHash,
   verificationFingerprint,
   type UpdRow,
   type VerifiedBodyResult,
 } from '../src/domain/dispatcher/verified-body.js';
 import { dispatcherBlockers, type DispatcherHeader } from '../src/domain/dispatcher/stages.js';
+import { fromParsed } from '../src/domain/edo/linked-edo-items.js';
+import { parseUpdXml } from '../src/domain/edo/upd.parser.js';
 
 const row: UpdRow = {
   lineNo: 1,
@@ -72,6 +75,7 @@ const body = (over: Partial<OnecVerifiedBody> = {}): OnecVerifiedBody => ({
   status: 'confirmed_mol',
   confirmedAt: '2026-12-02T10:00:00.000000Z',
   arrivedAt: '2026-12-02T08:00:00.000000Z',
+  vehiclePlate: 'А123ВС777',
   site: { code: 'ИНДЖ', name: 'ЖК ИНДЖОЙ', fotSiteId: 7 },
   purpose: 'tolling_act',
   purposeLabel: 'Давальческий акт',
@@ -115,6 +119,73 @@ describe('строка УПД для 1С', () => {
     );
   });
 
+  it('цена с НДС: 20 % — цена × 1,2; «0 %» и «без НДС» из XML — равна цене, НДС ноль', () => {
+    expect(buildUpdLine(row).priceWithVat).toBe('7200.0000');
+    const zero = buildUpdLine({ ...row, vatRate: '0', vatSum: null, sum: '75000' });
+    expect(zero).toMatchObject({ vatRateKind: 'zero_or_exempt', vatRate: '0', vatSum: '0.00', priceWithVat: '6000.0000' });
+    const exempt = buildUpdLine({ ...row, vatRate: null, vatExempt: true, vatSum: '0', sum: '75000' });
+    expect(exempt).toMatchObject({
+      vatRateKind: 'exempt',
+      vatRate: null,
+      vatSum: '0.00',
+      sumWithVat: '75000.00',
+      priceWithVat: '6000.0000',
+      warnings: [],
+    });
+    // В XML «без НДС» и старая форма без суммы налога — НДС всё равно ноль.
+    expect(buildUpdLine({ ...row, vatRate: null, vatExempt: true, vatSum: null, sum: '75000' }).vatSum).toBe('0.00');
+    // Ставки нет и «без НДС» не написано — неизвестно, цены с НДС нет.
+    expect(buildUpdLine({ ...row, vatRate: null })).toMatchObject({ vatRateKind: 'unknown', priceWithVat: null });
+  });
+
+  it('сквозь XML ЭДО: материал, единица, количество, цены, ставка, НДС и суммы строки', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<Файл ИдФайл="ON_NSCHFDOPPR_T">
+  <Документ КНД="1115131" Функция="СЧФДОП">
+    <СвСчФакт НомерСчФ="УТ-1" ДатаСчФ="01.12.2026">
+      <СвПрод><ИдСв><СвЮЛУч НаимОрг="ООО «Поставщик»" ИННЮЛ="7716965027" КПП="771601001"/></ИдСв></СвПрод>
+      <СвПокуп><ИдСв><СвЮЛУч НаимОрг="ООО «СУ-10»" ИННЮЛ="7736030001" КПП="773601001"/></ИдСв></СвПокуп>
+    </СвСчФакт>
+    <ТаблСчФакт>
+      <СведТов НомСтр="1" НаимТов="Блок газобетонный D500" ОКЕИ_Тов="796" НаимЕдИзм="шт"
+               КолТов="10" ЦенаТов="150" СтТовБезНДС="1500" НалСт="20%" СтТовУчНал="1800">
+        <СумНал><СумНал>300</СумНал></СумНал>
+      </СведТов>
+      <СведТов НомСтр="2" НаимТов="Доставка" ОКЕИ_Тов="796" НаимЕдИзм="шт"
+               КолТов="1" ЦенаТов="500" СтТовБезНДС="500" НалСт="без НДС" СтТовУчНал="500">
+        <СумНал><БезНДС>без НДС</БезНДС></СумНал>
+      </СведТов>
+      <ВсегоОпл СтТовБезНДСВсего="2000" СтТовУчНалВсего="2300">
+        <СумНалВсего><СумНал>300</СумНал></СумНалВсего>
+      </ВсегоОпл>
+    </ТаблСчФакт>
+  </Документ>
+</Файл>`;
+    const lines = rowsFromExport(fromParsed(parseUpdXml(Buffer.from(xml)))).map(buildUpdLine);
+    expect(lines[0]).toMatchObject({
+      name: 'Блок газобетонный D500',
+      unit: 'шт',
+      okei: '796',
+      qty: '10',
+      price: '150',
+      priceWithVat: '180.0000',
+      vatRate: '20',
+      vatRateKind: 'percent',
+      vatSum: '300.00',
+      sumExVat: '1500.00',
+      sumWithVat: '1800.00',
+      warnings: [],
+    });
+    expect(lines[1]).toMatchObject({
+      vatRate: null,
+      vatRateKind: 'exempt',
+      vatSum: '0.00',
+      priceWithVat: '500.0000',
+      sumWithVat: '500.00',
+      warnings: [],
+    });
+  });
+
   it('число из XML — в строку без арифметики и без экспоненты', () => {
     expect(decString(25593.86)).toBe('25593.86');
     expect(decString(0.125)).toBe('0.125');
@@ -142,6 +213,8 @@ describe('отпечаток и хеш снимка', () => {
     ['строка ручной УПД (повторное распознавание)', body({ documents: [doc({ lines: [line({ qty: '13' })] })] })],
     ['владелец строк общей УПД', body({ documents: [doc({ linesIn: { id: 'd0', displayId: 1 }, lines: [] })] })],
     ['статус', body({ status: 'filled' })],
+    ['номер машины', body({ vehiclePlate: 'В456ОР799' })],
+    ['номер машины стёрли', body({ vehiclePlate: null })],
   ])('меняется: %s', (_name, changed) => {
     expect(verificationFingerprint(changed)).not.toBe(f0);
     expect(snapshotHash(changed)).not.toBe(snapshotHash(base));
@@ -156,6 +229,13 @@ describe('отпечаток и хеш снимка', () => {
     ['порядок не задан — тот же набор', body({ documents: [...base.documents] })],
   ])('не меняется: %s', (_name, same) => {
     expect(verificationFingerprint(same)).toBe(f0);
+  });
+
+  it('снимок ② до номера машины (поля нет): хеш прежний, а отпечаток живого тела другой — ② устаревает', () => {
+    const { vehiclePlate: _plate, ...rest } = body({ vehiclePlate: null });
+    const old = rest as OnecVerifiedBody;
+    expect(snapshotHash(old)).toBe(snapshotHash({ ...old, vehiclePlate: undefined } as unknown as OnecVerifiedBody));
+    expect(verificationFingerprint(body({ vehiclePlate: null }))).not.toBe(verificationFingerprint(old));
   });
 
   it('строки УПД реестра: в отпечатке нет (их задаёт sha256 файла), в хеше снимка — есть', () => {

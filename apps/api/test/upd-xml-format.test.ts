@@ -101,6 +101,21 @@ describe('актуальный формат ФНС', () => {
 
   it('ставка «20%» становится числом', () => {
     expect(parsed.items[0]?.vatRate).toBe(20);
+    expect(parsed.items[0]?.vatExempt).toBeUndefined();
+  });
+
+  it('«без НДС»: ставки-числа нет, НДС ноль, флаг vatExempt; «0%» — ставка 0 без флага', () => {
+    const exempt = parseUpdXml(
+      Buffer.from(
+        UTD_MODERN.replace(
+          'НалСт="20%" СтТовУчНал="192000">\n        <СумНал><СумНал>32000</СумНал></СумНал>',
+          'НалСт="без НДС" СтТовУчНал="160000">\n        <СумНал><БезНДС>без НДС</БезНДС></СумНал>',
+        ).replace('НалСт="20%" СтТовУчНал="69600"', 'НалСт="0%" СтТовУчНал="58000"'),
+      ),
+    );
+    expect(exempt.items[0]).toMatchObject({ vatRate: null, vatSum: 0, vatExempt: true, sum: 160000 });
+    expect(exempt.items[1]?.vatRate).toBe(0);
+    expect(exempt.items[1]?.vatExempt).toBeUndefined();
   });
 
   it('в единице измерения наименование, а не код ОКЕИ', () => {

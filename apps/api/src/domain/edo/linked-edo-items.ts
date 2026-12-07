@@ -47,6 +47,8 @@ export type LinkedEdoItem = {
   price: number | null;
   sumExVat: number | null;
   vatRate: number | null;
+  /** В XML ставка «без НДС» (vatRate при этом null). Есть только при true. */
+  vatExempt?: true;
   vatSum: number | null;
   /** Стоимость строки с НДС. */
   sum: number | null;
@@ -75,7 +77,8 @@ const failed = (
   reasons: string[] = [],
 ): LinkedEdoItemsResult => ({ state, totals: null, reasons, items: [] });
 
-function fromParsed(parsed: UpdParsed): LinkedEdoItemsResult {
+/** Разбор XML → строки реестра. Экспорт — для сквозного теста строк 1С. */
+export function fromParsed(parsed: UpdParsed): LinkedEdoItemsResult {
   const reasons = assessUpdItems(parsed);
   return {
     state: reasons.length ? 'incomplete' : 'ready',
@@ -91,6 +94,7 @@ function fromParsed(parsed: UpdParsed): LinkedEdoItemsResult {
       price: item.price,
       sumExVat: item.sumExVat,
       vatRate: item.vatRate,
+      ...(item.vatExempt ? { vatExempt: true as const } : {}),
       vatSum: item.vatSum,
       sum: item.sum,
       itemKind: item.kind,

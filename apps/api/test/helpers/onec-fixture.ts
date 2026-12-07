@@ -37,6 +37,7 @@ export function fullBundle(): RawBundle {
       statusCode: 'confirmed_mol',
       confirmedAt: '2026-11-11T08:00:00.000000Z',
       arrivedAt: '2026-11-11T07:00:00.000000Z',
+      vehiclePlate: 'А123ВС777',
       pendingDeletionAt: '2026-11-12T07:00:00.000000Z',
       siteCode: 'ЗИЛ33',
       siteName: 'ЗИЛ, корпус 33',

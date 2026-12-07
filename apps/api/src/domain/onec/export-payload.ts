@@ -34,6 +34,8 @@ export type RawHeader = {
   statusCode: string;
   confirmedAt: string | null;
   arrivedAt: string | null;
+  /** Госномер машины (обрезан, пустой → null). Только в теле версии 3. */
+  vehiclePlate: string | null;
   pendingDeletionAt: string | null;
   siteCode: string;
   siteName: string;

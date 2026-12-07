@@ -268,6 +268,30 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     expect(reasonOf(await queue(tok), id)).toBeNull();
   });
 
+  it('номер машины: в теле без пробелов по краям, пустой — null; правка после ② — ② устаревает, повторная — changed', async () => {
+    const tok = await token();
+    const id = await delivery();
+    await sql`UPDATE deliveries SET vehicle_plate = '  А123ВС777 ' WHERE id = ${id}`;
+    await manualUpd(id);
+    await verify(id);
+    const body = await one(tok, id);
+    expect(body.vehiclePlate).toBe('А123ВС777');
+    await ack(tok, id, body.contentHash);
+    await sql`UPDATE deliveries SET vehicle_plate = 'В456ОР799' WHERE id = ${id}`;
+    expect((await one(tok, id)).dispatcher.stale).toBe(true);
+    expect(reasonOf(await queue(tok), id)).toBeNull();
+    await verify(id);
+    expect(reasonOf(await queue(tok), id)).toBe('changed');
+    const again = await one(tok, id);
+    expect(again.vehiclePlate).toBe('В456ОР799');
+    expect(again.contentHash).not.toBe(body.contentHash);
+
+    const blank = await delivery();
+    await sql`UPDATE deliveries SET vehicle_plate = '   ' WHERE id = ${blank}`;
+    await manualUpd(blank);
+    expect((await one(tok, blank)).vehiclePlate).toBeNull();
+  });
+
   it('② снята до ack — из очереди уходит; удаление после ack — deleted без ②', async () => {
     const tok = await token();
     const id = await delivery();
