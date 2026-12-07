@@ -95,7 +95,12 @@ type RawOwnRecipient = Pick<RawLink, 'ownRecipient' | 'contractor' | 'mol' | 'ow
  * у свободной связи (без блока документа) — у связи в блоке они пустые (CHECK).
  */
 export type RawEdo = Omit<OnecEdo, 'xmlPath'> &
-  RawOwnRecipient & { sectionDocumentId: string | null; contract: OnecContract | null };
+  RawOwnRecipient & {
+    sectionDocumentId: string | null;
+    contract: OnecContract | null;
+    /** Название поставщика (реестр ЭДО, иначе справочник). Только тело версии 3. */
+    supplierName: string | null;
+  };
 
 export type RawBundle = {
   header: RawHeader;
@@ -327,6 +332,9 @@ export function buildDeliveryBody(bundle: RawBundle, snapshotAt: string): OnecDe
       ownPurpose,
       purpose: ownPurposeValue,
       contract: ownContract,
+      // В теле версии 2 названия поставщика у edo[] нет: поле не должно попасть
+      // в ответ и в хеш (иначе все v2 стали бы changed).
+      supplierName: _supplierName,
       ...rest
     } = raw;
     const edo: OnecEdo = {

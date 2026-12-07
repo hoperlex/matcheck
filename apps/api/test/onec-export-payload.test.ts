@@ -89,6 +89,10 @@ describe('buildTotals', () => {
 describe('buildDeliveryBody', () => {
   const body = buildDeliveryBody(fullBundle(), '2026-11-11T10:00:00.000000Z');
 
+  it('название поставщика УПД (только версия 3) в тело версии 2 не попадает', () => {
+    expect(JSON.stringify(body)).not.toContain('supplierName');
+  });
+
   it('группа на документ, пустой документ не пропадает, строки без документа — nodoc', () => {
     expect(body.groups.map((g) => g.groupKey)).toEqual([
       `doc:${DOC_LINKED}`,

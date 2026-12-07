@@ -50,6 +50,23 @@ export function shift(a: Dec, n: number): Dec {
   return { v: a.v, s: a.s + n };
 }
 
+/**
+ * a / b, округлённое до s знаков half-up от нуля (как round ниже). Деление на
+ * ноль — null: «неизвестно», а не ноль и не исключение.
+ */
+export function divRound(a: Dec, b: Dec, s: number): Dec | null {
+  if (b.v === 0n) return null;
+  // a/b × 10^s = a.v × 10^(b.s + s) / (b.v × 10^a.s) — всё в целых.
+  const num = a.v * pow10(b.s + s);
+  const den = b.v * pow10(a.s);
+  const neg = num < 0n !== den < 0n;
+  const n = num < 0n ? -num : num;
+  const d = den < 0n ? -den : den;
+  let q = n / d;
+  if ((n % d) * 2n >= d) q += 1n;
+  return { v: neg ? -q : q, s };
+}
+
 /** Округление до s знаков, half-up от нуля (как ROUND(numeric, s) в Postgres). */
 export function round(a: Dec, s: number): Dec {
   if (a.s <= s) return rescaleUp(a, s);

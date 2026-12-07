@@ -328,6 +328,7 @@ export async function loadDeliveryBundles(
     date: string | null;
     correction_number: string | null;
     supplier_inn: string | null;
+    supplier_name: string | null;
     total_sum: string | null;
     vat_sum: string | null;
     sha256: string | null;
@@ -365,6 +366,9 @@ export async function loadDeliveryBundles(
              COALESCE(to_char(x.document_date, 'YYYY-MM-DD'), to_char(isd.doc_date, 'YYYY-MM-DD')) as date,
              x.correction_number,
              COALESCE(NULLIF(BTRIM(x.supplier_inn), ''), NULLIF(BTRIM(isd.supplier_inn_raw), '')) as supplier_inn,
+             -- Название — как в реестре ЭДО; у УПД без реестра — из справочника.
+             COALESCE(NULLIF(BTRIM(x.supplier_name), ''), NULLIF(BTRIM(isdir.name), ''),
+                      NULLIF(BTRIM(iscp.name), '')) as supplier_name,
              COALESCE(x.total_sum, isd.total_sum)::text as total_sum,
              COALESCE(x.vat_sum, isd.vat_sum)::text as vat_sum,
              x.content_sha256 as sha256,
@@ -388,6 +392,8 @@ export async function loadDeliveryBundles(
         left join edo_export_documents x on x.id = m.export_document_id
         left join edo_accounts a on a.id = x.edo_account_id
         left join source_documents isd on isd.id = m.source_document_id
+        left join suppliers isdir on isdir.id = isd.supplier_directory_id
+        left join counterparties iscp on iscp.id = isd.supplier_id
         left join lateral (
           select sda.s3_key, sda.size_bytes
             from source_document_attachments sda
@@ -514,6 +520,7 @@ export async function loadDeliveryBundles(
       date: e.date,
       correctionNumber: e.correction_number,
       supplierInn: e.supplier_inn,
+      supplierName: e.supplier_name,
       totalSum: e.total_sum,
       vatSum: e.vat_sum,
       sha256: e.sha256,

@@ -45,7 +45,7 @@ import {
 } from '../onec/export-payload.js';
 import { canonicalJson } from '../onec/content-hash.js';
 import { parseExportSince } from '../onec/queue.js';
-import { add, format, mul, parseDec, round, shift, sub, type Dec } from '../onec/money.js';
+import { add, divRound, format, isZero, mul, parseDec, round, shift, sub, type Dec } from '../onec/money.js';
 import { vatMismatch, vatRateKind, type VatRateKind } from '../onec/vat.js';
 import type { LinkedEdoItemsResult } from '../edo/linked-edo-items.js';
 
@@ -134,13 +134,6 @@ export function buildUpdLine(row: UpdRow): OnecLine {
     docExVat ?? (docSum && docVat ? sub(docSum, docVat) : qty && price ? round(mul(qty, price), 2) : null);
   const vatSum: Dec | null = docVat ?? (noVat ? { v: 0n, s: 2 } : null);
   const sumWithVat: Dec | null = docSum ?? (sumExVat && vatSum ? add(sumExVat, vatSum) : null);
-  const priceWithVat = !price
-    ? null
-    : noVat
-      ? round(price, 4)
-      : kind === 'percent' && rate
-        ? round(shift(mul(price, add({ v: 100n, s: 0 }, rate)), 2), 4)
-        : null;
   const warnings: OnecLineWarning[] = [];
   if (!qty) warnings.push('no_qty');
   if (!price) warnings.push('no_price');
@@ -160,7 +153,13 @@ export function buildUpdLine(row: UpdRow): OnecLine {
     qtyPlanned: row.qty,
     qtyActual: null,
     price: row.price,
-    priceWithVat: priceWithVat ? format(priceWithVat, 4) : null,
+    priceWithVat: priceWithVatOf({
+      qty: qty ? row.qty : null,
+      price: row.price,
+      vatRate: row.vatRate,
+      vatRateKind: kind,
+      sumWithVat: fmt2(sumWithVat),
+    }),
     vatRate: row.vatRate,
     vatRateKind: kind,
     sumExVat: fmt2(sumExVat),
@@ -171,6 +170,32 @@ export function buildUpdLine(row: UpdRow): OnecLine {
     serialNumber: null,
     warnings,
   };
+}
+
+/**
+ * Цена с НДС для 1С, 4 знака. Сумма с НДС / количество — так она сходится с
+ * документом: 40600 / 7 = 5800.0000, тогда как «цена без НДС × 1,22» от
+ * округлённой в УПД цены 4754.1 даёт 5800.0020. Нет суммы или количества
+ * (или количество 0) — от цены: «0 %» и «Без НДС» — сама цена, процент —
+ * цена × (100 + ставка) / 100; иначе null.
+ */
+export function priceWithVatOf(
+  line: Pick<OnecLine, 'qty' | 'price' | 'vatRate' | 'vatRateKind' | 'sumWithVat'>,
+): string | null {
+  const qty = parseDec(line.qty);
+  const sum = parseDec(line.sumWithVat);
+  if (qty && sum && !isZero(qty)) {
+    const fromSum = divRound(sum, qty, 4);
+    if (fromSum) return format(fromSum, 4);
+  }
+  const price = parseDec(line.price);
+  if (!price) return null;
+  if (line.vatRateKind === 'zero_or_exempt' || line.vatRateKind === 'exempt') return format(round(price, 4), 4);
+  const rate = parseDec(line.vatRate);
+  if (line.vatRateKind === 'percent' && rate) {
+    return format(round(shift(mul(price, add({ v: 100n, s: 0 }, rate)), 2), 4), 4);
+  }
+  return null;
 }
 
 /** Строки XML реестра → строки УПД для 1С. Экспорт — для сквозного теста. */
@@ -422,7 +447,7 @@ async function buildOne(
       number: edo.number,
       date: edo.date,
       correctionNumber: edo.correctionNumber,
-      supplier: { inn: edo.supplierInn, kpp: null, name: null },
+      supplier: { inn: edo.supplierInn, kpp: null, name: edo.supplierName },
       printedTotals: { totalSum: edo.totalSum, vatSum: edo.vatSum },
       sectionDocumentId: section,
       recipient,
@@ -477,15 +502,39 @@ function bodyTotals(documents: readonly OnecUpdDocument[]) {
 
 /**
  * То, что из проверенного тела уходит в 1С: без УПД с признаком из
- * ONEC_EXCLUDED_PURPOSES, итоги — по оставшимся. Снимок ② и его хеш — от
- * этого тела; проверка диспетчера (причины, отпечаток) — по полному: правка
- * исключённой УПД тоже делает ② устаревшей. Без исключённых УПД тело
- * возвращается как есть.
+ * ONEC_EXCLUDED_PURPOSES, итоги — по оставшимся, и в виде forOnec. Снимок ② и
+ * его хеш — от этого тела; проверка диспетчера (причины, отпечаток) — по
+ * полному: правка исключённой УПД тоже делает ② устаревшей.
  */
 export function onecBody(body: OnecVerifiedBody): OnecVerifiedBody {
   const documents = body.documents.filter((d) => !isOnecExcludedPurpose(d.purpose));
-  if (documents.length === body.documents.length) return body;
-  return { ...body, documents, totals: bodyTotals(documents) };
+  const kept = documents.length === body.documents.length ? body : { ...body, documents, totals: bodyTotals(documents) };
+  return forOnec(kept);
+}
+
+function withoutMolName(r: OnecRecipient): OnecRecipient {
+  return r.kind === 'mol' && r.name !== null ? { ...r, name: null } : r;
+}
+
+/**
+ * Вид тела для 1С; хеш снимка и отпечаток не меняет (в core() нет ни имени
+ * получателя, ни priceWithVat). Поэтому применяется и к новым снимкам
+ * (onecBody), и к уже сохранённым — при выдаче (onec/v3.ts):
+ *  - у получателя-МОЛ имя не передаётся, только molId (решение владельца
+ *    07.12.2026: сотрудник 1С не нужен);
+ *  - цена с НДС — по priceWithVatOf (в снимках до 07.12 — «цена × ставка»).
+ * Повторный вызов ничего не меняет.
+ */
+export function forOnec(body: OnecVerifiedBody): OnecVerifiedBody {
+  return {
+    ...body,
+    recipient: withoutMolName(body.recipient),
+    documents: body.documents.map((d) => ({
+      ...d,
+      recipient: withoutMolName(d.recipient),
+      lines: d.lines.map((l) => ({ ...l, priceWithVat: priceWithVatOf(l) })),
+    })),
+  };
 }
 
 // ─────────────────────────── Отпечаток и хеш ─────────────────────────────

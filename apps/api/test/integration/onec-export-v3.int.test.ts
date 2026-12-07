@@ -55,6 +55,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
   const userId = randomUUID();
   const accountId = randomUUID();
   const molId = randomUUID();
+  const supplierCpId = randomUUID();
   let confirmedStatus = '';
   const created: string[] = [];
   const docs: string[] = [];
@@ -85,6 +86,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await sql`INSERT INTO sites (id, code, name) VALUES (${siteId}, ${`V3${RUN.slice(0, 6)}`}, 'Объект 1С v3')`;
     await sql`INSERT INTO users (id, email, password_hash, role) VALUES (${userId}, ${`onec3-${RUN}@t.local`}, 'x', 'monitor')`;
     await sql`INSERT INTO responsible_persons (id, full_name) VALUES (${molId}, 'МОЛ 1С v3')`;
+    await sql`INSERT INTO counterparties (id, inn, name) VALUES (${supplierCpId}, '7716965027', 'ООО «Газобетон»')`;
     await sql`INSERT INTO service_accounts (id, client_id, name, secret_hash, scopes)
               VALUES (${accountId}, ${CLIENT_ID}, '1С v3', ${hashClientSecret(SECRET)},
                       string_to_array('onec.deliveries:read,onec.deliveries:ack', ','))`;
@@ -116,6 +118,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await sql`DELETE FROM responsible_persons WHERE id = ${molId}`;
     await sql`DELETE FROM entity_deletions WHERE entity_id = ANY(${created})`;
     await sql`DELETE FROM source_documents WHERE id = ANY(${docs})`;
+    await sql`DELETE FROM counterparties WHERE id = ${supplierCpId}`;
     await sql`DELETE FROM users WHERE id = ${userId}`;
     await sql`DELETE FROM sites WHERE id = ${siteId}`;
     await sql.end({ timeout: 5 });
@@ -290,6 +293,34 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await sql`UPDATE deliveries SET vehicle_plate = '   ' WHERE id = ${blank}`;
     await manualUpd(blank);
     expect((await one(tok, blank)).vehiclePlate).toBeNull();
+  });
+
+  it('для 1С: у МОЛ без ФИО (и в старом снимке), цена с НДС из суммы, название поставщика УПД', async () => {
+    const tok = await token();
+    const id = await delivery();
+    const { docId } = await manualUpd(id);
+    await sql`UPDATE source_documents SET supplier_id = ${supplierCpId} WHERE id = ${docId}`;
+    await verify(id);
+    const body = await one(tok, id);
+    expect(body.recipient).toMatchObject({ kind: 'mol', molId, name: null });
+    expect(body.documents[0].recipient).toMatchObject({ kind: 'mol', molId, name: null });
+    expect(body.documents[0].supplier).toEqual({ inn: '7716965027', kpp: null, name: 'ООО «Газобетон»' });
+    // 90000 / 12.5 — из суммы с НДС.
+    expect(body.documents[0].lines[0].priceWithVat).toBe('7200.0000');
+    expect(JSON.stringify(body)).not.toContain('МОЛ 1С v3');
+
+    // Снимок до 07.12: ФИО МОЛ и цена «по ставке». 1С получает его в новом виде,
+    // хеш тот же, ② не устаревает, в очереди — как была.
+    await sql`UPDATE delivery_dispatcher_verifications
+         SET snapshot = jsonb_set(jsonb_set(snapshot, '{recipient,name}', '"Иванов Иван Иванович"'),
+                                  '{documents,0,lines,0,priceWithVat}', '"7200.0020"')
+       WHERE id = (SELECT dispatcher_verification_id FROM deliveries WHERE id = ${id})`;
+    const again = await one(tok, id);
+    expect(again.recipient.name).toBeNull();
+    expect(again.documents[0].lines[0].priceWithVat).toBe('7200.0000');
+    expect(again.contentHash).toBe(body.contentHash);
+    expect(again.dispatcher.stale).toBe(false);
+    expect(reasonOf(await queue(tok), id)).toBe('new');
   });
 
   it('② снята до ack — из очереди уходит; удаление после ack — deleted без ②', async () => {

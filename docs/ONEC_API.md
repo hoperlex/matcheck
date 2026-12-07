@@ -876,7 +876,7 @@ Authorization: Bearer <токен>
 | `deleted` | приёмку удалили | так же, всегда |
 | Группы | по документам приёмки, `groupKey: doc:…`/`nodoc` | `documents[]` — по одной на юридическую УПД, ключ `key` |
 | Признак | `purpose` (код) | `purpose` (код) и `purposeLabel` (название, например «Давальческий акт»); при «② Проверено» признак обязателен |
-| Стороны документа | `supplier`, `buyer`, `consignee` (как в документе) и `recipient` (из портала, бывает пустым) | `supplier` (как в УПД) и `recipient` — получатель из портала, при «② Проверено» заполнен всегда: подрядчик или МОЛ. `buyer` и `consignee` нет |
+| Стороны документа | `supplier`, `buyer`, `consignee` (как в документе) и `recipient` (из портала, бывает пустым) | `supplier` — ИНН и название, как в УПД (КПП нет), и `recipient` — получатель из портала, при «② Проверено» заполнен всегда: подрядчик (ИНН, КПП, название) или МОЛ (только `molId`, `name: null` — ФИО не передаётся). `buyer` и `consignee` нет |
 | Машина | нет | `vehiclePlate` — госномер из приёмки (`null`, если не указан) |
 | `hashVersion` | 2 | 3 |
 
@@ -907,7 +907,7 @@ Authorization: Bearer <токен>
     {
       "key": "manual:5a1c…", "matchId": "…", "operator": "manual",
       "number": "153", "date": "2026-12-02", "correctionNumber": null,
-      "supplier": { "inn": "7716965027", "kpp": null, "name": null },
+      "supplier": { "inn": "7716965027", "kpp": null, "name": "ООО «Поставщик»" },
       "printedTotals": { "totalSum": "1597698.00", "vatSum": "266283.00" },
       "sectionDocumentId": "…",
       "recipient": { "kind": "contractor", "inn": "…", "kpp": null, "name": "…", "molId": null },
@@ -941,9 +941,9 @@ Authorization: Bearer <токен>
   передаётся. Суммы — как в документе, без пересчёта. `material: null` — строки УПД со справочником номенклатуры
   портала не сопоставлены. `itemKind` по ПрТовРаб: `goods`, `work`, `service`, `rights`, `other`.
 - **Поля строки:** `name` — материал, как в УПД; `unit` и `okei` — единица («шт», 796); `qty`; `price` — цена без
-  НДС, как в УПД; `priceWithVat` — цена с НДС: `price × (100 + ставка) / 100`, 4 знака, при «0 %» и «Без НДС» равна
-  `price`, справочно; `vatRate`, `vatRateKind`; `vatSum` — НДС строки; `sumExVat`, `sumWithVat` — суммы без НДС и с
-  НДС. Суммы и НДС — из УПД.
+  НДС, как в УПД; `priceWithVat` — цена с НДС: `sumWithVat / qty`, 4 знака (сходится с УПД: 40600 / 7 = 5800.0000);
+  нет суммы или количества — `price × (100 + ставка) / 100`, при «0 %» и «Без НДС» — `price`; `vatRate`,
+  `vatRateKind`; `vatSum` — НДС строки; `sumExVat`, `sumWithVat` — суммы без НДС и с НДС. Суммы и НДС — из УПД.
 - **Ставка у строк из XML ЭДО** известна точно: `percent` — ставка в `vatRate`; `zero_or_exempt` с `vatRate: "0"` —
   «0 %»; `exempt` — «Без НДС» (`vatRate: null`, `vatSum: "0.00"`). `unknown` — ставки-числа нет, например
   расчётная «20/120». У УПД, загруженной вручную (распознана со скана), `zero_or_exempt` — «0 %» или «Без НДС».

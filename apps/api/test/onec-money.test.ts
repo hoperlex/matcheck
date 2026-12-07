@@ -3,7 +3,7 @@
  * Postgres), без float на любых масштабах.
  */
 import { describe, expect, it } from 'vitest';
-import { add, format, mul, parseDec, round, shift } from '../src/domain/onec/money.js';
+import { add, divRound, format, mul, parseDec, round, shift } from '../src/domain/onec/money.js';
 import { vatMismatch, vatRateKind } from '../src/domain/onec/vat.js';
 
 const d = (s: string) => parseDec(s)!;
@@ -40,6 +40,20 @@ describe('round / format', () => {
   it('цена с НДС: price × (100 + ставка) / 100 до 4 знаков', () => {
     const p = shift(mul(d('65.4918'), add({ v: 100n, s: 0 }, d('20.00'))), 2);
     expect(format(p, 4)).toBe('78.5902');
+  });
+});
+
+describe('divRound', () => {
+  it('деление с округлением half-up от нуля; на ноль — null', () => {
+    expect(format(divRound(d('40600.00'), d('7'), 4)!, 4)).toBe('5800.0000');
+    expect(format(divRound(d('2700'), d('3.000'), 4)!, 4)).toBe('900.0000');
+    expect(format(divRound(d('10'), d('3'), 4)!, 4)).toBe('3.3333');
+    expect(format(divRound(d('2'), d('3'), 4)!, 4)).toBe('0.6667');
+    // Половина — от нуля, в обе стороны.
+    expect(format(divRound(d('0.00005'), d('1'), 4)!, 4)).toBe('0.0001');
+    expect(format(divRound(d('-0.00005'), d('1'), 4)!, 4)).toBe('-0.0001');
+    expect(format(divRound(d('100'), d('-8'), 4)!, 4)).toBe('-12.5000');
+    expect(divRound(d('1'), d('0.000'), 4)).toBeNull();
   });
 });
 

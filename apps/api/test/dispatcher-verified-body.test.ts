@@ -11,7 +11,9 @@ import type { OnecLine, OnecUpdDocument, OnecVerifiedBody } from '@matcheck/cont
 import {
   buildUpdLine,
   decString,
+  forOnec,
   onecBody,
+  priceWithVatOf,
   rowsFromExport,
   snapshotHash,
   verificationFingerprint,
@@ -134,8 +136,25 @@ describe('строка УПД для 1С', () => {
     });
     // В XML «без НДС» и старая форма без суммы налога — НДС всё равно ноль.
     expect(buildUpdLine({ ...row, vatRate: null, vatExempt: true, vatSum: null, sum: '75000' }).vatSum).toBe('0.00');
-    // Ставки нет и «без НДС» не написано — неизвестно, цены с НДС нет.
-    expect(buildUpdLine({ ...row, vatRate: null })).toMatchObject({ vatRateKind: 'unknown', priceWithVat: null });
+    // Ставки нет и «без НДС» не написано — вид «неизвестно»; цена с НДС — из суммы, без суммы — нет.
+    expect(buildUpdLine({ ...row, vatRate: null })).toMatchObject({ vatRateKind: 'unknown', priceWithVat: '7200.0000' });
+    expect(
+      buildUpdLine({ ...row, vatRate: null, vatSum: null, sum: null, sumExVat: null }).priceWithVat,
+    ).toBeNull();
+  });
+
+  it('цена с НДС = сумма с НДС / количество — сходится с УПД (приёмка 22952)', () => {
+    // В УПД цена без НДС округлена (4754.1): «цена × 1,22» дала бы 5800.0020.
+    const mortar = { ...row, qty: '7', price: '4754.1', vatRate: '22', vatSum: '7321.31', sumExVat: null, sum: '40600' };
+    expect(buildUpdLine(mortar).priceWithVat).toBe('5800.0000');
+    const loading = { ...row, qty: '3', price: '737.7', vatRate: '22', vatSum: '486.89', sumExVat: null, sum: '2700' };
+    expect(buildUpdLine(loading).priceWithVat).toBe('900.0000');
+    // Нет количества (или ноль) — от цены по ставке.
+    const base = { qty: null, price: '4754.1', vatRate: '22', vatRateKind: 'percent', sumWithVat: '40600.00' } as const;
+    expect(priceWithVatOf(base)).toBe('5800.0020');
+    expect(priceWithVatOf({ ...base, qty: '0' })).toBe('5800.0020');
+    expect(priceWithVatOf({ ...base, qty: null, vatRateKind: 'exempt', vatRate: null })).toBe('4754.1000');
+    expect(priceWithVatOf({ ...base, qty: null, price: null })).toBeNull();
   });
 
   it('сквозь XML ЭДО: материал, единица, количество, цены, ставка, НДС и суммы строки', () => {
@@ -257,9 +276,10 @@ describe('тело для 1С без «Материалов подрядчика
     lines: [line({ sumWithVat: '1.00' })],
   });
 
-  it('нет УПД «МП» — тело то же', () => {
+  it('нет УПД «МП» — тело то же (в виде для 1С)', () => {
     const b = body();
-    expect(onecBody(b)).toBe(b);
+    expect(onecBody(b)).toEqual(forOnec(b));
+    expect(onecBody(b).documents).toHaveLength(1);
   });
 
   it('смешанная: остаётся УПД с другим признаком, итоги — по ней; хеш снимка — другой', () => {
@@ -282,6 +302,37 @@ describe('тело для 1С без «Материалов подрядчика
   it('решает признак УПД, а не приёмки: у приёмки «МП», у УПД свой — уходит', () => {
     const out = onecBody(body({ purpose: 'contractor_materials', documents: [realization] }));
     expect(out.documents).toHaveLength(1);
+  });
+});
+
+describe('вид для 1С: МОЛ без ФИО, цена с НДС из суммы', () => {
+  const mol = { kind: 'mol', inn: null, kpp: null, name: 'Асроров Азиз Анварович', molId: 'm-1' } as const;
+  // Снимок до 07.12: ФИО МОЛ и цена с НДС «по ставке».
+  const old = body({
+    recipient: mol,
+    documents: [doc({ recipient: mol, lines: [line({ priceWithVat: '7200.0020' })] })],
+  });
+
+  it('у МОЛ ФИО не уходит ни у приёмки, ни у УПД, molId остаётся; подрядчик — с названием', () => {
+    const out = forOnec(old);
+    expect(out.recipient).toEqual({ ...mol, name: null });
+    expect(out.documents[0]!.recipient).toEqual({ ...mol, name: null });
+    expect(forOnec(body()).recipient.name).toBe('ООО «Подрядчик»');
+  });
+
+  it('цена с НДС пересчитывается из суммы; повторный вызов ничего не меняет', () => {
+    const out = forOnec(old);
+    expect(out.documents[0]!.lines[0]!.priceWithVat).toBe('7200.0000');
+    expect(forOnec(out)).toEqual(out);
+  });
+
+  it('хеш снимка и отпечаток не меняются — сохранённые ② не устаревают', () => {
+    expect(snapshotHash(forOnec(old))).toBe(snapshotHash(old));
+    expect(verificationFingerprint(forOnec(old))).toBe(verificationFingerprint(old));
+  });
+
+  it('новый снимок (onecBody) уже без ФИО МОЛ', () => {
+    expect(onecBody(old).recipient.name).toBeNull();
   });
 });
 

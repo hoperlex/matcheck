@@ -21,7 +21,7 @@ import { isoUtc, readInSnapshot, uuidList, type Executor } from './export-loader
 import { edoXmlPath } from './export-payload.js';
 import { loadExportRows, type ExportRow } from './export-read.js';
 import { decodeCursor, encodeCursor, type QueuePage } from './queue.js';
-import { buildVerifiedBodies, onecBody } from '../dispatcher/verified-body.js';
+import { buildVerifiedBodies, forOnec, onecBody } from '../dispatcher/verified-body.js';
 import { verificationStaleness } from '../dispatcher/stages.js';
 
 export const PAYLOAD_V3 = 3 as const;
@@ -271,9 +271,12 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
       const h = byId.get(id);
       if (!h) continue;
       // Снимок уже без исключённых УПД; предпросмотр без ② — через то же правило.
+      // forOnec — и к сохранённому снимку: снимки до 07.12 хранят ФИО МОЛ и
+      // цену с НДС по ставке; хеш от этого не зависит (contentHash тот же).
       const preview = previews.get(id)?.body;
-      const body = h.snapshot ?? (preview ? onecBody(preview) : undefined);
-      if (!body) continue;
+      const raw = h.snapshot ?? (preview ? onecBody(preview) : undefined);
+      if (!raw) continue;
+      const body = forOnec(raw);
       const contentHash = h.snapshot ? h.snapshot_hash : null;
       items.push({
         ...withPaths(body, id),
