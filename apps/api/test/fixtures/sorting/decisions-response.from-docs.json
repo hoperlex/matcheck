@@ -1,5 +1,5 @@
 {
-  "_source": "Пример ответа из документации OpenRouter Decisions API (docs/guides/features/decisions, «Response example»), снят 07.12.2026. НЕ записанный ответ: живых вызовов не было (решение владельца 07.12). Заменить записанным ответом из режима probe скрипта sorting-bench.ts.",
+  "_source": "Пример ответа из документации OpenRouter Decisions API (docs/guides/features/decisions, «Response example»), снят 07.12.2026. НЕ записанный ответ: живых вызовов не было (решение владельца 07.12). Записанного ответа нет: скрипт замера удалён 08.12.2026 (решение владельца).",
   "id": "gen-dec-1791209504-cXRBLHSCBmsjQX93jkWe",
   "model": "typesafe/jev-1.14",
   "provider": "TypeSafe",

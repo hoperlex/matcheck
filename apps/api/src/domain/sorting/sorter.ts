@@ -68,13 +68,13 @@ export const SORTER_DEFAULTS = {
 export const DECISIONS_MAX_OPTIONS = 255;
 
 /** Описание варианта «нет подходящего» для модели. */
-export const NONE_OPTION_TEXT = 'Ни один из вариантов не подходит (none of the above)';
+const NONE_OPTION_TEXT = 'Ни один из вариантов не подходит (none of the above)';
 
 /**
  * Вопрос к строке. Вопросы друг друга не видят, `state` у них общий — поэтому
  * вопрос называет номер строки.
  */
-export function rowInstructions(n: number): string {
+function rowInstructions(n: number): string {
   return (
     `Which material category does row n=${n} of state.rows belong to? ` +
     `Judge by its "name" (a Russian description of a construction material) and "unit". ` +
