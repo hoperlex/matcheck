@@ -3,7 +3,7 @@
  * эмбеддингов. Модель решений выбирает только из них (плюс «нет подходящего»),
  * поэтому справочник целиком в каждый вопрос не уходит.
  *
- * Векторы вариантов считаются один раз на пару «модель эмбеддингов + версия
+ * Векторы вариантов считаются один раз на «модель эмбеддингов + длина вектора + версия
  * справочника» и держатся в памяти процесса (`OptionVectorCache`). Новая версия
  * вытесняет старую; одновременные запросы ждут один и тот же расчёт; неудачный
  * расчёт из кэша убирается — следующий запрос попробует снова.
@@ -11,7 +11,12 @@
 import type { SortDirectory } from './directory.js';
 import type { EmbeddingsCallResult, EmbeddingsClient } from './embeddings.client.js';
 
-/** Сколько текстов в одном вызове эмбеддингов при векторизации справочника. 91 вариант — один вызов. */
+/**
+ * Сколько текстов в одном вызове эмбеддингов при векторизации справочника. 91 вариант — один
+ * вызов: при длине 768 это ≈1,47 МБ из ≈2 МБ лимита прокси боя (см. `embeddings.client.ts`).
+ * Справочник больше ≈120 вариантов при этой длине в лимит не влезет — размер части и длину
+ * вектора решать замером (решение владельца 08.12.2026: пока так, для тестов).
+ */
 export const OPTION_EMBEDDING_BATCH = 100;
 
 export interface OptionVectors {
@@ -90,31 +95,37 @@ export class OptionVectorCache {
     model: string,
     embeddings: EmbeddingsClient,
   ): Promise<OptionVectorsResult> {
-    const cached = this.byModel.get(model);
+    const key = cacheKey(model, embeddings.dimensions);
+    const cached = this.byModel.get(key);
     if (cached && cached.version === directory.version) {
       const { vectors } = await cached.promise;
       return { vectors, calls: [] };
     }
     const promise = computeOptionVectors(directory, model, embeddings);
     const entry = { version: directory.version, promise };
-    this.byModel.set(model, entry);
+    this.byModel.set(key, entry);
     try {
       return await promise;
     } catch (err) {
       // Убираем только свою запись: её мог уже вытеснить расчёт новой версии.
-      if (this.byModel.get(model) === entry) this.byModel.delete(model);
+      if (this.byModel.get(key) === entry) this.byModel.delete(key);
       throw err;
     }
   }
 
-  /** Версия в кэше для модели — для тестов и «Отладки». */
-  versionOf(model: string): string | null {
-    return this.byModel.get(model)?.version ?? null;
+  /** Версия в кэше для модели (и длины вектора, если клиент её задаёт) — для тестов и «Отладки». */
+  versionOf(model: string, dimensions?: number | null): string | null {
+    return this.byModel.get(cacheKey(model, dimensions))?.version ?? null;
   }
 
   clear(): void {
     this.byModel.clear();
   }
+}
+
+/** Разная длина вектора — разные векторы: косинус между ними не считается. */
+function cacheKey(model: string, dimensions: number | null | undefined): string {
+  return dimensions == null ? model : `${model}#${dimensions}`;
 }
 
 async function computeOptionVectors(

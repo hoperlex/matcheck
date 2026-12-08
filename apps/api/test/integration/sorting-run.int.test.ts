@@ -292,6 +292,8 @@ suite(
           'https://openrouter.test/api/alpha/decisions',
         ]);
         expect(calls.every((x) => x.auth === `Bearer ${KEY}`)).toBe(true);
+        // Короткие векторы: прокси боя режет ответы больше ≈2 МБ (08.12.2026).
+        expect(calls.slice(0, 2).map((x) => x.body.dimensions)).toEqual([768, 768]);
         expect(res.body).not.toContain(KEY);
         expect(c.debug).toBeUndefined();
       });

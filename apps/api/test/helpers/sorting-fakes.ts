@@ -93,6 +93,8 @@ export class FakeEmbeddings implements EmbeddingsClient {
   readonly failures: Error[] = [];
   /** Размерность ответа (подмена — «не та модель»). */
   dimensionsOverride: number | null = null;
+  /** Запрошенная длина вектора (как у боевого клиента); на ответ подделки не влияет. */
+  dimensions?: number | null;
 
   constructor(private directory: SortDirectory) {}
 

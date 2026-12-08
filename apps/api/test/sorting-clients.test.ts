@@ -13,7 +13,10 @@ import {
   parseDecisionAnswer,
   type DecisionsRequest,
 } from '../src/domain/sorting/decisions.client.js';
-import { createEmbeddingsClient } from '../src/domain/sorting/embeddings.client.js';
+import {
+  createEmbeddingsClient,
+  EMBEDDING_DIMENSIONS,
+} from '../src/domain/sorting/embeddings.client.js';
 import {
   decisionsUrl,
   embeddingsUrl,
@@ -237,9 +240,13 @@ describe('клиент эмбеддингов', () => {
       input: ['a', 'b', 'c'],
     });
     expect(seen[0]!.url).toBe('https://proxy.example/api/v1/embeddings');
+    // Короткие векторы по умолчанию: прокси боя режет ответы больше ≈2 МБ.
+    expect(EMBEDDING_DIMENSIONS).toBe(768);
+    expect(client.dimensions).toBe(768);
     expect(JSON.parse(seen[0]!.init.body as string)).toEqual({
       model: 'google/gemini-embedding-001',
       input: ['a', 'b', 'c'],
+      dimensions: 768,
     });
     expect(res.vectors).toEqual([
       [1, 0, 0, 0],
@@ -252,6 +259,22 @@ describe('клиент эмбеддингов', () => {
       inputTokens: 21,
       costUsd: 0.00000315,
     });
+  });
+
+  it('dimensions: своя длина или null — без параметра (длина модели)', async () => {
+    const answer = { data: [{ index: 0, embedding: [1, 0] }] };
+    const { fetchImpl, seen } = fakeFetch([json(answer), json(answer)]);
+    const short = createEmbeddingsClient(ENDPOINT, { fetchImpl, retry: noSleep, dimensions: 256 });
+    const full = createEmbeddingsClient(ENDPOINT, { fetchImpl, retry: noSleep, dimensions: null });
+    await short.embed({ model: 'm', input: ['a'] });
+    await full.embed({ model: 'm', input: ['a'] });
+    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({
+      model: 'm',
+      input: ['a'],
+      dimensions: 256,
+    });
+    expect(JSON.parse(seen[1]!.init.body as string)).toEqual({ model: 'm', input: ['a'] });
+    expect(full.dimensions).toBeNull();
   });
 
   it('векторов не столько, сколько строк, повтор индекса, разная размерность — bad_response', async () => {

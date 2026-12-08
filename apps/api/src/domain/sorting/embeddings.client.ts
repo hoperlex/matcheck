@@ -6,7 +6,14 @@
  * индексы — ровно 0…n−1; размерность у всех одна и больше нуля. Порядок
  * векторов — по `index`, а не по порядку в массиве ответа.
  *
- * Форма — по документации OpenRouter (рецепт RAG); живых проб не было.
+ * Форма — по документации OpenRouter (рецепт RAG); проверена пробой на бою 08.12.2026.
+ *
+ * Векторы укорочены до `EMBEDDING_DIMENSIONS` (параметр `dimensions`): прокси боя
+ * (`proxyllm.fvds.ru`) режет ответы больше ≈2 МБ (502 `upstream_response_too_large`), а
+ * вектор полной длины `google/gemini-embedding-001` (3072) весит ≈65 КБ JSON — справочник из
+ * 91 варианта не проходил. Тест с hub 08.12: 91×768 — 200 и 1,47 МБ одним ответом; 30×3072 —
+ * 1,9 МБ проходят, 45×3072 и 91×1536 — 502. Короткие векторы не нормированы — нормирует
+ * `shortlist.ts` (`normalize`).
  */
 import { z } from 'zod';
 import {
@@ -17,6 +24,14 @@ import {
 import { postOpenRouterJson, type HttpClientOptions } from './openrouter-http.js';
 
 export const EMBEDDINGS_TIMEOUT_MS = 30_000;
+
+/** Длина вектора, которую просим у модели (см. шапку). */
+export const EMBEDDING_DIMENSIONS = 768;
+
+export interface EmbeddingsClientOptions extends HttpClientOptions {
+  /** Длина вектора (`dimensions` запроса); `null` — без параметра, длина модели. По умолчанию — `EMBEDDING_DIMENSIONS`. */
+  dimensions?: number | null;
+}
 
 export const EmbeddingsResponseSchema = z
   .object({
@@ -57,22 +72,27 @@ export interface EmbeddingsCallResult {
 export interface EmbeddingsClient {
   /** Адрес вызова (без ключа) — для «Отладки». */
   readonly url: string;
+  /** Запрошенная длина вектора (`dimensions`); `null`/нет — длина модели. Входит в ключ кэша справочника. */
+  readonly dimensions?: number | null;
   embed(args: { model: string; input: readonly string[] }): Promise<EmbeddingsCallResult>;
 }
 
 export function createEmbeddingsClient(
   endpoint: OpenRouterEndpoint,
-  opts: HttpClientOptions = {},
+  opts: EmbeddingsClientOptions = {},
 ): EmbeddingsClient {
   const url = embeddingsUrl(endpoint.apiBaseUrl);
+  const requestedDimensions =
+    opts.dimensions === undefined ? EMBEDDING_DIMENSIONS : opts.dimensions;
   return {
     url,
+    dimensions: requestedDimensions,
     async embed({ model, input }) {
       const res = await postOpenRouterJson({
         kind: 'embeddings',
         url,
         apiKey: endpoint.apiKey,
-        body: { model, input },
+        body: embeddingsRequestBody(model, input, requestedDimensions),
         timeoutMs: opts.timeoutMs ?? EMBEDDINGS_TIMEOUT_MS,
         opts,
       });
@@ -125,4 +145,13 @@ export function createEmbeddingsClient(
       };
     },
   };
+}
+
+/** Тело запроса эмбеддингов — оно же в «Отладке». */
+export function embeddingsRequestBody(
+  model: string,
+  input: readonly string[],
+  dimensions: number | null | undefined,
+): { model: string; input: readonly string[]; dimensions?: number } {
+  return dimensions == null ? { model, input } : { model, input, dimensions };
 }

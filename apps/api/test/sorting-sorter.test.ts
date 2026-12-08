@@ -413,6 +413,29 @@ describe('classifyRows — сбои вызовов', () => {
 });
 
 describe('classifyRows — версия справочника и кэш векторов', () => {
+  it('длина вектора — часть ключа кэша; запрошенная длина — в теле запроса «Отладки»', async () => {
+    const { directory, embeddings, cache, deps } = setup();
+    embeddings.dimensions = 768;
+    const result = await classifyRows(rows(1), directory, { ...CONFIG, debug: true }, deps);
+    const requests = result
+      .debug!.calls.filter((c) => c.kind === 'embeddings')
+      .map((c) => c.request as { dimensions?: number });
+    expect(requests.map((r) => r.dimensions)).toEqual([768, 768]);
+    expect(cache.versionOf(CONFIG.embeddingModel!, 768)).toBe(directory.version);
+    expect(cache.versionOf(CONFIG.embeddingModel!)).toBeNull();
+
+    // Клиент без длины (длина модели) — свои векторы справочника, не из кэша 768.
+    embeddings.dimensions = null;
+    const optionCalls = () => embeddings.calls.length - embeddings.rowCalls().length;
+    expect(optionCalls()).toBe(1);
+    const plain = await classifyRows(rows(1), directory, { ...CONFIG, debug: true }, deps);
+    expect(optionCalls()).toBe(2);
+    expect(cache.versionOf(CONFIG.embeddingModel!)).toBe(directory.version);
+    expect(
+      plain.debug!.calls.filter((c) => c.kind === 'embeddings').map((c) => c.request),
+    ).not.toContainEqual(expect.objectContaining({ dimensions: expect.anything() }));
+  });
+
   it('тот же справочник — векторы из кэша; правка описания — новая версия и пересчёт', async () => {
     const catalogue = testCatalogue();
     const directory = testDirectory(catalogue);

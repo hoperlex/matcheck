@@ -7,8 +7,8 @@
  * как у распознавания), не из env. Без `--live` скрипт в сеть не ходит вовсе:
  * клиенты даже не создаются, печатается план вызовов и оценка токенов.
  *
- * Перед замером на бою прокси OpenRouter (`api_base_url`) должен пропускать
- * `POST /api/alpha/decisions` и `POST /api/v1/embeddings` — на 07.12 там 404.
+ * Прокси OpenRouter боя (`api_base_url`) пропускает `POST /api/alpha/decisions` и
+ * `POST /api/v1/embeddings` с 08.12.2026; ответ больше ≈2 МБ режет (502).
  *
  * Команды (каталог `--out` — вне репозитория; сборка образа падает на грязном дереве):
  *
@@ -30,10 +30,12 @@
  *   metrics — по размеченному xlsx: `<out>/metrics.md` и `<out>/metrics.json`.
  *             --labels <файл.xlsx>
  *
- * Запуск на hub (из `~/app`, скрипт и модули подкладываются томами, если их нет в образе):
+ * Запуск на hub (из `~/app`; контейнер работает под `node`):
  *   docker compose -f infra/docker-compose.prod.yml run --rm --no-deps -T \
- *     -v /srv/matcheck/probe-reports:/reports \
- *     matcheck-api node_modules/.bin/tsx scripts/sorting-bench.ts <команда> --out /reports/sorting-bench …
+ *     matcheck-api node_modules/.bin/tsx scripts/sorting-bench.ts <команда> --out /tmp/sorting-bench …
+ * Каталог `--out` внутри контейнера пропадает вместе с ним (`--rm`); итоги печатаются в
+ * stdout. Чтобы сохранить файлы, нужен том с каталогом, доступным `node` на запись:
+ * `-v /srv/matcheck/probe-reports:/reports` без этого падает `EACCES` на `mkdir` (08.12.2026).
  *
  * Выборку (`sample`) можно снять и с adm1 под read-only ролью боевой БД (сети к
  * OpenRouter она не требует), затем положить `sample.json` в каталог на hub.

@@ -37,7 +37,11 @@ import {
   type DecisionsRequest,
 } from './decisions.client.js';
 import type { SortDirectory } from './directory.js';
-import type { EmbeddingsCallResult, EmbeddingsClient } from './embeddings.client.js';
+import {
+  embeddingsRequestBody,
+  type EmbeddingsCallResult,
+  type EmbeddingsClient,
+} from './embeddings.client.js';
 import { OpenRouterCallError } from './openrouter-endpoint.js';
 import {
   nearestOptions,
@@ -232,6 +236,8 @@ function embeddingsDebug(
   purpose: 'options' | 'rows',
   chunk: number | null,
   input: readonly string[],
+  /** Запрошенная длина вектора (`dimensions` тела запроса). */
+  dimensions: number | null | undefined,
 ): ClassificationDebugCall {
   return {
     kind: 'embeddings',
@@ -239,7 +245,7 @@ function embeddingsDebug(
     chunk,
     url: call.url,
     model: call.model,
-    request: { model: call.model, input },
+    request: embeddingsRequestBody(call.model, input, dimensions),
     // Векторы — тысячи чисел на строку; вместо них — модель, размерность и число строк.
     response: {
       model: call.servedModel,
@@ -410,6 +416,7 @@ export async function classifyRows(
               'options',
               null,
               directory.options.map((o) => o.text),
+              deps.embeddings.dimensions,
             ),
           );
         }
@@ -425,7 +432,11 @@ export async function classifyRows(
             chunk: null,
             url: deps.embeddings.url,
             model: config.embeddingModel,
-            request: { model: config.embeddingModel, input: directory.options.map((o) => o.text) },
+            request: embeddingsRequestBody(
+              config.embeddingModel,
+              directory.options.map((o) => o.text),
+              deps.embeddings.dimensions,
+            ),
           }),
         );
       }
@@ -459,7 +470,11 @@ export async function classifyRows(
               chunk: chunkIndex,
               url: deps.embeddings.url,
               model: config.embeddingModel,
-              request: { model: config.embeddingModel, input },
+              request: embeddingsRequestBody(
+                config.embeddingModel,
+                input,
+                deps.embeddings.dimensions,
+              ),
             }),
           );
         }
@@ -468,7 +483,11 @@ export async function classifyRows(
       }
       ledger.inputTokens += call.inputTokens ?? 0;
       ledger.costUsd += call.costUsd ?? 0;
-      if (config.debug) ledger.debugCalls.push(embeddingsDebug(call, 'rows', chunkIndex, input));
+      if (config.debug) {
+        ledger.debugCalls.push(
+          embeddingsDebug(call, 'rows', chunkIndex, input, deps.embeddings.dimensions),
+        );
+      }
       try {
         chunk.forEach((row, i) => {
           const near = nearestOptions(normalize(call.vectors[i]!), optionVectors!, depth);

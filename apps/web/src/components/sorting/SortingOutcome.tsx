@@ -46,6 +46,9 @@ export function SortingOutcome({ run }: { run: SortingRun }) {
  * Окно «Группы (бета)» поверх карточки. Данные (мутация) и видимость (`open`) раздельны:
  * закрытие меняет только `open`, а сброс результата и возврат фокуса внешней модалке —
  * в `afterClose` (иначе ESC внешнего окна перестаёт работать, см. карточку документа).
+ *
+ * «Перезапустить» внизу окна — тот же запрос ещё раз (и после результата, и после ошибки),
+ * без закрытия окна. Пока запрос идёт — кнопка занята.
  */
 export function SortingModal({
   open,
@@ -64,7 +67,17 @@ export function SortingModal({
       title="Группы (бета)"
       onCancel={onClose}
       afterClose={afterClose}
-      footer={null}
+      footer={
+        <Button
+          disabled={!run.variables}
+          loading={run.isPending}
+          onClick={() => {
+            if (run.variables) run.mutate(run.variables);
+          }}
+        >
+          Перезапустить
+        </Button>
+      }
       width={1400}
       destroyOnHidden
     >
