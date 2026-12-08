@@ -19,7 +19,13 @@ vi.mock('../../../services/api', () => {
 });
 
 const { ApiError } = await import('../../../services/api');
-const { isRdTransientError, rdErrorText } = await import('../../../services/rdExtraction');
+const {
+  isRdExtractionAlreadyAttempted,
+  isRdExtractionInProgress,
+  isRdTransientError,
+  rdErrorText,
+  RD_EXTRACT_TIMEOUT_MS,
+} = await import('../../../services/rdExtraction');
 
 describe('rdErrorText', () => {
   it('текст сервера показывается как есть: 503, 409, 422', () => {
@@ -64,6 +70,28 @@ describe('rdErrorText', () => {
     expect(rdErrorText(t, 'send')).toContain('Отправка могла дойти до RD');
     expect(rdErrorText(t, 'draft')).not.toContain('до RD');
     expect(rdErrorText(t, 'cancel')).toContain('отмену');
+  });
+
+  it('извлечение: таймаут — «ответ не дождались», а не «до RD»; текст ворот сервера показывается как есть', () => {
+    const t = new ApiError(0, 'timeout', 'Превышено время ожидания запроса');
+    expect(rdErrorText(t, 'extract')).toContain('Ответ на извлечение не дождались');
+    expect(rdErrorText(t, 'extract')).not.toContain('до RD');
+    expect(
+      rdErrorText(
+        new ApiError(409, 'ocr_not_ready', 'OCR ещё не готов: файл 2 — RD ещё обрабатывает файл'),
+        'extract',
+      ),
+    ).toBe('OCR ещё не готов: файл 2 — RD ещё обрабатывает файл');
+    expect(
+      rdErrorText(new ApiError(503, 'creds_missing', 'Ключ OpenRouter не настроен'), 'extract'),
+    ).toBe('Ключ OpenRouter не настроен');
+    expect(
+      rdErrorText(new ApiError(422, 'too_many_pages', 'Листов 7, максимум 5'), 'extract'),
+    ).toBe('Листов 7, максимум 5');
+    // 503 без текста — общий текст «сервер занят»
+    expect(rdErrorText(new ApiError(503, 'http_error', 'HTTP 503'), 'extract')).toBe(
+      'Сервер сейчас занят. Повторите через минуту.',
+    );
   });
 
   it('retryAfterSec из details: «повторите через N с» добавляется, если сервер его в тексте не дал', () => {
@@ -123,6 +151,32 @@ describe('rdErrorText', () => {
     expect(rdErrorText(new TypeError('Failed to fetch'))).toBe(
       'Нет соединения с сервером. Повторите попытку.',
     );
+  });
+});
+
+describe('извлечение OpenRouter', () => {
+  it('бюджет клиента — 300 с (сервер держит до 240 с)', () => {
+    expect(RD_EXTRACT_TIMEOUT_MS).toBe(300_000);
+  });
+
+  it('409 extraction_in_progress — «уже идёт», не ошибка; другой 409 и тот же код с другим статусом — нет', () => {
+    expect(isRdExtractionInProgress(new ApiError(409, 'extraction_in_progress', 'x'))).toBe(true);
+    expect(isRdExtractionInProgress(new ApiError(409, 'ocr_not_ready', 'x'))).toBe(false);
+    expect(isRdExtractionInProgress(new ApiError(503, 'extraction_in_progress', 'x'))).toBe(false);
+    expect(isRdExtractionInProgress(new Error('x'))).toBe(false);
+  });
+
+  it('409 extraction_already_attempted — отказ авто-запуска, не ошибка; другой код и другой статус — нет', () => {
+    expect(
+      isRdExtractionAlreadyAttempted(new ApiError(409, 'extraction_already_attempted', 'x')),
+    ).toBe(true);
+    expect(isRdExtractionAlreadyAttempted(new ApiError(409, 'extraction_in_progress', 'x'))).toBe(
+      false,
+    );
+    expect(
+      isRdExtractionAlreadyAttempted(new ApiError(422, 'extraction_already_attempted', 'x')),
+    ).toBe(false);
+    expect(isRdExtractionAlreadyAttempted(new Error('x'))).toBe(false);
   });
 });
 

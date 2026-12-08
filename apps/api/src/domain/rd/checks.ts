@@ -2,29 +2,32 @@
 // состава/байтов. Выход — список `RdCheck` для окна; «Отправить» недоступна,
 // пока не пройдена хотя бы одна проверка с `severity: 'block'`. Предупреждения
 // (`warn`) отправке не мешают.
+//
+// RD OCR v1: каждый файл — отдельная заявка, поэтому лимиты RD (`max_file_bytes`,
+// `max_pages`) считаются НА КАЖДЫЙ файл, а не на все вместе. Свой потолок — файлов в
+// прогоне не больше `RD_MAX_FILES_PER_RUN`.
 
 import type { RdCheck } from '@matcheck/contracts';
 import type { RdBlocker } from './composition.js';
 
-/** Схема результата, которую окно разбирает целиком. */
-export const RD_SUPPORTED_SCHEMA_VERSION = 'rdweb.document_extraction.v2';
+/**
+ * Наш потолок числа файлов (= заявок RD) в одном прогоне: защита от случайно огромного
+ * пакета. К лимитам RD отношения не имеет (RD ограничивает незакрытые заявки проекта сам,
+ * `429 client_backlog_full`).
+ */
+export const RD_MAX_FILES_PER_RUN = 20;
 
 /**
- * Лимиты и возможности RD, нужные проверкам. Свой тип блока: разбор
- * `capabilities` живёт в клиенте RD (Б1), при сборке прогона (Б3) значения
- * переносятся сюда.
+ * Лимиты и возможности RD, нужные проверкам. Свой тип блока: разбор `capabilities`
+ * живёт в клиенте RD, при сборке прогона значения переносятся сюда.
  */
 export type RdLimits = {
   enabled: boolean;
-  /** На ВСЕ файлы заявки вместе (отчёт RD 30.11, §3). */
+  /** На КАЖДЫЙ файл. */
   maxFileBytes: number;
-  /** На все листы всех файлов вместе. */
+  /** Листов в КАЖДОМ файле. */
   maxPages: number;
-  maxFiles: number;
   allowedMimeTypes: string[];
-  maxPromptHintChars: number;
-  resultSchemaVersion: string;
-  features: string[];
 };
 
 export type RdCheckFile = {
@@ -37,7 +40,6 @@ export type RdCheckFile = {
 export type RdChecksInput = {
   limits: RdLimits;
   files: RdCheckFile[];
-  promptHint: string | null;
   /** Блокировки состава и байтов (`composition.ts`, `materialize.ts`). */
   blockers: RdBlocker[];
 };
@@ -51,11 +53,14 @@ const block = (code: string, ok: boolean, message: string): RdCheck => ({
   message,
 });
 
-/** Число символов так, как считает RD (кодовые точки, а не единицы UTF-16). */
-const charCount = (s: string): number => [...s].length;
+/** Перечень нарушителей для сообщения: первые три, остальное — «и ещё N». */
+function listOffenders(items: string[]): string {
+  const shown = items.slice(0, 3).join(', ');
+  return items.length > 3 ? `${shown} и ещё ${items.length - 3}` : shown;
+}
 
 export function runRdChecks(input: RdChecksInput): RdCheck[] {
-  const { limits, files, promptHint, blockers } = input;
+  const { limits, files, blockers } = input;
   const checks: RdCheck[] = [];
 
   // Состав и байты — первыми: без них остальные цифры ничего не значат.
@@ -81,79 +86,65 @@ export function runRdChecks(input: RdChecksInput): RdCheck[] {
         : block(
             'mime_allowed',
             false,
-            `RD не принимает тип: ${badMime.map((f) => `«${f.name}» (${f.mime})`).join(', ')}`,
+            `RD не принимает тип: ${listOffenders(badMime.map((f) => `«${f.name}» (${f.mime})`))}`,
           ),
     );
 
-    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    // Лимиты — на каждый файл: файл идёт отдельной заявкой.
+    const tooBig = files.filter((f) => f.size > limits.maxFileBytes);
+    const biggest = Math.max(...files.map((f) => f.size));
     checks.push(
-      totalBytes <= limits.maxFileBytes
+      tooBig.length === 0
         ? block(
-            'total_bytes',
+            'file_bytes',
             true,
-            `Все файлы вместе: ${mb(totalBytes)} из ${mb(limits.maxFileBytes)}`,
+            files.length === 1
+              ? `Размер файла: ${mb(biggest)} из ${mb(limits.maxFileBytes)}`
+              : `Самый большой файл: ${mb(biggest)} из ${mb(limits.maxFileBytes)}`,
           )
         : block(
-            'total_bytes',
+            'file_bytes',
             false,
-            `Все файлы вместе весят ${mb(totalBytes)} — больше лимита RD ${mb(limits.maxFileBytes)}`,
+            `Больше лимита RD на файл (${mb(limits.maxFileBytes)}): ${listOffenders(
+              tooBig.map((f) => `«${f.name}» ${mb(f.size)}`),
+            )}`,
           ),
     );
 
-    const totalPages = files.reduce((sum, f) => sum + f.pageCount, 0);
+    const tooLong = files.filter((f) => f.pageCount > limits.maxPages);
+    const longest = Math.max(...files.map((f) => f.pageCount));
     checks.push(
-      totalPages <= limits.maxPages
-        ? block('total_pages', true, `Листов всего: ${totalPages} из ${limits.maxPages}`)
+      tooLong.length === 0
+        ? block(
+            'file_pages',
+            true,
+            files.length === 1
+              ? `Листов в файле: ${longest} из ${limits.maxPages}`
+              : `Больше всего листов в файле: ${longest} из ${limits.maxPages}`,
+          )
         : block(
-            'total_pages',
+            'file_pages',
             false,
-            `Листов всего ${totalPages} — больше лимита RD ${limits.maxPages}`,
+            `Больше лимита RD на файл (${limits.maxPages} листов): ${listOffenders(
+              tooLong.map((f) => `«${f.name}» — ${f.pageCount}`),
+            )}`,
           ),
     );
 
-    if (files.length > 1) {
-      if (!limits.features.includes('files')) {
-        checks.push(block('files_count', false, 'RD пока принимает один файл; ждём выпуска files'));
-      } else if (files.length > limits.maxFiles) {
-        checks.push(
-          block(
+    checks.push(
+      files.length <= RD_MAX_FILES_PER_RUN
+        ? block(
+            'files_count',
+            true,
+            files.length === 1 ? 'Один файл' : `Файлов: ${files.length} из ${RD_MAX_FILES_PER_RUN}`,
+          )
+        : block(
             'files_count',
             false,
-            `Файлов ${files.length} — больше лимита RD ${limits.maxFiles}`,
+            `Файлов ${files.length} — больше предела прогона ${RD_MAX_FILES_PER_RUN}`,
           ),
-        );
-      } else {
-        checks.push(block('files_count', true, `Файлов: ${files.length} из ${limits.maxFiles}`));
-      }
-    } else {
-      checks.push(block('files_count', true, 'Один файл'));
-    }
+    );
   }
-
-  const hintChars = promptHint ? charCount(promptHint) : 0;
-  checks.push(
-    hintChars <= limits.maxPromptHintChars
-      ? block(
-          'prompt_hint_chars',
-          true,
-          `Подсказка: ${hintChars} из ${limits.maxPromptHintChars} символов`,
-        )
-      : block(
-          'prompt_hint_chars',
-          false,
-          `Подсказка ${hintChars} символов — больше лимита RD ${limits.maxPromptHintChars}`,
-        ),
-  );
-
-  const schemaOk = limits.resultSchemaVersion === RD_SUPPORTED_SCHEMA_VERSION;
-  checks.push({
-    code: 'result_schema_version',
-    ok: schemaOk,
-    severity: 'warn',
-    message: schemaOk
-      ? `Схема результата RD: ${limits.resultSchemaVersion}`
-      : `RD отдаёт схему «${limits.resultSchemaVersion}», окно разбирает ${RD_SUPPORTED_SCHEMA_VERSION}: результат покажем только как JSON`,
-  });
 
   return checks;
 }

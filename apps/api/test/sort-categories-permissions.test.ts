@@ -55,6 +55,7 @@ const RD_ROUTES: [string, string][] = [
   ['GET', '/api/v1/admin/rd/runs/:id/result'],
   ['POST', '/api/v1/admin/rd/runs/:id/send'],
   ['POST', '/api/v1/admin/rd/runs/:id/cancel'],
+  ['POST', '/api/v1/admin/rd/runs/:id/extract'],
   ['POST', '/api/v1/admin/sorting/run'],
 ];
 

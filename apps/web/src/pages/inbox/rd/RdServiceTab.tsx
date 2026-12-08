@@ -1,27 +1,31 @@
 import { useMemo, type CSSProperties, type ReactNode } from 'react';
 import { Alert, Descriptions, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import type { RdRunDetail } from '@matcheck/contracts';
+import type { RdOcrRequest, RdOrExtraction, RdRunDetail } from '@matcheck/contracts';
 import {
   DASH,
+  fmtBytes,
   fmtDateTime,
-  fmtSec,
+  fmtMs,
+  fmtTokens,
+  fmtUsd,
+  rdAttemptPageOcrLabel,
+  rdErrorDetail,
   rdErrorLabel,
-  rdFailureCodeLabel,
-  rdOcrStatusLabel,
+  rdPageReasonLabel,
   rdPageStatusLabel,
-  rdStageLabel,
   rdStateLabel,
 } from './rdLabels';
 import { RdHash } from './RdHash';
+import { attemptStateText } from './rdProgress';
 import {
-  buildRdFileRows,
-  rdServiceTransitionsSec,
-  type RdExecution,
-  type RdFileRow,
-  type RdPageItem,
-  type RdParsedResult,
-  type RdParsedStatus,
+  parseAttemptPages,
+  parseRdStatus,
+  sequencePages,
+  type RdAttemptPages,
+  type RdParsedOcrFile,
+  type RdParsedRunResult,
+  type RdSeqPage,
 } from './rdResultParse';
 
 const MONO: CSSProperties = {
@@ -50,253 +54,431 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-/**
- * «Выполнение» из `execution`: этапы, ожидания, модели. Пока заявка идёт,
- * `execution` приходит частично (этапы появляются по мере закрытия) — что не
- * пришло, показываем «—», а не нулём.
- */
-export function RdExecutionBlock({ execution }: { execution: RdExecution }) {
-  const stages = execution.stages ?? [];
-  const models = execution.models ?? [];
-  const transitions = rdServiceTransitionsSec(execution);
-  return (
-    <div>
-      <Descriptions bordered size="small" column={{ xs: 1, md: 2 }}>
-        <Descriptions.Item label="Принята">{fmtDateTime(execution.queued_at)}</Descriptions.Item>
-        <Descriptions.Item label="Первый запуск">
-          {fmtDateTime(execution.started_at)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Готово">{fmtDateTime(execution.completed_at)}</Descriptions.Item>
-        <Descriptions.Item label="Всего">{fmtSec(execution.total_sec)}</Descriptions.Item>
-        <Descriptions.Item label="Ожидание квоты">
-          {fmtSec(execution.pool_wait_sec)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Ожидание очереди">
-          {fmtSec(execution.queue_wait_sec)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Служебные переходы RD" span="filled">
-          {fmtSec(transitions)}
-        </Descriptions.Item>
-      </Descriptions>
-      {stages.length > 0 && (
-        <Table
-          style={{ marginTop: 12 }}
-          size="small"
-          pagination={false}
-          scroll={{ x: true }}
-          rowKey="key"
-          dataSource={stages.map((s, key) => ({ ...s, key }))}
-          columns={[
-            {
-              title: 'Этап',
-              key: 'name',
-              render: (_, s) => (s.name ? rdStageLabel(s.name) : '(без названия)'),
-            },
-            { title: 'Время', key: 'sec', render: (_, s) => fmtSec(s.sec) },
-            { title: 'Из них в очереди', key: 'q', render: (_, s) => fmtSec(s.queue_wait_sec) },
-          ]}
-        />
-      )}
-      {models.length > 0 && (
-        <Table
-          style={{ marginTop: 12 }}
-          size="small"
-          pagination={false}
-          scroll={{ x: true }}
-          rowKey="key"
-          dataSource={models.map((m, key) => ({ ...m, key }))}
-          columns={[
-            {
-              title: 'Этап',
-              key: 'stage',
-              render: (_, m) => (m.stage ? rdStageLabel(m.stage) : DASH),
-            },
-            { title: 'Модель', key: 'name', render: (_, m) => orDash(m.name) },
-            { title: 'Версия промта', key: 'pv', render: (_, m) => orDash(m.prompt_version) },
-          ]}
-        />
-      )}
-    </div>
+/** Сколько шёл прогон по нашим отметкам: от отправки до завершения. */
+function durationText(run: RdRunDetail): string {
+  if (run.submittedAt && run.finishedAt) {
+    const ms = new Date(run.finishedAt).getTime() - new Date(run.submittedAt).getTime();
+    if (Number.isFinite(ms) && ms >= 0) return fmtMs(ms);
+  }
+  return DASH;
+}
+
+// ───────────────────────────── заявки по файлам ─────────────────────────────
+
+interface RequestRow {
+  req: RdOcrRequest;
+  name: string;
+  ourSha: string | null;
+  rdSha: string | null;
+  file: RdParsedOcrFile | null;
+}
+
+function shaTag(row: RequestRow) {
+  if (!row.ourSha || !row.rdSha) return <Tag>RD не сообщил</Tag>;
+  return row.ourSha.toLowerCase() === row.rdSha.toLowerCase() ? (
+    <Tag color="green">совпадает</Tag>
+  ) : (
+    <Tag color="red">НЕ совпадает</Tag>
   );
 }
 
-function matchTag(row: RdFileRow) {
-  if (row.match === 'match') return <Tag color="green">совпадает</Tag>;
-  if (row.match === 'mismatch') return <Tag color="red">НЕ совпадает</Tag>;
-  return <Tag>RD не сообщил</Tag>;
-}
+function RequestsTable({ run, files }: { run: RdRunDetail; files: Map<number, RdParsedOcrFile> }) {
+  const rows = useMemo<RequestRow[]>(() => {
+    const ours = new Map(run.files.map((f) => [f.fileIndex, f]));
+    return run.ocrRequests.map((req) => {
+      const our = ours.get(req.fileIndex);
+      return {
+        req,
+        name: our?.name ?? `файл №${req.fileIndex + 1}`,
+        ourSha: our?.sha256 ?? null,
+        rdSha: parseRdStatus(req.lastStatus).file?.sha256 ?? null,
+        file: files.get(req.fileIndex) ?? null,
+      };
+    });
+  }, [run.files, run.ocrRequests, files]);
 
-function FilesTable({ rows }: { rows: RdFileRow[] }) {
-  const columns: ColumnsType<RdFileRow> = [
-    { title: '№', key: 'n', render: (_, r) => r.fileIndex + 1 },
-    { title: 'Имя', key: 'name', render: (_, r) => orDash(r.name) },
-    { title: 'Тип у нас', key: 'ourMime', render: (_, r) => orDash(r.ourMime) },
-    { title: 'Тип по RD', key: 'rdMime', render: (_, r) => orDash(r.rdMime) },
-    { title: 'Листов', key: 'pages', render: (_, r) => orDash(r.pageCount) },
+  const columns: ColumnsType<RequestRow> = [
+    { title: '№', key: 'n', render: (_, r) => r.req.fileIndex + 1 },
+    { title: 'Файл', key: 'name', render: (_, r) => r.name },
     {
-      title: 'sha256 у нас',
-      key: 'ourSha',
-      render: (_, r) => <RdHash value={r.ourSha256} />,
+      // Ключ, с которым заявка файла реально ушла в RD (`<префикс прогона>:f<N>`).
+      title: 'external_request_id',
+      key: 'ext',
+      render: (_, r) => <span style={MONO}>{r.req.externalRequestId}</span>,
     },
     {
-      title: 'sha256 по RD',
-      key: 'rdSha',
-      render: (_, r) => <RdHash value={r.rdSha256} />,
+      title: 'request_id у RD',
+      key: 'rid',
+      render: (_, r) => <span style={MONO}>{orDash(r.req.rdRequestId)}</span>,
     },
-    { title: 'Совпадает', key: 'match', render: (_, r) => matchTag(r) },
+    {
+      title: 'X-Request-ID',
+      key: 'xrid',
+      render: (_, r) => <span style={MONO}>{orDash(r.req.lastXRequestId)}</span>,
+    },
+    {
+      title: 'Состояние',
+      key: 'state',
+      render: (_, r) =>
+        r.req.rdState
+          ? rdStateLabel(r.req.rdState)
+          : r.req.phase === 'pending'
+            ? 'не отправлена'
+            : DASH,
+    },
+    { title: 'sha256 у нас', key: 'ourSha', render: (_, r) => <RdHash value={r.ourSha} /> },
+    { title: 'sha256 у RD', key: 'rdSha', render: (_, r) => <RdHash value={r.rdSha} /> },
+    { title: 'Совпадает', key: 'match', render: (_, r) => shaTag(r) },
+    {
+      title: 'Модель RD (model_id)',
+      key: 'model',
+      render: (_, r) => <span style={MONO}>{orDash(r.file?.recognition?.modelId)}</span>,
+    },
+    {
+      title: 'Профиль промта (prompt_profile_id)',
+      key: 'profile',
+      render: (_, r) => <span style={MONO}>{orDash(r.file?.recognition?.promptProfileId)}</span>,
+    },
+    {
+      title: 'Ошибка',
+      key: 'err',
+      render: (_, r) => {
+        // Текст сервера — только если он что-то добавляет к подписи кода (без повтора).
+        const detail = rdErrorDetail(r.req.errorCode, r.req.errorMessage);
+        return r.req.errorCode || detail ? (
+          <div>
+            {r.req.errorCode && <div>{rdErrorLabel(r.req.errorCode)}</div>}
+            {detail && <div>{detail}</div>}
+          </div>
+        ) : (
+          DASH
+        );
+      },
+    },
   ];
   return (
     <Table
       size="small"
       pagination={false}
-      scroll={{ x: true }}
-      rowKey="fileIndex"
+      scroll={{ x: 'max-content' }}
+      rowKey={(r) => r.req.fileIndex}
       dataSource={rows}
       columns={columns}
     />
   );
 }
 
-interface PageRow {
-  key: number;
-  item: RdPageItem;
+// ───────────────────────────── листы RD ─────────────────────────────
+
+function executorsText(p: RdSeqPage['page']): string {
+  if (p.executors.length === 0) return DASH;
+  return p.executors
+    .map((e) => `${orDash(e.phase)}: ${orDash(e.kind)} @ ${orDash(e.endpointId)}`)
+    .join('; ');
 }
 
-const NO_OCR_TEXT = 'OCR не дал текста, модель читала только картинку';
-
-function PagesTable({ items, fileNames }: { items: RdPageItem[]; fileNames: Map<number, string> }) {
-  const data = useMemo<PageRow[]>(() => items.map((item, i) => ({ key: i, item })), [items]);
-  // Раскрытие нужно, только если RD вообще присылал `ocr_text` (флаг include_ocr_text).
-  const hasOcrText = items.some((i) => 'ocr_text' in i);
-  const columns: ColumnsType<PageRow> = [
-    {
-      title: 'Лист',
-      key: 'page',
-      render: (_, r) => (typeof r.item.page_index === 'number' ? r.item.page_index + 1 : DASH),
-    },
+function PagesTable({ pages, names }: { pages: RdSeqPage[]; names: Map<number, string> }) {
+  const columns: ColumnsType<RdSeqPage> = [
+    { title: 'Лист', key: 'no', render: (_, r) => r.seqNo },
     {
       title: 'Файл',
       key: 'file',
-      render: (_, r) => {
-        const idx = r.item.file_index;
-        if (typeof idx !== 'number') return DASH;
-        return fileNames.get(idx) ?? `файл №${idx + 1}`;
-      },
+      render: (_, r) =>
+        `${r.fileIndex + 1}: ${names.get(r.fileIndex) ?? DASH}, лист ${r.page.pageIndex + 1}`,
     },
-    { title: 'Итог', key: 'status', render: (_, r) => rdPageStatusLabel(r.item.status) },
-    {
-      title: 'Причина',
-      key: 'failure',
-      render: (_, r) => (r.item.failure_code ? rdFailureCodeLabel(r.item.failure_code) : DASH),
-    },
-    { title: 'OCR', key: 'ocr', render: (_, r) => rdOcrStatusLabel(r.item.ocr_status) },
-    {
-      title: 'Картинка уменьшена',
-      key: 'down',
-      render: (_, r) => yesNo(r.item.image_downscaled),
-    },
-    {
-      title: 'Текст OCR обрезан',
-      key: 'trunc',
-      render: (_, r) => yesNo(r.item.ocr_text_truncated),
-    },
-    { title: 'Токены OCR', key: 'ocrTok', render: (_, r) => orDash(r.item.ocr_tokens) },
-    {
-      title: 'Токены извлечения: вход',
-      key: 'inTok',
-      render: (_, r) => orDash(r.item.extract_prompt_tokens),
-    },
-    {
-      title: 'Токены извлечения: выход',
-      key: 'outTok',
-      render: (_, r) => orDash(r.item.extract_completion_tokens),
-    },
-    { title: 'Попыток', key: 'attempts', render: (_, r) => orDash(r.item.attempts) },
+    { title: 'Статус', key: 'status', render: (_, r) => rdPageStatusLabel(r.page.status) },
+    { title: 'Пустой', key: 'blank', render: (_, r) => yesNo(r.page.blank) },
+    { title: 'Причина', key: 'reason', render: (_, r) => rdPageReasonLabel(r.page.reason) },
+    { title: 'Исполнители', key: 'exec', render: (_, r) => executorsText(r.page) },
   ];
   return (
     <Table
       size="small"
       pagination={false}
-      scroll={{ x: true }}
-      dataSource={data}
+      scroll={{ x: 'max-content' }}
+      rowKey="seqNo"
+      dataSource={pages}
       columns={columns}
-      expandable={
-        hasOcrText
-          ? {
-              rowExpandable: (r) => 'ocr_text' in r.item,
-              expandedRowRender: (r) =>
-                typeof r.item.ocr_text === 'string' ? (
-                  <pre
-                    style={{
-                      margin: 0,
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-word',
-                      fontSize: 12,
-                    }}
-                  >
-                    {r.item.ocr_text}
-                  </pre>
-                ) : (
-                  <Typography.Text type="secondary">{NO_OCR_TEXT}</Typography.Text>
-                ),
-            }
-          : undefined
-      }
     />
   );
 }
 
-/**
- * Листы без ответа модели — номера листов (с 1), а не количество: «Не распознаны листы: 2, 3».
- * RD список не прислал — «—», а не «нет».
- */
-function failedPagesText(failed: number[] | null): string {
-  if (failed === null) return `Не распознаны листы: ${DASH}`;
-  if (failed.length === 0) return 'Не распознанных листов нет';
-  return `Не распознаны листы: ${failed.map((p) => p + 1).join(', ')}`;
+// ───────────────────────────── попытки извлечения ─────────────────────────────
+
+function AttemptDetails({ attempt }: { attempt: RdOrExtraction }) {
+  const parsed = useMemo(() => parseAttemptPages(attempt.pages), [attempt.pages]);
+  return (
+    <div>
+      {attempt.errorMessage && (
+        <Alert
+          style={{ marginBottom: 8 }}
+          type="error"
+          showIcon
+          message={attempt.errorCode ? rdErrorLabel(attempt.errorCode) : 'Ошибка попытки'}
+          description={attempt.errorMessage}
+        />
+      )}
+      {parsed.kind === 'none' && (
+        <Typography.Text type="secondary">Метки листов у попытки нет.</Typography.Text>
+      )}
+      {parsed.kind === 'unsupported' && (
+        <div>
+          <Alert
+            style={{ marginBottom: 8 }}
+            type="warning"
+            showIcon
+            message={`Метка листов другой версии${parsed.version ? ` (v=${parsed.version})` : ''}: разбор отключён, показан JSON.`}
+          />
+          <pre
+            aria-label="JSON метки листов"
+            style={{ ...MONO, margin: 0, whiteSpace: 'pre-wrap' }}
+          >
+            {JSON.stringify(attempt.pages, null, 2)}
+          </pre>
+        </div>
+      )}
+      {parsed.kind === 'ok' && <AttemptPagesView pages={parsed.value} />}
+    </div>
+  );
 }
 
-/** Сколько шла заявка: из `execution.total_sec`, иначе по нашим отметкам. */
-function durationText(run: RdRunDetail, execution: RdExecution | null): string {
-  if (typeof execution?.total_sec === 'number') return fmtSec(execution.total_sec);
-  if (run.submittedAt && run.finishedAt) {
-    const ms = new Date(run.finishedAt).getTime() - new Date(run.submittedAt).getTime();
-    if (Number.isFinite(ms) && ms >= 0) return fmtSec(Math.round(ms / 100) / 10);
-  }
-  return DASH;
+function fitText(fit: RdAttemptPages['payloadFit']): string {
+  if (!fit) return 'без сжатия: тело влезло как есть';
+  return `JPEG, качество ${orDash(fit.quality)}, масштаб ${orDash(fit.scale)}`;
 }
 
+function AttemptPagesView({ pages }: { pages: RdAttemptPages }) {
+  return (
+    <div>
+      {pages.warnings.length > 0 && (
+        <Alert
+          style={{ marginBottom: 8 }}
+          type="warning"
+          showIcon
+          message="Метка листов разобралась не целиком"
+          description={
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {pages.warnings.map((w, i) => (
+                <li key={`${i}:${w}`}>{w}</li>
+              ))}
+            </ul>
+          }
+        />
+      )}
+      {pages.ocrMismatch.length > 0 && (
+        <Alert
+          style={{ marginBottom: 8 }}
+          type="warning"
+          showIcon
+          message="Число листов OCR не совпало с отрисованными"
+          description={
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {pages.ocrMismatch.map((m, i) => (
+                <li key={`${i}:${m.fileIndex}`}>
+                  {`Файл ${m.fileIndex === null ? DASH : m.fileIndex + 1}: отрисовано листов ${orDash(m.rendered)}, в OCR ${orDash(m.ocr)}`}
+                </li>
+              ))}
+            </ul>
+          }
+        />
+      )}
+      <Descriptions bordered size="small" column={{ xs: 1, md: 2 }} style={{ marginBottom: 8 }}>
+        <Descriptions.Item label="Тело запроса к модели">
+          {fmtBytes(pages.bodyBytes)}
+        </Descriptions.Item>
+        <Descriptions.Item label="Ступень сжатия картинок">
+          {fitText(pages.payloadFit)}
+        </Descriptions.Item>
+      </Descriptions>
+
+      <div style={{ marginBottom: 8 }}>
+        <Typography.Text strong>Файлы</Typography.Text>
+        <Table
+          size="small"
+          pagination={false}
+          scroll={{ x: 'max-content' }}
+          rowKey="key"
+          dataSource={pages.files.map((f, key) => ({ ...f, key }))}
+          columns={[
+            {
+              title: '№',
+              key: 'n',
+              render: (_, f) => (f.fileIndex === null ? DASH : f.fileIndex + 1),
+            },
+            { title: 'Имя', key: 'name', render: (_, f) => orDash(f.name) },
+            { title: 'Листов по составу', key: 'c', render: (_, f) => orDash(f.composedPages) },
+            { title: 'Отрисовано', key: 'r', render: (_, f) => orDash(f.renderedPages) },
+            { title: 'Листов в OCR', key: 'o', render: (_, f) => orDash(f.ocrPages) },
+          ]}
+        />
+      </div>
+
+      <div style={{ marginBottom: 8 }}>
+        <Typography.Text strong>Листы, ушедшие в модель</Typography.Text>
+        <Table
+          size="small"
+          pagination={false}
+          scroll={{ x: 'max-content' }}
+          rowKey="key"
+          dataSource={pages.pages.map((p, key) => ({ ...p, key }))}
+          columns={[
+            { title: 'Лист', key: 'no', render: (_, p) => orDash(p.no) },
+            {
+              title: 'Файл',
+              key: 'file',
+              render: (_, p) =>
+                `${p.fileIndex === null ? DASH : p.fileIndex + 1}, лист ${orDash(p.pageInFile)}`,
+            },
+            {
+              title: 'Размер',
+              key: 'size',
+              render: (_, p) =>
+                p.width !== null && p.height !== null ? `${p.width}×${p.height}` : DASH,
+            },
+            { title: 'DPI', key: 'dpi', render: (_, p) => orDash(p.dpi) },
+            { title: 'PNG', key: 'bytes', render: (_, p) => fmtBytes(p.bytes) },
+            { title: 'Текст OCR', key: 'ocr', render: (_, p) => rdAttemptPageOcrLabel(p.ocr) },
+            { title: 'Причина', key: 'why', render: (_, p) => rdPageReasonLabel(p.ocrReason) },
+          ]}
+        />
+      </div>
+
+      <div>
+        <Typography.Text strong>Попытки модели</Typography.Text>
+        <Table
+          size="small"
+          pagination={false}
+          scroll={{ x: 'max-content' }}
+          rowKey="key"
+          dataSource={pages.attempts.map((a, key) => ({ ...a, key }))}
+          columns={[
+            { title: '№', key: 'n', render: (_, a) => orDash(a.attemptNo) },
+            { title: 'HTTP', key: 'http', render: (_, a) => orDash(a.httpStatus) },
+            {
+              title: 'Завершение (finish_reason)',
+              key: 'fr',
+              render: (_, a) => orDash(a.finishReason),
+            },
+            { title: 'Время', key: 't', render: (_, a) => fmtMs(a.latencyMs) },
+            {
+              title: 'Токены (вход / выход / рассуждения)',
+              key: 'tok',
+              render: (_, a) =>
+                `${fmtTokens(a.promptTokens)} / ${fmtTokens(a.completionTokens)} / ${fmtTokens(a.reasoningTokens)}`,
+            },
+            { title: 'Стоимость', key: 'cost', render: (_, a) => fmtUsd(a.costUsd) },
+            {
+              title: 'Ошибка',
+              key: 'err',
+              render: (_, a) => (a.errorCode ? rdErrorLabel(a.errorCode) : DASH),
+            },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}
+
+function AttemptsTable({ attempts }: { attempts: readonly RdOrExtraction[] }) {
+  const columns: ColumnsType<RdOrExtraction> = [
+    { title: '№', key: 'n', render: (_, a) => a.attemptNo },
+    {
+      title: 'Итог',
+      key: 'state',
+      render: (_, a) => {
+        const text = attemptStateText(a);
+        const color =
+          text === 'готово'
+            ? 'green'
+            : text === 'идёт'
+              ? 'processing'
+              : text === 'оборвана'
+                ? 'orange'
+                : 'red';
+        return <Tag color={color}>{text}</Tag>;
+      },
+    },
+    {
+      title: 'Модель',
+      key: 'model',
+      render: (_, a) => <span style={MONO}>{orDash(a.model)}</span>,
+    },
+    { title: 'Промт', key: 'prompt', render: (_, a) => orDash(a.promptDocKind) },
+    { title: 'Токены: вход', key: 'in', render: (_, a) => fmtTokens(a.promptTokens) },
+    { title: 'Токены: выход', key: 'out', render: (_, a) => fmtTokens(a.completionTokens) },
+    { title: 'Токены: рассуждения', key: 'rs', render: (_, a) => fmtTokens(a.reasoningTokens) },
+    { title: 'Время', key: 't', render: (_, a) => fmtMs(a.latencyMs) },
+    { title: 'Стоимость', key: 'cost', render: (_, a) => fmtUsd(a.costUsd) },
+    { title: 'Завершение (finish_reason)', key: 'fr', render: (_, a) => orDash(a.finishReason) },
+    {
+      title: 'Ошибка',
+      key: 'err',
+      render: (_, a) => (a.errorCode ? rdErrorLabel(a.errorCode) : DASH),
+    },
+    { title: 'Запущена', key: 'started', render: (_, a) => fmtDateTime(a.startedAt) },
+  ];
+  return (
+    <Table<RdOrExtraction>
+      size="small"
+      pagination={false}
+      scroll={{ x: 'max-content' }}
+      rowKey="attemptNo"
+      dataSource={[...attempts]}
+      columns={columns}
+      expandable={{ expandedRowRender: (a) => <AttemptDetails attempt={a} /> }}
+    />
+  );
+}
+
+// ───────────────────────────── вкладка ─────────────────────────────
+
 /**
- * Вкладка «Служебное»: всё, что нужно, чтобы понять, ЧТО именно прочитал RD
- * и сколько на это ушло: прогон, файлы (сверка sha256), листы, выполнение.
- * Нет блока у RD — блок не показываем; нет значения — «—».
+ * Вкладка «Служебное»: всё, что нужно, чтобы понять, ЧТО именно прочитал RD и что потом
+ * вернула модель: прогон; заявки по файлам (request_id, X-Request-ID, состояние, sha256 у нас
+ * и у RD, модель и профиль промта из результата); листы (сквозной номер, файл, status, blank,
+ * reason, исполнители); попытки извлечения (модель, промт, токены, время, стоимость,
+ * finish_reason, ошибка; в раскрытии — листы, расхождения, ступень сжатия, попытки модели).
+ * Нет блока — «—» или пометка, а не ноль.
  */
 export function RdServiceTab({
   run,
-  status,
-  result,
+  parsed,
 }: {
   run: RdRunDetail;
-  status: RdParsedStatus;
-  /** `null` — прогон без результата (ошибка, отмена): показываем то, что есть в статусе. */
-  result: RdParsedResult | null;
+  /** `null` — результата OCR нет ни у одного файла (ошибка, отмена): листов не показываем. */
+  parsed: RdParsedRunResult | null;
 }) {
-  const execution = result?.execution ?? status.execution;
-  const fileRows = useMemo(() => buildRdFileRows(run, status, result), [run, status, result]);
-  const fileNames = useMemo(() => {
-    const m = new Map<number, string>();
-    for (const r of fileRows) if (r.name) m.set(r.fileIndex, r.name);
-    return m;
-  }, [fileRows]);
+  const files = useMemo(
+    () => new Map((parsed?.files ?? []).map((f) => [f.fileIndex, f])),
+    [parsed],
+  );
+  const names = useMemo(() => new Map(run.files.map((f) => [f.fileIndex, f.name])), [run.files]);
+  const fallback = useMemo(
+    () => new Map(run.files.map((f) => [f.fileIndex, f.pages.length])),
+    [run.files],
+  );
+  const seq = useMemo(() => sequencePages(parsed?.files ?? [], fallback), [parsed, fallback]);
 
-  const errorCode = run.errorCode ?? status.error?.code ?? null;
-  const errorMessage = run.errorMessage ?? status.error?.message ?? null;
-  // Одно и то же предупреждение бывает и у результата, и у статуса — статусные помечаем.
-  const warnings = [
-    ...(result?.warnings.service ?? []),
-    ...status.warnings.map((w) => `В статусе RD: ${w}`),
-  ];
-  const pages = result?.pages ?? null;
+  // Предупреждения разбора результата по файлам и статусов.
+  const warnings = useMemo(() => {
+    const out: string[] = [];
+    for (const f of parsed?.files ?? []) {
+      for (const w of f.warnings) out.push(`Файл ${f.fileIndex + 1}: ${w}`);
+      if (f.raw !== null && !f.isV1) {
+        out.push(
+          `Файл ${f.fileIndex + 1}: ${
+            f.schemaVersion ? `версия схемы ${f.schemaVersion}, не v1` : 'результат не разобрался'
+          } — смотрите вкладку JSON.`,
+        );
+      }
+    }
+    for (const r of run.ocrRequests) {
+      for (const w of parseRdStatus(r.lastStatus).warnings) {
+        out.push(`Файл ${r.fileIndex + 1}, статус RD: ${w}`);
+      }
+    }
+    return out;
+  }, [parsed, run.ocrRequests]);
 
   return (
     <div>
@@ -318,58 +500,44 @@ export function RdServiceTab({
 
       <Section title="Прогон">
         <Descriptions bordered size="small" column={{ xs: 1, md: 2 }}>
-          <Descriptions.Item label="Наш external_request_id">
+          <Descriptions.Item label="Префикс ключей заявок" span="filled">
             <span style={MONO}>{run.externalRequestId}</span>
           </Descriptions.Item>
-          <Descriptions.Item label="request_id у RD">
-            <span style={MONO}>{orDash(run.rdRequestId ?? result?.requestId)}</span>
-          </Descriptions.Item>
-          <Descriptions.Item label="Состояние">
-            {rdStateLabel(run.rdState ?? status.state)}
-          </Descriptions.Item>
-          <Descriptions.Item label="Тип документа">
-            {orDash(result?.documentType ?? status.documentType)}
-          </Descriptions.Item>
-          <Descriptions.Item label="Версия схемы">
-            {orDash(result?.schemaVersion)}
-          </Descriptions.Item>
+          <Descriptions.Item label="Состояние">{rdStateLabel(run.rdState)}</Descriptions.Item>
+          <Descriptions.Item label="Файлов">{run.ocrRequests.length}</Descriptions.Item>
           <Descriptions.Item label="Отправлено">{fmtDateTime(run.submittedAt)}</Descriptions.Item>
           <Descriptions.Item label="Готово">{fmtDateTime(run.finishedAt)}</Descriptions.Item>
-          <Descriptions.Item label="Сколько шло">{durationText(run, execution)}</Descriptions.Item>
-          <Descriptions.Item label="X-Request-ID" span="filled">
-            <span style={MONO}>{orDash(run.lastXRequestId)}</span>
+          <Descriptions.Item label="Сколько шло">{durationText(run)}</Descriptions.Item>
+          <Descriptions.Item label="OCR готов к извлечению">
+            {yesNo(run.ocrReady)}
           </Descriptions.Item>
-          {(errorCode || errorMessage) && (
+          {(run.errorCode || run.errorMessage) && (
             <Descriptions.Item label="Ошибка" span="filled">
-              {errorCode && <div>{rdErrorLabel(errorCode)}</div>}
-              {errorMessage && <div>{errorMessage}</div>}
+              {run.errorCode && <div>{rdErrorLabel(run.errorCode)}</div>}
+              {run.errorMessage && <div>{run.errorMessage}</div>}
             </Descriptions.Item>
           )}
         </Descriptions>
       </Section>
 
-      {fileRows.length > 0 && (
-        <Section title="Файлы">
-          <FilesTable rows={fileRows} />
-        </Section>
-      )}
+      <Section title="Заявки по файлам">
+        <RequestsTable run={run} files={files} />
+      </Section>
 
-      {pages && (
+      {parsed && seq.pages.length > 0 && (
         <Section title="Листы">
-          <Typography.Paragraph>
-            Листов всего: {orDash(pages.total)}. {failedPagesText(pages.failed)}
-          </Typography.Paragraph>
-          {pages.items && pages.items.length > 0 && (
-            <PagesTable items={pages.items} fileNames={fileNames} />
-          )}
+          <Typography.Paragraph>{`Листов всего: ${seq.pages.length}.`}</Typography.Paragraph>
+          <PagesTable pages={seq.pages} names={names} />
         </Section>
       )}
 
-      {execution && (
-        <Section title="Выполнение">
-          <RdExecutionBlock execution={execution} />
-        </Section>
-      )}
+      <Section title="Извлечение OpenRouter: попытки">
+        {run.extractions.length === 0 ? (
+          <Typography.Text type="secondary">Попыток извлечения не было.</Typography.Text>
+        ) : (
+          <AttemptsTable attempts={run.extractions} />
+        )}
+      </Section>
     </div>
   );
 }

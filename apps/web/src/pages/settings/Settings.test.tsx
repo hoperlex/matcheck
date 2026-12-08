@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 /**
- * «Настройки»: блок «Внешний сервис» и подсказка для RD (заготовка).
+ * «Настройки»: блок «Внешний сервис» и модель OpenRouter для окна RD.
  *
- * Держим: RD в переключателе недоступен и подписан; подсказка сохраняется
- * отдельным запросом, в котором ТОЛЬКО `rdPromptHint` (иначе «Сохранить» подсказки
- * молча переписал бы «Способ распознавания»), и наоборот; пустое поле — снятие
- * подсказки (null); без права правки поля и кнопка недоступны.
+ * Держим: RD в переключателе недоступен и подписан; модель сохраняется отдельным
+ * запросом, в котором ТОЛЬКО `rdOrModel` (иначе «Сохранить» модели молча переписал бы
+ * «Способ распознавания»), и наоборот; пустое поле — снятие настройки (null);
+ * placeholder — модель по умолчанию из ответа; поля «Подсказка для RD» больше нет;
+ * без права правки поле и кнопка недоступны.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -41,8 +42,14 @@ vi.mock('../../lib/usePwaInstall', () => ({
 
 const { default: SettingsPage } = await import('./Settings');
 
-const SETTINGS = { updParseMode: 'llm', externalService: 'openrouter', rdPromptHint: null };
-const HINT_LABEL = 'Подсказка для RD (prompt_hint)';
+const DEFAULT_MODEL = 'google/gemini-3-flash-preview';
+const SETTINGS = {
+  updParseMode: 'llm',
+  externalService: 'openrouter',
+  rdOrModel: null,
+  rdOrModelDefault: DEFAULT_MODEL,
+};
+const MODEL_LABEL = 'Модель OpenRouter для окна RD';
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -53,14 +60,14 @@ function renderPage() {
   );
 }
 
-const hintBox = () => screen.getByRole('textbox', { name: HINT_LABEL }) as HTMLTextAreaElement;
+const modelBox = () => screen.getByRole('textbox', { name: MODEL_LABEL }) as HTMLInputElement;
 /** «Сохранить» именно карточки «Внешний сервис» (такая же кнопка есть у «Хранения данных»). */
-const hintSave = () =>
-  within(hintBox().closest<HTMLElement>('.ant-card')!).getByRole('button', { name: 'Сохранить' });
+const modelSave = () =>
+  within(modelBox().closest<HTMLElement>('.ant-card')!).getByRole('button', { name: 'Сохранить' });
 
 async function ready() {
   renderPage();
-  await screen.findByRole('textbox', { name: HINT_LABEL });
+  await screen.findByRole('textbox', { name: MODEL_LABEL });
 }
 
 beforeEach(() => {
@@ -105,92 +112,93 @@ describe('Внешний сервис', () => {
     expect(h.put).not.toHaveBeenCalled();
   });
 
-  it('объяснение к подсказке на месте', async () => {
+  it('пояснение к модели на месте, поля «Подсказка для RD» нет', async () => {
     await ready();
-    expect(
-      screen.getByText(
-        'Уточнение к промту RD, без данных документов; смена подсказки — новый прогон.',
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText(/Пусто — по умолчанию/)).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: /Подсказка для RD/ })).toBeNull();
+    expect(screen.queryByText(/prompt_hint/)).toBeNull();
   });
 });
 
-describe('Подсказка для RD', () => {
+describe('Модель OpenRouter для окна RD', () => {
+  it('пусто: в поле ничего, placeholder — модель по умолчанию из ответа; «Сохранить» неактивна', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, rdOrModelDefault: 'vendor/default-model' });
+    await ready();
+    await waitFor(() => expect(modelBox().placeholder).toBe('vendor/default-model'));
+    expect(modelBox().value).toBe('');
+    expect((modelSave() as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('показывает сохранённое значение; «Сохранить» неактивна, пока не правили', async () => {
-    h.get.mockResolvedValue({ ...SETTINGS, rdPromptHint: 'Номер договора ищи в шапке' });
+    h.get.mockResolvedValue({ ...SETTINGS, rdOrModel: 'anthropic/claude-haiku-5.5' });
     await ready();
-    await waitFor(() => expect(hintBox().value).toBe('Номер договора ищи в шапке'));
-    expect((hintSave() as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect(modelBox().value).toBe('anthropic/claude-haiku-5.5'));
+    expect((modelSave() as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('счётчик и потолок: maxLength 2000, счёт идёт по тексту', async () => {
+  it('потолок: maxLength 200', async () => {
     await ready();
-    expect(hintBox().maxLength).toBe(2000);
-    expect(screen.getByTestId('rd-hint-counter').textContent).toBe('0 / 2000');
-    fireEvent.change(hintBox(), { target: { value: 'абвгд' } });
-    expect(screen.getByTestId('rd-hint-counter').textContent).toBe('5 / 2000');
+    expect(modelBox().maxLength).toBe(200);
   });
 
-  it('сохранение шлёт ТОЛЬКО rdPromptHint', async () => {
+  it('сохранение шлёт ТОЛЬКО rdOrModel (без пробелов по краям)', async () => {
     await ready();
-    fireEvent.change(hintBox(), { target: { value: 'Номер договора — в шапке' } });
-    fireEvent.click(hintSave());
+    fireEvent.change(modelBox(), { target: { value: '  qwen/qwen3.8-flash ' } });
+    fireEvent.click(modelSave());
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
-    expect(h.put).toHaveBeenCalledWith('/admin/settings', {
-      rdPromptHint: 'Номер договора — в шапке',
-    });
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', { rdOrModel: 'qwen/qwen3.8-flash' });
   });
 
-  it('пустое поле — снятие подсказки: rdPromptHint = null', async () => {
-    h.get.mockResolvedValue({ ...SETTINGS, rdPromptHint: 'была' });
+  it('пустое поле — снятие настройки: rdOrModel = null', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, rdOrModel: 'была/модель' });
     await ready();
-    await waitFor(() => expect(hintBox().value).toBe('была'));
-    fireEvent.change(hintBox(), { target: { value: '  ' } });
-    fireEvent.click(hintSave());
+    await waitFor(() => expect(modelBox().value).toBe('была/модель'));
+    fireEvent.change(modelBox(), { target: { value: '  ' } });
+    fireEvent.click(modelSave());
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
-    expect(h.put).toHaveBeenCalledWith('/admin/settings', { rdPromptHint: null });
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', { rdOrModel: null });
   });
 
   it('после успешного сохранения кнопка снова неактивна, поле показывает серверное значение', async () => {
     await ready();
-    fireEvent.change(hintBox(), { target: { value: 'новая' } });
-    h.put.mockResolvedValue({ ...SETTINGS, rdPromptHint: 'новая' });
-    fireEvent.click(hintSave());
-    await waitFor(() => expect((hintSave() as HTMLButtonElement).disabled).toBe(true));
-    expect(hintBox().value).toBe('новая');
+    fireEvent.change(modelBox(), { target: { value: 'new/model' } });
+    h.put.mockResolvedValue({ ...SETTINGS, rdOrModel: 'new/model' });
+    fireEvent.click(modelSave());
+    await waitFor(() => expect((modelSave() as HTMLButtonElement).disabled).toBe(true));
+    expect(modelBox().value).toBe('new/model');
   });
 
-  it('ответ PUT кладётся в кэш: перечитывание упало или не отвечает — в поле новый текст', async () => {
-    h.get.mockResolvedValueOnce({ ...SETTINGS, rdPromptHint: 'старая' });
-    h.put.mockResolvedValue({ ...SETTINGS, rdPromptHint: 'новая' });
+  it('ответ PUT кладётся в кэш: перечитывание упало или не отвечает — в поле новое значение', async () => {
+    h.get.mockResolvedValueOnce({ ...SETTINGS, rdOrModel: 'old/model' });
+    h.put.mockResolvedValue({ ...SETTINGS, rdOrModel: 'new/model' });
     // Любое повторное чтение настроек — сбой сети: страница не должна откатить поле.
     h.get.mockRejectedValue(new Error('network'));
     await ready();
-    await waitFor(() => expect(hintBox().value).toBe('старая'));
-    fireEvent.change(hintBox(), { target: { value: 'новая' } });
-    fireEvent.click(hintSave());
-    await waitFor(() => expect((hintSave() as HTMLButtonElement).disabled).toBe(true));
-    expect(hintBox().value).toBe('новая');
+    await waitFor(() => expect(modelBox().value).toBe('old/model'));
+    fireEvent.change(modelBox(), { target: { value: 'new/model' } });
+    fireEvent.click(modelSave());
+    await waitFor(() => expect((modelSave() as HTMLButtonElement).disabled).toBe(true));
+    expect(modelBox().value).toBe('new/model');
     // ...и не откатывается позже, когда повторное чтение (если оно было) отработало.
     await new Promise((r) => setTimeout(r, 50));
-    expect(hintBox().value).toBe('новая');
+    expect(modelBox().value).toBe('new/model');
   });
 
-  it('отказ сервера: набранный текст остаётся, можно повторить', async () => {
-    h.put.mockRejectedValue(new Error('Подсказка для RD длиннее 2000 символов'));
+  it('отказ сервера: набранное остаётся, можно повторить', async () => {
+    h.put.mockRejectedValue(new Error('Id модели OpenRouter должен быть вида vendor/model'));
     await ready();
-    fireEvent.change(hintBox(), { target: { value: 'длинная' } });
-    fireEvent.click(hintSave());
+    fireEvent.change(modelBox(), { target: { value: 'без-слэша' } });
+    fireEvent.click(modelSave());
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect((hintSave() as HTMLButtonElement).disabled).toBe(false));
-    expect(hintBox().value).toBe('длинная');
+    await waitFor(() => expect((modelSave() as HTMLButtonElement).disabled).toBe(false));
+    expect(modelBox().value).toBe('без-слэша');
   });
 });
 
-describe('Способ распознавания не смешивается с подсказкой', () => {
+describe('Способ распознавания не смешивается с моделью', () => {
   it('смена способа шлёт только updParseMode', async () => {
     await ready();
-    fireEvent.change(hintBox(), { target: { value: 'черновик подсказки, не сохранён' } });
+    fireEvent.change(modelBox(), { target: { value: 'черновик/модели, не сохранён' } });
     fireEvent.click(screen.getByRole('radio', { name: /Локально/ }));
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
     expect(h.put).toHaveBeenCalledWith('/admin/settings', { updParseMode: 'local' });
@@ -200,11 +208,11 @@ describe('Способ распознавания не смешивается с
 describe('права', () => {
   it('без права правки поле, «Сохранить» и переключатели недоступны', async () => {
     h.canEdit = false;
-    h.get.mockResolvedValue({ ...SETTINGS, rdPromptHint: 'есть' });
+    h.get.mockResolvedValue({ ...SETTINGS, rdOrModel: 'есть/модель' });
     await ready();
-    await waitFor(() => expect(hintBox().value).toBe('есть'));
-    expect(hintBox().disabled).toBe(true);
-    expect((hintSave() as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect(modelBox().value).toBe('есть/модель'));
+    expect(modelBox().disabled).toBe(true);
+    expect((modelSave() as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('radio', { name: 'OpenRouter' }) as HTMLInputElement).disabled).toBe(
       true,
     );

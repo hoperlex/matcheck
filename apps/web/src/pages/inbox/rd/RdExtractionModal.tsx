@@ -1,32 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Modal, Select, Space, Spin, Typography } from 'antd';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { RdRunDetail, RdRunSummary, RdRunsResponse } from '@matcheck/contracts';
+import type { RdRunSummary, RdRunsResponse } from '@matcheck/contracts';
 import { ApiError } from '../../../services/api';
 import {
   RD_POLL_MS,
   cancelRdRun,
   createRdDraft,
-  fetchRdResult,
   fetchRdRun,
   fetchRdRuns,
   isRdDeleted,
   isRdTransientError,
   rdErrorText,
-  rdResultKey,
   rdRunKey,
   rdRunSummary,
   rdRunsKey,
   sendRdRun,
 } from '../../../services/rdExtraction';
-import { fmtDateTime, rdErrorLabel, rdErrorName, rdStateLabel } from './rdLabels';
-import { parseRdStatus } from './rdResultParse';
+import { fmtDateTime, rdErrorName, rdStateLabel } from './rdLabels';
+import { hasLiveAttempt } from './rdProgress';
+import { RdFinishedView } from './RdFinishedView';
 import { RdPreview } from './RdPreview';
-import { RdResultTabs } from './RdResultTabs';
 import { RdRunProgress } from './RdRunProgress';
-import { RdServiceTab } from './RdServiceTab';
 
-const TERMINAL_RD_STATES = new Set(['completed', 'failed', 'canceled', 'expired']);
+/** Терминальные состояния заявки RD (в сводке прогона — итог по файлам). */
+const TERMINAL_RD_STATES = new Set([
+  'completed',
+  'completed_with_issues',
+  'failed',
+  'canceled',
+  'expired',
+]);
+
+/** Как долго после 409 «извлечение уже идёт» опрашиваем деталь, даже если живой попытки в ней не видно. */
+const EXTRACT_WAIT_MS = 60_000;
 
 /**
  * Подпись прогона в выборе: дата и в каком он состоянии. У завершённого прогона
@@ -40,11 +47,19 @@ export function runOptionLabel(r: RdRunSummary): string {
     status = 'черновик';
   } else if (r.phase === 'submitted') {
     status = r.rdState ? rdStateLabel(r.rdState) : 'отправлен';
+  } else if (r.errorCode === 'ocr_incomplete') {
+    // Результат не у всех файлов: сводного состояния RD нет (или сервер прежней версии отдал
+    // `completed_with_issues`), «Готово» писать нельзя — извлечение невозможно.
+    status = rdErrorName('ocr_incomplete');
   } else if (!r.hasResult) {
     if (r.rdState === 'canceled') status = 'отменена';
     else status = r.errorCode ? `ошибка: ${rdErrorName(r.errorCode)}` : 'без результата';
   } else if (r.rdState && TERMINAL_RD_STATES.has(r.rdState)) {
-    status = r.rdState === 'canceled' ? 'отменена, результат есть' : rdStateLabel(r.rdState);
+    // failed / canceled с результатом — частичный результат файлов, которые успели.
+    if (r.rdState === 'canceled') status = 'отменена, результат есть';
+    else if (r.rdState === 'failed' || r.rdState === 'expired') {
+      status = `${rdStateLabel(r.rdState).toLowerCase()}, частичный результат`;
+    } else status = rdStateLabel(r.rdState);
   } else {
     status = 'завершён';
   }
@@ -55,92 +70,6 @@ export function runOptionLabel(r: RdRunSummary): string {
 interface Banner {
   type: 'error' | 'warning';
   text: string;
-}
-
-// ───────────────────────────── завершённый прогон ─────────────────────────────
-
-function FinishedView({
-  run,
-  open,
-  rdAvailable,
-  creating,
-  onNewRun,
-}: {
-  run: RdRunDetail;
-  open: boolean;
-  /** RD настроен: можно начать новый прогон. Нет — прошлые результаты остаются доступны. */
-  rdAvailable: boolean;
-  creating: boolean;
-  onNewRun: () => void;
-}) {
-  // Результат забираем один раз: он неизменяем (ETag), а тело может быть большим
-  // и содержит данные документа — после закрытия окна его в памяти не держим.
-  const resultQ = useQuery({
-    queryKey: rdResultKey(run.id),
-    queryFn: () => fetchRdResult(run.id),
-    enabled: open && run.hasResult,
-    staleTime: Infinity,
-    gcTime: 0,
-    retry: false,
-    refetchOnWindowFocus: false,
-  });
-
-  const newRunButton = rdAvailable ? (
-    <Button type="primary" loading={creating} disabled={creating} onClick={onNewRun}>
-      Новый прогон
-    </Button>
-  ) : null;
-
-  if (!run.hasResult) {
-    const status = parseRdStatus(run.lastStatus);
-    const canceled = (run.rdState ?? status.state) === 'canceled';
-    const code = run.errorCode ?? status.error?.code ?? null;
-    const text = run.errorMessage ?? status.error?.message ?? null;
-    return (
-      <Space direction="vertical" size={16} style={{ width: '100%' }}>
-        <Alert
-          type={canceled ? 'warning' : 'error'}
-          showIcon
-          message={canceled ? 'Заявка отменена, результата нет' : 'Прогон завершён без результата'}
-          description={
-            code || text ? (
-              <>
-                {code && <div>{rdErrorLabel(code)}</div>}
-                {text && <div>{text}</div>}
-              </>
-            ) : undefined
-          }
-        />
-        {newRunButton && <div>{newRunButton}</div>}
-        <RdServiceTab run={run} status={status} result={null} />
-      </Space>
-    );
-  }
-
-  if (resultQ.isLoading || (!resultQ.data && !resultQ.isError)) {
-    return (
-      <div style={{ textAlign: 'center', padding: 24 }}>
-        <Spin /> <Typography.Text type="secondary">Загружаем результат…</Typography.Text>
-      </div>
-    );
-  }
-  if (resultQ.isError || !resultQ.data) {
-    return (
-      <Alert
-        type="error"
-        showIcon
-        message="Не удалось получить результат"
-        description={rdErrorText(resultQ.error)}
-        action={<Button onClick={() => void resultQ.refetch()}>Повторить</Button>}
-      />
-    );
-  }
-  return (
-    <Space direction="vertical" size={8} style={{ width: '100%' }}>
-      {newRunButton && <div>{newRunButton}</div>}
-      <RdResultTabs run={run} resultRaw={resultQ.data.resultRaw} />
-    </Space>
-  );
 }
 
 // ───────────────────────────── выбранный прогон ─────────────────────────────
@@ -176,6 +105,11 @@ function RdRunView({
   onGone: (runId: string) => void;
 }) {
   const qc = useQueryClient();
+  /**
+   * До какого момента опрашивать завершённый прогон, даже если живой попытки в нём не видно:
+   * 409 «извлечение уже идёт» и обрыв ожидания ответа — попытка идёт на сервере.
+   */
+  const pollUntilRef = useRef(0);
   // Своя пересборка или удаление черновика: сервер удаляет этот прогон до ответа (и ещё может
   // отменять заявку в RD до 10 с), так что опрос в это время получил бы 404 по прогону, который
   // мы же и убираем. Пока мутация идёт, прогон не опрашиваем и 404 не считаем «удалили в другой вкладке».
@@ -186,9 +120,10 @@ function RdRunView({
     enabled: open && !paused,
     staleTime: 2000,
     retry: false,
-    // Опрос раз в 5 с, пока прогон не завершён и окно открыто. Черновик опрашиваем тоже
-    // (запрос — одно чтение БД, в RD сервер за ним не ходит): так видно отправку из второй
-    // вкладки, смену подсказки, срок 24 ч и — главное — отправку, ответ на которую потерялся.
+    // Опрос раз в 5 с, пока прогон не завершён (или у завершённого идёт извлечение) и окно
+    // открыто. Черновик опрашиваем тоже (запрос — одно чтение БД, в RD сервер за ним не
+    // ходит): так видно отправку из второй вкладки, срок 24 ч и — главное — отправку, ответ
+    // на которую потерялся.
     // Прогон удалён (404) — опрашивать нечего. Фоновая вкладка не опрашивается (дефолт
     // react-query). Таймаут, обрыв сети и 5xx опрос не останавливают — в том числе когда
     // самая первая загрузка не удалась: следующая попытка через 5 с, без ручного «Повторить».
@@ -196,7 +131,14 @@ function RdRunView({
       const err = query.state.error;
       if (err instanceof ApiError && err.status === 404) return false;
       const data = query.state.data;
-      if (data) return data.phase !== 'finished' ? RD_POLL_MS : false;
+      if (data) {
+        if (data.phase !== 'finished') return RD_POLL_MS;
+        // Завершённый прогон опрашиваем, пока идёт извлечение (своё, из другой вкладки).
+        if (hasLiveAttempt(data.extractions) || Date.now() < pollUntilRef.current) {
+          return RD_POLL_MS;
+        }
+        return false;
+      }
       return err && isRdTransientError(err) ? RD_POLL_MS : false;
     },
   });
@@ -319,12 +261,18 @@ function RdRunView({
         <RdRunProgress run={run} cancelling={cancelling} onCancel={() => onCancel(run.id)} />
       )}
       {run.phase === 'finished' && (
-        <FinishedView
+        <RdFinishedView
           run={run}
           open={open}
+          // Деталь свежая: последний запрос удался (`success`: после неудачного перезапроса поверх
+          // прежних данных статус — `error`, хотя `isFetching` уже false) и перезапроса нет.
+          fresh={q.isSuccess && !q.isFetching}
           rdAvailable={rdAvailable}
           creating={rebuilding}
           onNewRun={onNewDraft}
+          onWait={() => {
+            pollUntilRef.current = Date.now() + EXTRACT_WAIT_MS;
+          }}
         />
       )}
     </Space>
@@ -334,9 +282,10 @@ function RdRunView({
 // ───────────────────────────── окно ─────────────────────────────
 
 /**
- * Служебное окно «Распознать в RD» (только admin): прогоны документа, превью
- * запроса, ход заявки, результат. RD не участвует в боевом конвейере, документ
- * и его позиции окно не меняет.
+ * Служебное окно «Распознать в RD» (только admin): прогоны документа, превью заявок по
+ * файлам, ход заявок и извлечения OpenRouter, результат (OCR RD v1 и поля документа от
+ * модели). RD и извлечение не участвуют в боевом конвейере, документ и его позиции окно
+ * не меняет.
  *
  * Закрытие — только крестиком (`keyboard={false}`, `maskClosable={false}`,
  * как у карточки). Запросы идут, только пока окно открыто.

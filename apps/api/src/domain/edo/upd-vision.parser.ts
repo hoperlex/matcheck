@@ -412,6 +412,18 @@ const RESPONSE_JSON_SCHEMA = {
 
 const SUPPORTED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
 
+/**
+ * Хвост vision-промта «КРИТИЧНО: формат ответа» — ровно один JSON-объект.
+ *
+ * Вынесен в экспорт, чтобы окно RD (domain/rd/or-extract.ts) добавляло ровно
+ * тот же текст, что и боевой parseUpdVision: два экземпляра строки со временем
+ * разошлись бы. Текст байт в байт прежний (тест upd-vision-body-identity).
+ */
+export const VISION_ANSWER_FORMAT_TAIL =
+  '\n\n# КРИТИЧНО: формат ответа\n' +
+  'Верни ровно ОДИН JSON-объект на верхнем уровне ({"docNumber":..., "items":[...]}).\n' +
+  'НЕ оборачивай его в массив. Ответ должен начинаться с символа `{`, а НЕ с `[`.';
+
 export type UpdVisionInput = {
   buffer: Buffer;
   mimeType: string;
@@ -569,11 +581,7 @@ export async function parseUpdVision(
   // если она всё-таки случится, unwrap при разборе JSON разворачивает
   // массив в объект (см. ниже). Хвост добавляется ТОЛЬКО для vision-flow,
   // прокручиваемый в БД промпт не меняем (text-parser его тоже использует).
-  const visionPromptText =
-    promptMeta.content +
-    '\n\n# КРИТИЧНО: формат ответа\n' +
-    'Верни ровно ОДИН JSON-объект на верхнем уровне ({"docNumber":..., "items":[...]}).\n' +
-    'НЕ оборачивай его в массив. Ответ должен начинаться с символа `{`, а НЕ с `[`.';
+  const visionPromptText = promptMeta.content + VISION_ANSWER_FORMAT_TAIL;
 
   // Одна попытка распознавания: один LLM-вызов + JSON.parse + unwrap +
   // Zod-валидация + ВСЕГДА запись отдельной строки в llm_calls (даже на
@@ -755,6 +763,17 @@ export type OpenRouterCallArgs = {
   files: { buffer: Buffer; mimeType: string }[];
   /** См. GeminiCallArgs.timeoutMs — дефолт тот же, VISION_ATTEMPT_TIMEOUT_MS. */
   timeoutMs?: number;
+  /**
+   * Попросить у OpenRouter учёт стоимости (`usage: {include: true}`). Нужен
+   * окну RD (domain/rd/or-extract.ts); боевые вызовы поле не передают, и их
+   * тело остаётся прежним байт в байт.
+   */
+  includeUsage?: boolean;
+  /**
+   * Усилие рассуждений (`reasoning: {effort}`). Боевые вызовы не передают;
+   * окно RD — только если замер моделей это оправдал.
+   */
+  reasoningEffort?: string;
 };
 
 export type VisionCallResult = {
@@ -824,7 +843,7 @@ export async function callGemini(args: GeminiCallArgs): Promise<VisionCallResult
  * Строка возвращается наружу и уходит в fetch как есть: мерить одно, а
  * отправлять другое — верный способ получить 413 на «проверенном» запросе.
  */
-function serializeOpenRouterBody(
+export function serializeOpenRouterBody(
   args: OpenRouterCallArgs,
   files: ReadonlyArray<{ buffer: Buffer; mimeType: string }>,
 ): { raw: string; bytes: number } {
@@ -846,6 +865,10 @@ function serializeOpenRouterBody(
     temperature: args.temperature,
     max_tokens: args.maxTokens,
     response_format: { type: 'json_object' as const },
+    // Необязательные поля идут В КОНЦЕ и только когда заданы: без них тело
+    // байт в байт прежнее (боевой путь).
+    ...(args.includeUsage ? { usage: { include: true } } : {}),
+    ...(args.reasoningEffort ? { reasoning: { effort: args.reasoningEffort } } : {}),
   };
   const raw = JSON.stringify(body);
   return { raw, bytes: Buffer.byteLength(raw, 'utf8') };
@@ -859,7 +882,7 @@ function serializeOpenRouterBody(
  * отправляем заведомо отказной запрос: сеть, время и деньги на нём тратить
  * незачем, а пользователю нужна причина, а не «повторите позже».
  */
-async function fitOpenRouterBody(
+export async function fitOpenRouterBody(
   args: OpenRouterCallArgs,
 ): Promise<{ raw: string; bytes: number; fit: { quality: number; scale: number } | null }> {
   let attempt = serializeOpenRouterBody(args, args.files);

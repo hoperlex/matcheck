@@ -3,7 +3,8 @@ import { Alert, Button, Descriptions, Popconfirm, Space, Spin, Table, Typography
 import { CheckCircleFilled, CloseCircleFilled, ExclamationCircleFilled } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import type { RdCheck, RdFile, RdRunDetail } from '@matcheck/contracts';
-import { DASH, fmtBytes, fmtPages, rdFileMethodLabel } from './rdLabels';
+import { DASH, fmtBytes, fmtPages, rdDocKindLabel, rdFileMethodLabel } from './rdLabels';
+import { extractionReasonText } from './RdExtractionRow';
 import { RdHash } from './RdHash';
 
 const MONO = {
@@ -49,9 +50,79 @@ const FILE_COLUMNS: ColumnsType<RdFile> = [
 ];
 
 /**
- * Превью запроса (только чтение): куда уйдёт, что уйдёт (тело `POST` готовой
- * строкой), из каких файлов собрано, что показали проверки по `capabilities`.
- * Токена и ссылки загрузки здесь нет и быть не может — сервер их не отдаёт.
+ * Блок «Извлечение» превью: вид документа → промт (`upd` / `m15`), модель из настройки, листов
+ * не больше предела. Не проходит — причина; отправить OCR при этом можно, извлечения не будет.
+ */
+function ExtractionBlock({ run }: { run: RdRunDetail }) {
+  const v = run.extraction;
+  return (
+    <div>
+      <Typography.Title level={5} style={{ marginTop: 0 }}>
+        Извлечение (OpenRouter)
+      </Typography.Title>
+      <Descriptions bordered size="small" column={{ xs: 1, md: 2 }}>
+        <Descriptions.Item label="Вид документа">{rdDocKindLabel(v.docKind)}</Descriptions.Item>
+        <Descriptions.Item label="Промт">
+          {v.promptDocKind ? <span style={MONO}>{v.promptDocKind}</span> : 'нет'}
+        </Descriptions.Item>
+        <Descriptions.Item label="Модель">
+          <span style={MONO}>{v.model}</span>
+        </Descriptions.Item>
+        <Descriptions.Item label="Листов">
+          {`${v.pageCount}, максимум ${v.maxPages}`}
+        </Descriptions.Item>
+      </Descriptions>
+      {v.available ? (
+        <Alert
+          style={{ marginTop: 8 }}
+          type="success"
+          showIcon
+          message="Когда RD вернёт текст по всем файлам, окно само запустит извлечение"
+        />
+      ) : (
+        <Alert
+          style={{ marginTop: 8 }}
+          type="warning"
+          showIcon
+          message={`Извлечение недоступно: ${extractionReasonText(v)}`}
+          description="Отправить файлы в RD при этом можно: текст OCR будет доступен для просмотра."
+        />
+      )}
+    </div>
+  );
+}
+
+/** Одно тело `POST /requests` готовой строкой; отступы добавлены только для чтения. */
+function RequestBody({ index, name, body }: { index: number; name: string; body: string }) {
+  const pretty = useMemo(() => prettyRequestBody(body), [body]);
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <Typography.Text strong>{`Файл ${index + 1}: ${name}`}</Typography.Text>
+      <pre
+        aria-label={`Тело запроса, файл ${index + 1}`}
+        style={{
+          margin: '4px 0 0',
+          padding: 8,
+          background: '#fafafa',
+          borderRadius: 4,
+          fontSize: 12,
+          whiteSpace: 'pre-wrap',
+          wordBreak: 'break-word',
+          maxHeight: 360,
+          overflow: 'auto',
+        }}
+      >
+        {pretty}
+      </pre>
+    </div>
+  );
+}
+
+/**
+ * Превью запроса (только чтение): куда уйдёт, из каких файлов собрано, что показали проверки
+ * по `capabilities` (по каждому файлу), тело `POST` каждого файла готовой строкой (RD OCR v1:
+ * заявка на файл) и блок «Извлечение». Токена и ссылки загрузки здесь нет и быть не может —
+ * сервер их не отдаёт.
  */
 export function RdPreview({
   run,
@@ -73,11 +144,11 @@ export function RdPreview({
   onRebuild: () => void;
   onDelete: () => void;
 }) {
-  const body = useMemo(() => prettyRequestBody(run.requestBody), [run.requestBody]);
+  const names = useMemo(() => new Map(run.files.map((f) => [f.fileIndex, f.name])), [run.files]);
   // Отправка из другой вкладки (`sendInProgress`) тоже занимает черновик: пересборка и удаление
   // получили бы заведомый 409.
   const busy = sending || rebuilding || deleting || run.sendInProgress;
-  const needsRebuild = run.promptHintChanged || run.draftExpired;
+  const needsRebuild = run.draftExpired;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -87,14 +158,6 @@ export function RdPreview({
           showIcon
           message="Черновику больше 24 часов"
           description="Файлы и проверки могли устареть. Пересоберите превью."
-        />
-      )}
-      {run.promptHintChanged && (
-        <Alert
-          type="warning"
-          showIcon
-          message="Подсказка в «Настройках» изменилась после сборки превью"
-          description="Уйдёт та, что в теле запроса ниже. Чтобы взять новую, пересоберите превью."
         />
       )}
       {run.errorMessage && (
@@ -149,29 +212,28 @@ export function RdPreview({
         )}
       </div>
 
+      <ExtractionBlock run={run} />
+
       <div>
         <Typography.Title level={5} style={{ marginTop: 0 }}>
-          Тело запроса POST /requests
+          Тела запросов POST /requests
         </Typography.Title>
         <Typography.Paragraph type="secondary" style={{ marginBottom: 4 }}>
-          Уйдёт в RD без изменений; отступы добавлены только для чтения.
+          Каждый файл уходит в RD отдельной заявкой, тело — без изменений; отступы добавлены только
+          для чтения.
         </Typography.Paragraph>
-        <pre
-          aria-label="Тело запроса"
-          style={{
-            margin: 0,
-            padding: 8,
-            background: '#fafafa',
-            borderRadius: 4,
-            fontSize: 12,
-            whiteSpace: 'pre-wrap',
-            wordBreak: 'break-word',
-            maxHeight: 360,
-            overflow: 'auto',
-          }}
-        >
-          {body}
-        </pre>
+        {run.ocrRequests.length === 0 ? (
+          <Typography.Text type="secondary">Заявок по файлам нет.</Typography.Text>
+        ) : (
+          run.ocrRequests.map((r) => (
+            <RequestBody
+              key={r.fileIndex}
+              index={r.fileIndex}
+              name={names.get(r.fileIndex) ?? DASH}
+              body={r.requestBody}
+            />
+          ))
+        )}
       </div>
 
       <div>

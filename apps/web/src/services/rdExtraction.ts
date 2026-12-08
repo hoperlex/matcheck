@@ -1,5 +1,7 @@
 import type {
   RdCancelResponse,
+  RdExtractRequest,
+  RdExtractResponse,
   RdRunDetail,
   RdRunResultResponse,
   RdRunSummary,
@@ -26,6 +28,12 @@ const SEND_TIMEOUT_MS = 330_000;
  */
 const POLL_TIMEOUT_MS = 210_000;
 const CANCEL_TIMEOUT_MS = 80_000;
+/**
+ * Извлечение OpenRouter: сервер держит запрос до ответа модели (бюджет 240 с — один вызов до
+ * 180 с и один повтор), поэтому у клиента 300 с. Оборванный запрос попытку не отменяет:
+ * сервер закроет её сам, результат будет в детали прогона.
+ */
+export const RD_EXTRACT_TIMEOUT_MS = 300_000;
 
 const BASE = '/admin/rd';
 
@@ -50,6 +58,23 @@ export const fetchRdResult = (runId: string) =>
 
 export const sendRdRun = (runId: string) =>
   api.post<RdRunDetail>(`${BASE}/runs/${runId}/send`, undefined, { timeoutMs: SEND_TIMEOUT_MS });
+
+/**
+ * Извлечь поля документа вызовом OpenRouter по тексту OCR. Новая попытка при каждом вызове:
+ * прежние сохраняются. 409 `extraction_in_progress` — попытка уже идёт (две вкладки):
+ * ждём и смотрим деталь прогона, не считаем ошибкой.
+ *
+ * `auto: true` — авто-запуск окна: тело `{ auto: true }`, и если у прогона уже есть любая
+ * попытка, сервер отвечает 409 `extraction_already_attempted` без новой попытки и без вызова
+ * модели («ровно один раз на прогон» держит сервер, а не только кэш этой вкладки). Кнопка
+ * «Извлечь заново» шлёт без тела.
+ */
+export const extractRdRun = (runId: string, opts: { auto?: boolean } = {}) =>
+  api.post<RdExtractResponse>(
+    `${BASE}/runs/${runId}/extract`,
+    opts.auto ? ({ auto: true } satisfies RdExtractRequest) : undefined,
+    { timeoutMs: RD_EXTRACT_TIMEOUT_MS },
+  );
 
 export const cancelRdRun = (runId: string) =>
   api.post<RdCancelResponse>(`${BASE}/runs/${runId}/cancel`, undefined, {
@@ -77,7 +102,7 @@ export function isRdDeleted(res: RdCancelResponse): res is { deleted: true } {
 }
 
 /** Что делал запрос: от этого зависит, что говорить при таймауте (дошёл ли запрос до RD). */
-export type RdRequestKind = 'poll' | 'draft' | 'send' | 'cancel' | 'other';
+export type RdRequestKind = 'poll' | 'draft' | 'send' | 'cancel' | 'extract' | 'other';
 
 /**
  * Отправка оборвалась без внятного ответа (таймаут, обрыв сети, 5xx без тела — рестарт API,
@@ -91,8 +116,28 @@ const TIMEOUT_TEXT: Record<RdRequestKind, string> = {
   draft: 'Сборка превью заняла слишком много времени. Повторите попытку.',
   send: SEND_UNCERTAIN_TEXT,
   cancel: 'Сервер не ответил на отмену вовремя. Обновите окно и проверьте состояние прогона.',
+  extract:
+    'Ответ на извлечение не дождались: попытка могла завершиться на сервере — состояние обновится при следующем опросе.',
   other: 'Сервер не ответил вовремя. Повторите попытку.',
 };
+
+/**
+ * 409 `extraction_in_progress`: по прогону уже идёт живая попытка (две вкладки, гонка). Не
+ * ошибка: окно ждёт и опрашивает деталь прогона.
+ */
+export function isRdExtractionInProgress(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && err.code === 'extraction_in_progress';
+}
+
+/**
+ * 409 `extraction_already_attempted`: авто-запуск (`auto: true`) отклонён, потому что у прогона
+ * уже есть попытка (другая вкладка, прошлое открытие окна). Не ошибка: деталь перечитывается.
+ */
+export function isRdExtractionAlreadyAttempted(err: unknown): boolean {
+  return (
+    err instanceof ApiError && err.status === 409 && err.code === 'extraction_already_attempted'
+  );
+}
 
 /** Сбой, который пройдёт сам: таймаут, обрыв сети, 5xx. Опрос в таких случаях не останавливаем. */
 export function isRdTransientError(err: unknown): boolean {

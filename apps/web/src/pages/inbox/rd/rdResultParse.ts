@@ -1,20 +1,26 @@
 /**
- * Терпимый разбор ответов RD в браузере (план, п. 1.8).
+ * Терпимый разбор данных окна «Распознать в RD» в браузере (OCR v1 + извлечение OpenRouter).
  *
- * Сервер отдаёт результат и последний статус как есть (`resultRaw` строкой,
- * `lastStatus` без схемы): RD добавляет поля (`execution`, `pages.items`,
- * `files[]`, `ocr_text`), и жёсткая схема на нашей стороне ломала бы окно при
- * каждом таком расширении. Поэтому каждая часть разбирается своим `safeParse`
- * с `.passthrough()`: не разобралась часть — предупреждение у её вкладки,
- * остальное показываем. Элементы массивов разбираются по одному: одна
- * кривая таблица не прячет остальные.
+ * Сервер отдаёт результат OCR каждого файла и последний статус RD как есть (`resultRaw`
+ * строкой, `lastStatus` без схемы), а ответ модели извлечения — как сохранён (`result`):
+ * RD и модели добавляют поля (`layout`, `executors`, незнакомые ключи), и жёсткая схема на
+ * нашей стороне ломала бы окно при каждом таком расширении. Поэтому каждая часть
+ * разбирается своим `safeParse` с `.passthrough()`: не разобралась часть — предупреждение
+ * у её вкладки, остальное показываем. Элементы массивов разбираются по одному: один
+ * кривой лист или позиция не прячет остальные. Другая версия схемы — не разбираем, а
+ * показываем JSON.
  *
- * Значения не нормализуются: даты, суммы, ИНН — строки как напечатаны.
+ * Значения не нормализуются (правило «без автоправки чисел»): даты, суммы, ИНН и
+ * количества — как напечатаны RD или вернула модель.
  */
 import { z } from 'zod';
-import type { RdRunDetail } from '@matcheck/contracts';
+import type { RdRunResultResponse } from '@matcheck/contracts';
 
-export const RD_SCHEMA_V2 = 'rdweb.document_extraction.v2';
+/** Версия схемы результата OCR файла, которую окно разбирает (контракт RD §3 `GET /result`). */
+export const RD_SCHEMA_OCR_V1 = 'rdweb.document_ocr.result.v1';
+
+/** Версия метки листов попытки извлечения (`rd_or_extractions.pages.v`). */
+export const RD_ATTEMPT_PAGES_V = 1;
 
 const optStr = z.string().nullable().optional();
 /** Число; число строкой («0») тоже принимаем — RD «значения не нормализует». */
@@ -24,187 +30,13 @@ const optNum = z.preprocess(
 );
 const optBool = z.boolean().nullable().optional();
 
-// ───────────────────────────── схемы частей ─────────────────────────────
-
-const StageSchema = z.object({ name: optStr, sec: optNum, queue_wait_sec: optNum }).passthrough();
-const ModelSchema = z.object({ stage: optStr, name: optStr, prompt_version: optStr }).passthrough();
-export type RdStage = z.infer<typeof StageSchema>;
-export type RdModel = z.infer<typeof ModelSchema>;
-/** Этапы и модели разбираются поэлементно (см. `parseExecution`), поэтому шапка — отдельно. */
-const ExecutionHeadSchema = z
-  .object({
-    queued_at: optStr,
-    started_at: optStr,
-    completed_at: optStr,
-    total_sec: optNum,
-    pool_wait_sec: optNum,
-    queue_wait_sec: optNum,
-    stages: z.unknown().optional(),
-    models: z.unknown().optional(),
-  })
-  .passthrough();
-export interface RdExecution {
-  queued_at?: string | null;
-  started_at?: string | null;
-  completed_at?: string | null;
-  total_sec?: number | null;
-  pool_wait_sec?: number | null;
-  queue_wait_sec?: number | null;
-  stages?: RdStage[] | null;
-  models?: RdModel[] | null;
-  /**
-   * Сколько этапов из `stages[]` разбор отбросил (не объект и т. п.). Их секунды неизвестны,
-   * поэтому «служебные переходы RD» при `> 0` не считаются: иначе пропавший этап превратился
-   * бы в «переходы».
-   */
-  stagesSkipped?: number;
-}
-
-const PageItemSchema = z
-  .object({
-    page_index: optNum,
-    file_index: optNum,
-    status: optStr,
-    failure_code: optStr,
-    ocr_status: optStr,
-    image_downscaled: optBool,
-    ocr_text_truncated: optBool,
-    ocr_tokens: optNum,
-    extract_prompt_tokens: optNum,
-    extract_completion_tokens: optNum,
-    attempts: optNum,
-    ocr_text: optStr,
-  })
-  .passthrough();
-export type RdPageItem = z.infer<typeof PageItemSchema>;
-
-const PagesSchema = z
-  .object({
-    total: optNum,
-    // failed и items разбираются отдельно: кривой элемент одного не прячет другое (см. parseRdResult)
-    failed: z.unknown().optional(),
-    items: z.unknown().optional(),
-  })
-  .passthrough();
-
-const ResultFileSchema = z
-  .object({
-    file_index: optNum,
-    file_name: optStr,
-    content_sha256: optStr,
-    page_count: optNum,
-  })
-  .passthrough();
-export type RdResultFile = z.infer<typeof ResultFileSchema>;
-
-const StatusFileSchema = z
-  .object({
-    file_index: optNum,
-    file_name: optStr,
-    mime_type: optStr,
-    detected_mime_type: optStr,
-    size_bytes: optNum,
-    declared_sha256: optStr,
-    content_sha256: optStr,
-    page_count: optNum,
-  })
-  .passthrough();
-export type RdStatusFile = z.infer<typeof StatusFileSchema>;
-
-// Поля и таблицы лениво: значения приводятся к строке (`scalarText`), кривое — пропускается по одному.
-const FieldSchema = z
-  .object({ name: z.unknown(), content: z.unknown(), page_index: optNum })
-  .passthrough();
-const TableSchema = z
-  .object({ name: z.unknown(), page_index: optNum, columns: z.unknown(), rows: z.unknown() })
-  .passthrough();
-
-const StatusErrorSchema = z.object({ code: optStr, message: optStr }).passthrough();
-const ProgressSchema = z.object({ run_kind: optStr }).passthrough();
-
-// ───────────────────────────── модели для UI ─────────────────────────────
-
-export interface RdField {
-  name: string | null;
-  content: string | null;
-  pageIndex: number | null;
-}
-
-export interface RdTable {
-  /** Номер таблицы в `tables[]` результата (с 0) — по нему строки уходят на сортировку. */
-  tableIndex: number;
-  name: string | null;
-  pageIndex: number | null;
-  /** Шапка как пришла: пустая строка — пустой заголовок. */
-  columns: string[];
-  /** Подписи колонок для показа: пустая шапка — «(без шапки) №k». Длина = число колонок. */
-  headers: string[];
-  /** Строки, которые удалось разобрать (не-массив пропущен). */
-  rows: string[][];
-  /** Номер каждой строки `rows` в исходном `rows[]` результата — по нему строки уходят на сортировку. */
-  rowIndexes: number[];
-  /** Что в таблице пришло не так (для предупреждения у вкладки); пусто — всё разобрано. */
-  issues: string[];
-}
-
-/** Строка таблицы, выбранная для сортировки (раздел 2 плана; панель — блок Б5). */
-export interface RdSelectedRow {
-  tableIndex: number;
-  rowIndex: number;
-  table: { name: string | null; pageIndex: number | null };
-  columns: string[];
-  row: string[];
-}
-
-export interface RdPagesInfo {
-  total: number | null;
-  /** Индексы листов без ответа модели (с 0). `null` — RD не прислал. */
-  failed: number[] | null;
-  /** `null` — блока `pages.items` нет (RD его не прислал). */
-  items: RdPageItem[] | null;
-}
-
-export interface RdParsedResult {
-  /** `resultRaw` с отступами, если это JSON; иначе как пришло. */
-  pretty: string;
-  jsonOk: boolean;
-  schemaVersion: string | null;
-  /** Только v2 разбирается по вкладкам; остальное — вкладка JSON с предупреждением. */
-  isV2: boolean;
-  requestId: string | null;
-  documentType: string | null;
-  contentSha256: string | null;
-  title: string | null;
-  fields: RdField[] | null;
-  tables: RdTable[] | null;
-  execution: RdExecution | null;
-  pages: RdPagesInfo | null;
-  files: RdResultFile[] | null;
-  warnings: { service: string[]; document: string[]; tables: string[] };
-}
-
-export interface RdParsedStatus {
-  state: string | null;
-  documentType: string | null;
-  terminal: boolean | null;
-  runKind: string | null;
-  waitingReason: string | null;
-  deadlineAt: string | null;
-  pollAfterSec: number | null;
-  error: { code: string | null; message: string | null } | null;
-  file: RdStatusFile | null;
-  files: RdStatusFile[];
-  execution: RdExecution | null;
-  warnings: string[];
-}
-
 // ───────────────────────────── вспомогательное ─────────────────────────────
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** Ячейка таблицы → строка. Пусто (`null`) — пустая строка, не «null». */
+/** Значение → строка. Пусто (`null`) — пустая строка, не «null»; объект — его JSON. */
 export function cellValue(v: unknown): string {
   if (v === null || v === undefined) return '';
   if (typeof v === 'string') return v;
@@ -216,17 +48,26 @@ function strOrNull(v: unknown): string | null {
   return typeof v === 'string' ? v : null;
 }
 
-/** Значение поля → строка для показа; `null` — значения нет. */
+/** Значение поля → строка для показа «как есть»; `null` — значения нет. */
 function scalarText(v: unknown): string | null {
   if (v === null || v === undefined) return null;
   return cellValue(v);
 }
 
-/** Номер листа/таблицы: число или число строкой; иначе нет значения. */
-function indexOrNull(v: unknown): number | null {
+/** Число или число строкой; иначе нет значения. */
+function numOrNull(v: unknown): number | null {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
   return null;
+}
+
+/** JSON с отступами; не JSON — как пришло. */
+export function prettyJson(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
 }
 
 /** Разбор массива по одному элементу: кривые считаем, остальные берём. */
@@ -245,117 +86,116 @@ function parseEach<S extends z.ZodTypeAny>(
   return { ok, bad };
 }
 
-function parseExecution(raw: unknown, warnings: string[]): RdExecution | null {
-  if (raw === undefined || raw === null) return null;
-  const head = ExecutionHeadSchema.safeParse(raw);
-  if (!head.success) {
-    warnings.push('Блок «Выполнение» (execution) не разобран — смотрите вкладку JSON.');
-    return null;
-  }
-  const { stages: rawStages, models: rawModels, ...rest } = head.data;
-  const out: RdExecution = { ...rest };
-  if (rawStages !== undefined && rawStages !== null) {
-    const stages = parseEach(rawStages, StageSchema);
-    if (!stages) {
-      warnings.push('Этапы выполнения (execution.stages) пришли не списком.');
-    } else {
-      out.stages = stages.ok.map(({ value }) => value);
-      if (stages.bad > 0) {
-        out.stagesSkipped = stages.bad;
-        warnings.push(`Не разобрано этапов в execution.stages: ${stages.bad} — они есть в JSON.`);
-      }
-    }
-  }
-  if (rawModels !== undefined && rawModels !== null) {
-    const models = parseEach(rawModels, ModelSchema);
-    if (!models) {
-      warnings.push('Модели выполнения (execution.models) пришли не списком.');
-    } else {
-      out.models = models.ok.map(({ value }) => value);
-      if (models.bad > 0) {
-        warnings.push(`Не разобрано моделей в execution.models: ${models.bad} — они есть в JSON.`);
-      }
-    }
-  }
-  return out;
+// ───────────────────────────── результат OCR файла ─────────────────────────────
+
+const ExecutorSchema = z.object({ phase: optStr, endpoint_id: optStr, kind: optStr }).passthrough();
+const OcrPageSchema = z
+  .object({
+    page_index: optNum,
+    status: optStr,
+    markdown: optStr,
+    text: optStr,
+    blank: optBool,
+    reason: optStr,
+    layout: z.unknown().optional(),
+    executors: z.unknown().optional(),
+  })
+  .passthrough();
+const RecognitionSchema = z
+  .object({ job_id: optStr, model_id: optStr, prompt_profile_id: optStr, refinement: optBool })
+  .passthrough();
+
+/** Исполнитель листа (`executors[]`): где посчитана страница — служебное поле RD. */
+export interface RdExecutor {
+  phase: string | null;
+  endpointId: string | null;
+  kind: string | null;
 }
 
-/**
- * Таблица: колонки по индексу, число = max(шапка, самая длинная строка).
- * Строка, пришедшая не массивом, пропускается (с пометкой в `issues`), остальные
- * остаются на своих исходных номерах (`rowIndexes`).
- */
-export function buildRdTable(
-  raw: { name?: unknown; page_index?: unknown; columns?: unknown; rows?: unknown },
-  tableIndex: number,
-): RdTable {
-  const issues: string[] = [];
-  const label = `Таблица ${tableIndex + 1}`;
-
-  let columns: string[] = [];
-  if (Array.isArray(raw.columns)) {
-    columns = raw.columns.map(cellValue);
-  } else if (raw.columns !== undefined && raw.columns !== null) {
-    issues.push(`${label}: шапка пришла не списком.`);
-  }
-
-  const rows: string[][] = [];
-  const rowIndexes: number[] = [];
-  if (Array.isArray(raw.rows)) {
-    let skipped = 0;
-    raw.rows.forEach((row, rowIndex) => {
-      if (Array.isArray(row)) {
-        rows.push(row.map(cellValue));
-        rowIndexes.push(rowIndex);
-      } else {
-        skipped += 1;
-      }
-    });
-    if (skipped > 0) issues.push(`${label}: пропущено строк, пришедших не списком: ${skipped}.`);
-  } else if (raw.rows !== undefined && raw.rows !== null) {
-    issues.push(`${label}: строки пришли не списком.`);
-  }
-
-  const colCount = Math.max(columns.length, ...rows.map((r) => r.length), 0);
-  const headers = Array.from({ length: colCount }, (_, k) => {
-    const title = columns[k] ?? '';
-    return title.trim() === '' ? `(без шапки) №${k + 1}` : title;
-  });
-  return {
-    tableIndex,
-    name: scalarText(raw.name),
-    pageIndex: indexOrNull(raw.page_index),
-    columns,
-    headers,
-    rows,
-    rowIndexes,
-    issues,
-  };
+/** Лист результата OCR. `layout` не разбираем и не рисуем — только признак «разметка есть». */
+export interface RdOcrPage {
+  /** `page_index` RD — с нуля внутри файла. */
+  pageIndex: number;
+  status: string | null;
+  markdown: string | null;
+  text: string | null;
+  blank: boolean | null;
+  reason: string | null;
+  hasLayout: boolean;
+  executors: RdExecutor[];
 }
 
-// ───────────────────────────── разбор результата ─────────────────────────────
+export interface RdRecognition {
+  jobId: string | null;
+  modelId: string | null;
+  promptProfileId: string | null;
+  refinement: boolean | null;
+}
 
-export function parseRdResult(resultRaw: string): RdParsedResult {
-  const out: RdParsedResult = {
-    pretty: resultRaw,
+/** Результат OCR одного файла прогона. */
+export interface RdParsedOcrFile {
+  fileIndex: number;
+  /** Тело как пришло от RD; нет результата у файла — null. */
+  raw: string | null;
+  etag: string | null;
+  jsonOk: boolean;
+  /** `raw` с отступами, если это JSON; иначе как пришло (пусто у файла без результата). */
+  pretty: string;
+  schemaVersion: string | null;
+  /** Разбирается только v1; остальное — вкладка JSON с предупреждением. */
+  isV1: boolean;
+  requestId: string | null;
+  state: string | null;
+  pageCount: number | null;
+  /** `null` — листы не разобраны (нет результата, не JSON или другая версия схемы). */
+  pages: RdOcrPage[] | null;
+  recognition: RdRecognition | null;
+  generatedAt: string | null;
+  warnings: string[];
+}
+
+function parseExecutors(raw: unknown, warnings: string[], label: string): RdExecutor[] {
+  if (raw === undefined || raw === null) return [];
+  const each = parseEach(raw, ExecutorSchema);
+  if (!each) {
+    warnings.push(`${label}: executors пришли не списком.`);
+    return [];
+  }
+  if (each.bad > 0) warnings.push(`${label}: не разобрано исполнителей: ${each.bad}.`);
+  return each.ok.map(({ value }) => ({
+    phase: value.phase ?? null,
+    endpointId: value.endpoint_id ?? null,
+    kind: value.kind ?? null,
+  }));
+}
+
+/** Результат OCR файла (`files[].resultRaw` из `/result`). `null` — результата у файла нет. */
+export function parseOcrFile(
+  fileIndex: number,
+  raw: string | null,
+  etag: string | null = null,
+): RdParsedOcrFile {
+  const out: RdParsedOcrFile = {
+    fileIndex,
+    raw,
+    etag,
     jsonOk: false,
+    pretty: raw ?? '',
     schemaVersion: null,
-    isV2: false,
+    isV1: false,
     requestId: null,
-    documentType: null,
-    contentSha256: null,
-    title: null,
-    fields: null,
-    tables: null,
-    execution: null,
+    state: null,
+    pageCount: null,
     pages: null,
-    files: null,
-    warnings: { service: [], document: [], tables: [] },
+    recognition: null,
+    generatedAt: null,
+    warnings: [],
   };
+  if (raw === null) return out;
 
   let root: unknown;
   try {
-    root = JSON.parse(resultRaw);
+    root = JSON.parse(raw);
   } catch {
     return out;
   }
@@ -364,247 +204,548 @@ export function parseRdResult(resultRaw: string): RdParsedResult {
   if (!isRecord(root)) return out;
 
   out.schemaVersion = strOrNull(root.schema_version);
-  out.isV2 = out.schemaVersion === RD_SCHEMA_V2;
+  out.isV1 = out.schemaVersion === RD_SCHEMA_OCR_V1;
+  // Не v1 — разбор по листам не делаем: поля другой версии нам не известны.
+  if (!out.isV1) return out;
+
   out.requestId = strOrNull(root.request_id);
-  out.documentType = strOrNull(root.document_type);
-  out.contentSha256 = strOrNull(root.content_sha256);
-  // Не v2 — разбор по вкладкам не делаем: поля другой версии нам не известны.
-  if (!out.isV2) return out;
+  out.state = strOrNull(root.state);
+  out.pageCount = numOrNull(root.page_count);
+  out.generatedAt = strOrNull(root.generated_at);
 
-  const w = out.warnings;
-
-  // Документ
-  out.title = strOrNull(root.title);
-  if (root.fields === undefined || root.fields === null) {
-    out.fields = [];
-  } else {
-    const fields = parseEach(root.fields, FieldSchema);
-    if (!fields) {
-      w.document.push('Поле fields пришло не списком — смотрите вкладку JSON.');
+  if (root.recognition !== undefined && root.recognition !== null) {
+    const rec = RecognitionSchema.safeParse(root.recognition);
+    if (rec.success) {
+      out.recognition = {
+        jobId: rec.data.job_id ?? null,
+        modelId: rec.data.model_id ?? null,
+        promptProfileId: rec.data.prompt_profile_id ?? null,
+        refinement: rec.data.refinement ?? null,
+      };
     } else {
-      out.fields = fields.ok.map(({ value }) => ({
-        name: scalarText(value.name),
-        content: scalarText(value.content),
-        pageIndex: value.page_index ?? null,
-      }));
-      if (fields.bad > 0) {
-        w.document.push(`Не разобрано полей: ${fields.bad} — они есть на вкладке JSON.`);
-      }
+      out.warnings.push('Блок recognition не разобран — смотрите вкладку JSON.');
     }
   }
 
-  // Таблицы
-  if (root.tables === undefined || root.tables === null) {
-    out.tables = [];
-  } else {
-    const tables = parseEach(root.tables, TableSchema);
-    if (!tables) {
-      w.tables.push('Поле tables пришло не списком — смотрите вкладку JSON.');
-    } else {
-      out.tables = tables.ok.map(({ value, index }) => buildRdTable(value, index));
-      for (const t of out.tables) w.tables.push(...t.issues);
-      if (tables.bad > 0) {
-        w.tables.push(`Не разобрано таблиц: ${tables.bad} — они есть на вкладке JSON.`);
-      }
-    }
+  const pages = parseEach(root.pages, OcrPageSchema);
+  if (!pages) {
+    out.warnings.push('Поле pages пришло не списком — смотрите вкладку JSON.');
+    out.pages = [];
+    return out;
   }
-
-  // Служебное: execution, pages, files
-  out.execution = parseExecution(root.execution, w.service);
-
-  if (root.pages !== undefined && root.pages !== null) {
-    const pages = PagesSchema.safeParse(root.pages);
-    if (!pages.success) {
-      w.service.push('Блок «Листы» (pages) не разобран — смотрите вкладку JSON.');
-    } else {
-      let items: RdPageItem[] | null = null;
-      if (pages.data.items !== undefined && pages.data.items !== null) {
-        const parsed = parseEach(pages.data.items, PageItemSchema);
-        if (!parsed) {
-          w.service.push('Список листов (pages.items) пришёл не списком.');
-        } else {
-          items = parsed.ok.map(({ value }) => value);
-          if (parsed.bad > 0) {
-            w.service.push(`Не разобрано листов в pages.items: ${parsed.bad}.`);
-          }
-        }
-      }
-      // pages.failed — отдельно от items: лишний элемент не числом не прячет «Листы».
-      let failed: number[] | null = null;
-      if (pages.data.failed !== undefined && pages.data.failed !== null) {
-        if (Array.isArray(pages.data.failed)) {
-          const nums = pages.data.failed.map(indexOrNull);
-          failed = nums.filter((n): n is number => n !== null);
-          const bad = nums.length - failed.length;
-          if (bad > 0) w.service.push(`В pages.failed пропущено значений не числом: ${bad}.`);
-        } else {
-          w.service.push('Список pages.failed пришёл не списком.');
-        }
-      }
-      out.pages = { total: pages.data.total ?? null, failed, items };
-    }
+  if (pages.bad > 0) {
+    out.warnings.push(`Не разобрано листов: ${pages.bad} — они есть на вкладке JSON.`);
   }
-
-  if (root.files !== undefined && root.files !== null) {
-    const files = parseEach(root.files, ResultFileSchema);
-    if (!files) {
-      w.service.push('Список файлов (files) не разобран.');
-    } else {
-      out.files = files.ok.map(({ value }) => value);
-      if (files.bad > 0) w.service.push(`Не разобрано файлов в files: ${files.bad}.`);
-    }
-  }
-
+  out.pages = pages.ok
+    .map(({ value, index }): RdOcrPage => {
+      const pageIndex = value.page_index ?? null;
+      if (pageIndex === null) {
+        out.warnings.push(`У листа №${index + 1} нет page_index — номер взят по порядку в списке.`);
+      }
+      return {
+        pageIndex: pageIndex ?? index,
+        status: value.status ?? null,
+        markdown: value.markdown ?? null,
+        text: value.text ?? null,
+        blank: value.blank ?? null,
+        reason: value.reason ?? null,
+        hasLayout: value.layout !== undefined && value.layout !== null,
+        executors: parseExecutors(
+          value.executors,
+          out.warnings,
+          `Лист ${(pageIndex ?? index) + 1}`,
+        ),
+      };
+    })
+    .sort((a, b) => a.pageIndex - b.pageIndex);
   return out;
 }
 
-// ───────────────────────────── разбор статуса ─────────────────────────────
+/** Ответ `GET /runs/:id/result` в разобранном виде. */
+export interface RdParsedRunResult {
+  /** Все файлы состава по порядку `fileIndex`; у файла без результата `raw === null`. */
+  files: RdParsedOcrFile[];
+  /** Сырые ответы OpenRouter по номеру попытки; нет вызова — null. */
+  extractionRaws: Map<number, string | null>;
+}
 
+export function parseRunResult(res: RdRunResultResponse): RdParsedRunResult {
+  const files = [...(Array.isArray(res.files) ? res.files : [])]
+    .sort((a, b) => a.fileIndex - b.fileIndex)
+    .map((f) => parseOcrFile(f.fileIndex, f.resultRaw ?? null, f.resultEtag ?? null));
+  const extractionRaws = new Map<number, string | null>();
+  for (const r of Array.isArray(res.extractionRaws) ? res.extractionRaws : []) {
+    extractionRaws.set(r.attemptNo, r.responseRaw ?? null);
+  }
+  return { files, extractionRaws };
+}
+
+/** Лист в сквозной нумерации документа (файлы по порядку, листы внутри файла по `page_index`). */
+export interface RdSeqPage {
+  /** Сквозной номер с 1: листы предыдущих файлов + `page_index` + 1. */
+  seqNo: number;
+  fileIndex: number;
+  page: RdOcrPage;
+}
+
+/**
+ * Сквозная нумерация листов. Смещение файла — число листов предыдущих файлов: из
+ * результата (`page_count`, иначе число листов в `pages[]`), а у файла без результата — из
+ * состава (`fallbackCounts[fileIndex]`).
+ */
+export function sequencePages(
+  files: readonly RdParsedOcrFile[],
+  fallbackCounts: ReadonlyMap<number, number> = new Map(),
+): { pages: RdSeqPage[]; offsets: Map<number, number> } {
+  const pages: RdSeqPage[] = [];
+  const offsets = new Map<number, number>();
+  let offset = 0;
+  for (const f of files) {
+    offsets.set(f.fileIndex, offset);
+    for (const p of f.pages ?? []) {
+      pages.push({ seqNo: offset + p.pageIndex + 1, fileIndex: f.fileIndex, page: p });
+    }
+    offset += f.pageCount ?? f.pages?.length ?? fallbackCounts.get(f.fileIndex) ?? 0;
+  }
+  return { pages, offsets };
+}
+
+// ───────────────────────────── статус заявки файла ─────────────────────────────
+
+const StatusPagesSchema = z
+  .object({ total: optNum, recognized: optNum, failed: optNum })
+  .passthrough();
+const StatusErrorSchema = z.object({ code: optStr, message: optStr }).passthrough();
+const StatusFileSchema = z
+  .object({
+    file_name: optStr,
+    mime_type: optStr,
+    detected_mime_type: optStr,
+    size_bytes: optNum,
+    sha256: optStr,
+  })
+  .passthrough();
+
+export interface RdParsedStatus {
+  state: string | null;
+  terminal: boolean | null;
+  resultAvailable: boolean | null;
+  /** Листов: всего / распознано / не распознано (`pages`); `null` — блока нет. */
+  pages: { total: number | null; recognized: number | null; failed: number | null } | null;
+  waitingReason: string | null;
+  pollAfterSec: number | null;
+  cancelRequested: boolean | null;
+  error: { code: string | null; message: string | null } | null;
+  /** Файл, как его увидел RD (`file`): sha256 у RD для сверки с нашим. */
+  file: {
+    fileName: string | null;
+    mimeType: string | null;
+    detectedMimeType: string | null;
+    sizeBytes: number | null;
+    sha256: string | null;
+  } | null;
+  warnings: string[];
+}
+
+/** Последний статус заявки файла (`ocrRequests[].lastStatus`, сырой статус RD v1). */
 export function parseRdStatus(lastStatus: unknown): RdParsedStatus {
   const out: RdParsedStatus = {
     state: null,
-    documentType: null,
     terminal: null,
-    runKind: null,
+    resultAvailable: null,
+    pages: null,
     waitingReason: null,
-    deadlineAt: null,
     pollAfterSec: null,
+    cancelRequested: null,
     error: null,
     file: null,
-    files: [],
-    execution: null,
     warnings: [],
   };
   if (!isRecord(lastStatus)) return out;
 
   out.state = strOrNull(lastStatus.state);
-  out.documentType = strOrNull(lastStatus.document_type);
   out.terminal = typeof lastStatus.terminal === 'boolean' ? lastStatus.terminal : null;
+  out.resultAvailable =
+    typeof lastStatus.result_available === 'boolean' ? lastStatus.result_available : null;
   out.waitingReason = strOrNull(lastStatus.waiting_reason);
-  out.deadlineAt = strOrNull(lastStatus.deadline_at);
-  out.pollAfterSec =
-    typeof lastStatus.poll_after_sec === 'number' ? lastStatus.poll_after_sec : null;
+  out.pollAfterSec = numOrNull(lastStatus.poll_after_sec);
+  out.cancelRequested =
+    typeof lastStatus.cancel_requested === 'boolean' ? lastStatus.cancel_requested : null;
 
-  if (lastStatus.progress !== undefined && lastStatus.progress !== null) {
-    const p = ProgressSchema.safeParse(lastStatus.progress);
-    if (p.success) out.runKind = p.data.run_kind ?? null;
-    else out.warnings.push('Блок progress не разобран.');
+  if (lastStatus.pages !== undefined && lastStatus.pages !== null) {
+    const p = StatusPagesSchema.safeParse(lastStatus.pages);
+    if (p.success) {
+      out.pages = {
+        total: p.data.total ?? null,
+        recognized: p.data.recognized ?? null,
+        failed: p.data.failed ?? null,
+      };
+    } else {
+      out.warnings.push('Блок pages не разобран.');
+    }
   }
-
   if (lastStatus.error !== undefined && lastStatus.error !== null) {
     const e = StatusErrorSchema.safeParse(lastStatus.error);
-    if (e.success) {
-      out.error = { code: e.data.code ?? null, message: e.data.message ?? null };
-    } else {
-      out.warnings.push('Блок error не разобран.');
-    }
+    if (e.success) out.error = { code: e.data.code ?? null, message: e.data.message ?? null };
+    else out.warnings.push('Блок error не разобран.');
   }
-
   if (lastStatus.file !== undefined && lastStatus.file !== null) {
     const f = StatusFileSchema.safeParse(lastStatus.file);
-    if (f.success) out.file = f.data;
-    else out.warnings.push('Блок file не разобран.');
-  }
-
-  if (lastStatus.files !== undefined && lastStatus.files !== null) {
-    const files = parseEach(lastStatus.files, StatusFileSchema);
-    if (!files) {
-      out.warnings.push('Список files не разобран.');
+    if (f.success) {
+      out.file = {
+        fileName: f.data.file_name ?? null,
+        mimeType: f.data.mime_type ?? null,
+        detectedMimeType: f.data.detected_mime_type ?? null,
+        sizeBytes: f.data.size_bytes ?? null,
+        sha256: f.data.sha256 ?? null,
+      };
     } else {
-      out.files = files.ok.map(({ value }) => value);
-      if (files.bad > 0) out.warnings.push(`Не разобрано файлов в files: ${files.bad}.`);
+      out.warnings.push('Блок file не разобран.');
     }
   }
-
-  out.execution = parseExecution(lastStatus.execution, out.warnings);
   return out;
 }
 
-// ───────────────────────────── файлы заявки ─────────────────────────────
+// ───────────────────────────── метка листов попытки извлечения ─────────────────────────────
 
-export type RdShaMatch = 'match' | 'mismatch' | 'unknown';
+const AttemptFileSchema = z
+  .object({
+    fileIndex: optNum,
+    name: optStr,
+    mime: optStr,
+    derived: optBool,
+    composedPages: optNum,
+    renderedPages: optNum,
+    ocrPages: optNum,
+  })
+  .passthrough();
+const AttemptPageSchema = z
+  .object({
+    no: optNum,
+    fileIndex: optNum,
+    pageInFile: optNum,
+    width: optNum,
+    height: optNum,
+    bytes: optNum,
+    dpi: optNum,
+    ocr: optStr,
+    ocrReason: optStr,
+  })
+  .passthrough();
+const AttemptModelCallSchema = z
+  .object({
+    attemptNo: optNum,
+    llmCallId: optStr,
+    latencyMs: optNum,
+    httpStatus: optNum,
+    finishReason: optStr,
+    promptTokens: optNum,
+    completionTokens: optNum,
+    reasoningTokens: optNum,
+    costUsd: optNum,
+    errorCode: optStr,
+  })
+  .passthrough();
+const MismatchSchema = z.object({ fileIndex: optNum, rendered: optNum, ocr: optNum }).passthrough();
+const PayloadFitSchema = z.object({ quality: optNum, scale: optNum }).passthrough();
 
-export interface RdFileRow {
-  fileIndex: number;
-  /** Наше имя файла; нет — имя от RD. */
+export interface RdAttemptFile {
+  fileIndex: number | null;
   name: string | null;
-  ourMime: string | null;
-  /** `detected_mime_type` — какой тип увидел RD. */
-  rdMime: string | null;
-  pageCount: number | null;
-  ourSha256: string | null;
-  rdSha256: string | null;
-  /** `unknown` — RD sha256 не сообщил (это не «не совпадает»). */
-  match: RdShaMatch;
+  mime: string | null;
+  derived: boolean | null;
+  composedPages: number | null;
+  renderedPages: number | null;
+  ocrPages: number | null;
+}
+export interface RdAttemptPage {
+  no: number | null;
+  fileIndex: number | null;
+  pageInFile: number | null;
+  width: number | null;
+  height: number | null;
+  bytes: number | null;
+  dpi: number | null;
+  /** `recognized` / `blank` / `missing` (незнакомое — как есть). */
+  ocr: string | null;
+  ocrReason: string | null;
+}
+export interface RdAttemptModelCall {
+  attemptNo: number | null;
+  llmCallId: string | null;
+  latencyMs: number | null;
+  httpStatus: number | null;
+  finishReason: string | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  reasoningTokens: number | null;
+  costUsd: number | null;
+  errorCode: string | null;
+}
+export interface RdAttemptPages {
+  files: RdAttemptFile[];
+  pages: RdAttemptPage[];
+  bodyBytes: number | null;
+  /** Ступень сжатия картинок (JPEG); `null` — тело влезло как есть. */
+  payloadFit: { quality: number | null; scale: number | null } | null;
+  /** Файлы, у которых число листов OCR не совпало с отрисованными. */
+  ocrMismatch: Array<{ fileIndex: number | null; rendered: number | null; ocr: number | null }>;
+  /** Попытки модели внутри одной попытки извлечения. */
+  attempts: RdAttemptModelCall[];
+  warnings: string[];
 }
 
-/**
- * Строка на файл по `file_index`: наш состав (`run.files`) и то, что RD вернул
- * в статусе (`files[]` / `file`) и в результате (`files[]`; у одного файла —
- * верхний `content_sha256`).
- */
-export function buildRdFileRows(
-  run: Pick<RdRunDetail, 'files'>,
-  status: RdParsedStatus,
-  result: RdParsedResult | null,
-): RdFileRow[] {
-  const statusFiles = new Map<number, RdStatusFile>();
-  if (status.files.length > 0) {
-    status.files.forEach((f, pos) => statusFiles.set(f.file_index ?? pos, f));
-  } else if (status.file) {
-    statusFiles.set(status.file.file_index ?? 0, status.file);
+export type RdAttemptPagesParse =
+  | { kind: 'none' }
+  /** Другая версия метки (или не объект): разобрать нечем, показываем JSON. */
+  | { kind: 'unsupported'; version: string | null }
+  | { kind: 'ok'; value: RdAttemptPages };
+
+/** `rd_or_extractions.pages` → разобранная метка листов (форма `RdOrAttemptPages`, `v: 1`). */
+export function parseAttemptPages(raw: unknown): RdAttemptPagesParse {
+  if (raw === null || raw === undefined) return { kind: 'none' };
+  if (!isRecord(raw)) return { kind: 'unsupported', version: null };
+  if (raw.v !== RD_ATTEMPT_PAGES_V) {
+    return { kind: 'unsupported', version: raw.v === undefined ? null : cellValue(raw.v) };
   }
-  const resultFiles = new Map<number, RdResultFile>();
-  (result?.files ?? []).forEach((f, pos) => resultFiles.set(f.file_index ?? pos, f));
-  const ours = new Map(run.files.map((f) => [f.fileIndex, f]));
-
-  const indexes = [...new Set([...ours.keys(), ...statusFiles.keys(), ...resultFiles.keys()])].sort(
-    (a, b) => a - b,
-  );
-  // Один файл: верхний content_sha256 результата и pages.total относятся к нему.
-  const single = indexes.length === 1;
-
-  return indexes.map((fileIndex) => {
-    const our = ours.get(fileIndex);
-    const st = statusFiles.get(fileIndex);
-    const res = resultFiles.get(fileIndex);
-    const rdSha256 =
-      res?.content_sha256 ??
-      st?.content_sha256 ??
-      (single ? (result?.contentSha256 ?? null) : null) ??
-      null;
-    const ourSha256 = our?.sha256 ?? null;
-    let match: RdShaMatch = 'unknown';
-    if (rdSha256 && ourSha256) {
-      match = rdSha256.toLowerCase() === ourSha256.toLowerCase() ? 'match' : 'mismatch';
+  const warnings: string[] = [];
+  const list = <S extends z.ZodTypeAny>(field: string, schema: S, label: string) => {
+    const v = raw[field];
+    if (v === undefined || v === null) return [] as Array<z.infer<S>>;
+    const each = parseEach(v, schema);
+    if (!each) {
+      warnings.push(`${label} пришли не списком.`);
+      return [] as Array<z.infer<S>>;
     }
-    return {
-      fileIndex,
-      name: our?.name ?? res?.file_name ?? st?.file_name ?? null,
-      ourMime: our?.mime ?? st?.mime_type ?? null,
-      rdMime: st?.detected_mime_type ?? null,
-      pageCount:
-        res?.page_count ?? st?.page_count ?? (single ? (result?.pages?.total ?? null) : null),
-      ourSha256,
-      rdSha256,
-      match,
-    };
-  });
+    if (each.bad > 0) warnings.push(`${label}: не разобрано элементов: ${each.bad}.`);
+    return each.ok.map(({ value }) => value);
+  };
+
+  const files = list('files', AttemptFileSchema, 'Файлы попытки').map(
+    (f): RdAttemptFile => ({
+      fileIndex: f.fileIndex ?? null,
+      name: f.name ?? null,
+      mime: f.mime ?? null,
+      derived: f.derived ?? null,
+      composedPages: f.composedPages ?? null,
+      renderedPages: f.renderedPages ?? null,
+      ocrPages: f.ocrPages ?? null,
+    }),
+  );
+  const pages = list('pages', AttemptPageSchema, 'Листы попытки').map(
+    (p): RdAttemptPage => ({
+      no: p.no ?? null,
+      fileIndex: p.fileIndex ?? null,
+      pageInFile: p.pageInFile ?? null,
+      width: p.width ?? null,
+      height: p.height ?? null,
+      bytes: p.bytes ?? null,
+      dpi: p.dpi ?? null,
+      ocr: p.ocr ?? null,
+      ocrReason: p.ocrReason ?? null,
+    }),
+  );
+  const attempts = list('attempts', AttemptModelCallSchema, 'Попытки модели').map(
+    (a): RdAttemptModelCall => ({
+      attemptNo: a.attemptNo ?? null,
+      llmCallId: a.llmCallId ?? null,
+      latencyMs: a.latencyMs ?? null,
+      httpStatus: a.httpStatus ?? null,
+      finishReason: a.finishReason ?? null,
+      promptTokens: a.promptTokens ?? null,
+      completionTokens: a.completionTokens ?? null,
+      reasoningTokens: a.reasoningTokens ?? null,
+      costUsd: a.costUsd ?? null,
+      errorCode: a.errorCode ?? null,
+    }),
+  );
+  const ocrMismatch = list('ocrMismatch', MismatchSchema, 'Расхождения числа листов').map((m) => ({
+    fileIndex: m.fileIndex ?? null,
+    rendered: m.rendered ?? null,
+    ocr: m.ocr ?? null,
+  }));
+
+  let payloadFit: RdAttemptPages['payloadFit'] = null;
+  if (raw.payloadFit !== undefined && raw.payloadFit !== null) {
+    const fit = PayloadFitSchema.safeParse(raw.payloadFit);
+    if (fit.success) {
+      payloadFit = { quality: fit.data.quality ?? null, scale: fit.data.scale ?? null };
+    } else {
+      warnings.push('Ступень сжатия (payloadFit) не разобрана.');
+    }
+  }
+  return {
+    kind: 'ok',
+    value: {
+      files,
+      pages,
+      bodyBytes: numOrNull(raw.bodyBytes),
+      payloadFit,
+      ocrMismatch,
+      attempts,
+      warnings,
+    },
+  };
+}
+
+// ───────────────────────────── результат извлечения (UpdPdfParsed) ─────────────────────────────
+
+export interface RdDocParty {
+  name: string | null;
+  inn: string | null;
+  kpp: string | null;
 }
 
 /**
- * «Служебные переходы RD» = `total − pool − Σ этапов`. Считается, только когда
- * известны все слагаемые: недостающее не подменяем нулём.
+ * Запасные snake_case-ключи позиции: модель иногда отвечает `name_raw` вместо `nameRaw`, и
+ * схема УПД (`SNAKE_TO_CAMEL_ITEM` в `source-documents.ts`) подхватывает их при разборе. Окно
+ * показывает ответ без схемы, поэтому читает те же запасные ключи сам — только для полей,
+ * которые показывает (остальные ключи схемы окну не нужны). Список в контрактах не
+ * экспортируется; расхождение с ним ловит тест (`rdResultParse.test.ts`).
  */
-export function rdServiceTransitionsSec(execution: RdExecution): number | null {
-  const stages = execution.stages;
-  if (typeof execution.total_sec !== 'number' || typeof execution.pool_wait_sec !== 'number') {
+export const RD_ITEM_SNAKE_KEYS: Readonly<Record<string, string>> = {
+  nameRaw: 'name_raw',
+  vatRate: 'vat_rate',
+  vatSum: 'vat_sum',
+};
+
+/** Поле позиции: camelCase-ключ, а если его нет (`null`/нет) — запасной snake_case, как в схеме. */
+function itemField(raw: Record<string, unknown>, camel: string): unknown {
+  const v = raw[camel];
+  if (v !== undefined && v !== null) return v;
+  const snake = RD_ITEM_SNAKE_KEYS[camel];
+  return snake === undefined ? v : raw[snake];
+}
+
+/** Позиция ответа модели. Все значения — строки «как есть» (числа без форматирования). */
+export interface RdDocItem {
+  /** Номер позиции в ответе модели, с 0. */
+  index: number;
+  rowNo: string | null;
+  name: string | null;
+  qty: string | null;
+  unit: string | null;
+  price: string | null;
+  sum: string | null;
+  vatRate: string | null;
+  vatSum: string | null;
+}
+
+export interface RdParsedDocument {
+  docNumber: string | null;
+  docDate: string | null;
+  totalSum: string | null;
+  vatSum: string | null;
+  pricing: string | null;
+  itemsCount: string | null;
+  confidence: string | null;
+  supplier: RdDocParty | null;
+  /** `recipient` ответа модели — покупатель. */
+  recipient: RdDocParty | null;
+  consignee: RdDocParty | null;
+  consigneeRaw: string | null;
+  /** `null` — поля `items` нет или оно не список. */
+  items: RdDocItem[] | null;
+  warnings: string[];
+}
+
+function parseParty(v: unknown, label: string, warnings: string[]): RdDocParty | null {
+  if (v === undefined || v === null) return null;
+  if (!isRecord(v)) {
+    warnings.push(`${label} пришёл не объектом — смотрите вкладку JSON.`);
     return null;
   }
-  if (!stages || stages.length === 0 || stages.some((s) => typeof s.sec !== 'number')) return null;
-  // Отброшенный разбором этап — неизвестные секунды: считать без него значило бы записать их в «переходы».
-  if ((execution.stagesSkipped ?? 0) > 0) return null;
-  const sum = stages.reduce((acc, s) => acc + (s.sec as number), 0);
-  // Округляем до десятых: секунды RD — с одним знаком, хвост float-арифметики не нужен.
-  return Math.round((execution.total_sec - execution.pool_wait_sec - sum) * 10) / 10;
+  return { name: scalarText(v.name), inn: scalarText(v.inn), kpp: scalarText(v.kpp) };
+}
+
+/**
+ * Ответ модели (`rd_or_extractions.result`, форма `UpdPdfParsed`) как есть — сервер хранит его
+ * без преобразований схемы УПД (она лишь ворота): единица может быть `null`, числа — строками,
+ * ключи позиции — snake_case, встречаются незнакомые поля. Разбор терпимый, значения не
+ * правятся. `null`, если результат не объект (у неудачной попытки результата нет).
+ */
+export function parseDocumentResult(result: unknown): RdParsedDocument | null {
+  if (!isRecord(result)) return null;
+  const warnings: string[] = [];
+  let items: RdDocItem[] | null = null;
+  if (result.items !== undefined && result.items !== null) {
+    if (!Array.isArray(result.items)) {
+      warnings.push('Поле items пришло не списком — смотрите вкладку JSON.');
+    } else {
+      items = [];
+      let skipped = 0;
+      result.items.forEach((raw, index) => {
+        if (!isRecord(raw)) {
+          skipped += 1;
+          return;
+        }
+        items!.push({
+          index,
+          rowNo: scalarText(itemField(raw, 'rowNo')),
+          name: scalarText(itemField(raw, 'nameRaw')),
+          qty: scalarText(itemField(raw, 'qty')),
+          unit: scalarText(itemField(raw, 'unit')),
+          price: scalarText(itemField(raw, 'price')),
+          sum: scalarText(itemField(raw, 'sum')),
+          vatRate: scalarText(itemField(raw, 'vatRate')),
+          vatSum: scalarText(itemField(raw, 'vatSum')),
+        });
+      });
+      if (skipped > 0) warnings.push(`Пропущено позиций, пришедших не объектом: ${skipped}.`);
+    }
+  }
+  return {
+    docNumber: scalarText(result.docNumber),
+    docDate: scalarText(result.docDate),
+    totalSum: scalarText(result.totalSum),
+    vatSum: scalarText(result.vatSum),
+    pricing: scalarText(result.pricing),
+    itemsCount: scalarText(result.itemsCount),
+    confidence: scalarText(result.confidence),
+    supplier: parseParty(result.supplier, 'Поставщик (supplier)', warnings),
+    recipient: parseParty(result.recipient, 'Покупатель (recipient)', warnings),
+    consignee: parseParty(result.consignee, 'Грузополучатель (consignee)', warnings),
+    consigneeRaw: scalarText(result.consigneeRaw),
+    items,
+    warnings,
+  };
+}
+
+// ───────────────────────────── строки для сортировки ─────────────────────────────
+
+/**
+ * Строка, выбранная для «На сортировку» (форма `SortingSelectedRow` из контрактов).
+ * Источник строк — позиции результата OpenRouter: наименование и единица.
+ */
+export interface RdSelectedRow {
+  tableIndex: number;
+  rowIndex: number;
+  table: { name: string | null; pageIndex: number | null };
+  columns: string[];
+  row: string[];
+}
+
+/** Подписи колонок выбранных позиций в запросе на сортировку. */
+export const RD_ITEM_COLUMNS = ['Наименование', 'Единица'] as const;
+
+/**
+ * Выбранные позиции документа → строки для сортировки: наименование и единица как вернула
+ * модель, в порядке ответа. Номер таблицы всегда 0 (позиции — одна «таблица»), номер строки —
+ * номер позиции в ответе (с 0), листа нет.
+ */
+export function itemsToSelectedRows(
+  items: readonly RdDocItem[],
+  pickedIndexes: readonly number[],
+  attemptNo: number,
+): RdSelectedRow[] {
+  const picked = new Set(pickedIndexes);
+  return items
+    .filter((it) => picked.has(it.index))
+    .map((it) => ({
+      tableIndex: 0,
+      rowIndex: it.index,
+      table: { name: `Позиции документа, попытка ${attemptNo}`, pageIndex: null },
+      columns: [...RD_ITEM_COLUMNS],
+      row: [it.name ?? '', it.unit ?? ''],
+    }));
 }

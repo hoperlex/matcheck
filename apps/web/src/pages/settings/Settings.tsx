@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button, Card, Form, Input, Radio, Select, Space, Spin, Typography, message } from 'antd';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { RD_PROMPT_HINT_MAX_CHARS } from '@matcheck/contracts';
+import { RD_OR_MODEL_MAX_CHARS } from '@matcheck/contracts';
 import type { AppSettings, ExternalService, UpdParseMode } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { getSetting, setSetting } from '../../lib/db';
@@ -49,7 +49,7 @@ export default function SettingsPage() {
     },
   });
 
-  // Внешний сервис и подсказка RD — отдельные поля со своими запросами: PUT
+  // Внешний сервис и модель OpenRouter окна RD — отдельные поля со своими запросами: PUT
   // шлёт только то поле, которое правят, и не задевает «Способ распознавания».
   const saveExternalService = useMutation({
     mutationFn: (service: ExternalService) =>
@@ -65,24 +65,25 @@ export default function SettingsPage() {
     },
   });
 
-  // Черновик подсказки: null — пользователь ещё не трогал поле, показываем
+  // Черновик модели: null — пользователь ещё не трогал поле, показываем
   // серверное значение (оно может приехать позже первого рендера).
-  const [hintDraft, setHintDraft] = useState<string | null>(null);
-  const savedHint = appSettingsQ.data?.rdPromptHint ?? '';
-  const hintValue = hintDraft ?? savedHint;
-  const hintDirty = hintDraft !== null && hintDraft !== savedHint;
-  const saveHint = useMutation({
-    // Пустое поле (в том числе из одних пробелов) — «подсказка снята».
+  const [modelDraft, setModelDraft] = useState<string | null>(null);
+  const savedModel = appSettingsQ.data?.rdOrModel ?? '';
+  const modelDefault = appSettingsQ.data?.rdOrModelDefault ?? '';
+  const modelValue = modelDraft ?? savedModel;
+  const modelDirty = modelDraft !== null && modelDraft.trim() !== savedModel;
+  const saveModel = useMutation({
+    // Пустое поле (в том числе из одних пробелов) — «настройка снята, модель по умолчанию».
     mutationFn: (text: string) =>
       api.put<AppSettings>('/admin/settings', {
-        rdPromptHint: text.trim() === '' ? null : text,
+        rdOrModel: text.trim() === '' ? null : text.trim(),
       }),
     // Сначала ответ PUT в кэш, потом сброс черновика: иначе поле на миг (а при
-    // упавшем перечитывании — насовсем) вернётся к старому тексту из кэша.
+    // упавшем перечитывании — насовсем) вернётся к старому значению из кэша.
     onSuccess: (data) => {
       qc.setQueryData(['admin-settings'], data);
-      setHintDraft(null);
-      message.success('Подсказка для RD сохранена');
+      setModelDraft(null);
+      message.success('Модель для окна RD сохранена');
     },
     onError: (err: unknown) => {
       message.error(err instanceof Error ? err.message : 'Не удалось сохранить');
@@ -146,26 +147,23 @@ export default function SettingsPage() {
               />
             </Form.Item>
             <Form.Item
-              label="Подсказка для RD (prompt_hint)"
-              extra="Уточнение к промту RD, без данных документов; смена подсказки — новый прогон."
+              label="Модель OpenRouter для окна RD"
+              extra="Пусто — по умолчанию (она показана серым). Id вида vendor/model; действует на следующее извлечение."
             >
-              <Input.TextArea
-                aria-label="Подсказка для RD (prompt_hint)"
-                value={hintValue}
-                onChange={(e) => setHintDraft(e.target.value)}
-                maxLength={RD_PROMPT_HINT_MAX_CHARS}
-                autoSize={{ minRows: 3, maxRows: 10 }}
-                disabled={saveHint.isPending || !canEditSettings}
+              <Input
+                aria-label="Модель OpenRouter для окна RD"
+                value={modelValue}
+                onChange={(e) => setModelDraft(e.target.value)}
+                placeholder={modelDefault}
+                maxLength={RD_OR_MODEL_MAX_CHARS}
+                disabled={saveModel.isPending || !canEditSettings}
               />
-              <Typography.Text type="secondary" data-testid="rd-hint-counter">
-                {hintValue.length} / {RD_PROMPT_HINT_MAX_CHARS}
-              </Typography.Text>
             </Form.Item>
             <Button
               type="primary"
-              onClick={() => saveHint.mutate(hintValue)}
-              disabled={!hintDirty || !canEditSettings}
-              loading={saveHint.isPending}
+              onClick={() => saveModel.mutate(modelValue)}
+              disabled={!modelDirty || !canEditSettings}
+              loading={saveModel.isPending}
             >
               Сохранить
             </Button>

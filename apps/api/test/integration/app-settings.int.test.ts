@@ -1,9 +1,10 @@
 /**
  * GET/PUT /api/v1/admin/settings на настоящем PostgreSQL: внешний сервис и
- * подсказка RD (заготовка) рядом со «Способом распознавания».
+ * модель OpenRouter окна RD рядом со «Способом распознавания».
  *
- * Держим: 'rd' — осмысленный 422 (не 400/500); подсказка длиннее 2000 — 422,
- * ровно 2000 — можно; поля независимы в обе стороны (проверяем по строкам
+ * Держим: 'rd' — осмысленный 422 (не 400/500); модель — только id вида vendor/model
+ * (иначе 400 с кодом), ≤ 200 знаков, пустое снимает настройку; «Подсказки для RD»
+ * в DTO больше нет; поля независимы в обе стороны (проверяем по строкам
  * таблицы settings, а не только по ответу: «не создал лишнюю строку» и «не
  * сдвинул updated_at» ответом не видны); отказ по одному полю не применяет
  * соседнее из того же тела.
@@ -30,10 +31,11 @@ import type { AuthUser } from '../../src/plugins/auth.js';
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
 
-const KEYS = ['upd.parse_mode', 'external_service', 'rd.prompt_hint'] as const;
+const KEYS = ['upd.parse_mode', 'external_service', 'rd.or_model'] as const;
+const DEFAULT_MODEL = 'google/gemini-3-flash-preview';
 const URL = '/api/v1/admin/settings';
 
-suite('/admin/settings — внешний сервис и подсказка RD (реальный PostgreSQL)', () => {
+suite('/admin/settings — внешний сервис и модель окна RD (реальный PostgreSQL)', () => {
   let app: FastifyInstance;
   let sql: ReturnType<typeof postgres>;
   let currentUser: AuthUser;
@@ -102,29 +104,41 @@ suite('/admin/settings — внешний сервис и подсказка RD 
     await sql?.end();
   });
 
-  it('GET: по умолчанию openrouter, подсказки нет, способ — llm', async () => {
+  it('GET: по умолчанию openrouter, модель не задана (есть значение по умолчанию), способ — llm', async () => {
     const res = await get();
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({
       updParseMode: 'llm',
       externalService: 'openrouter',
-      rdPromptHint: null,
+      rdOrModel: null,
+      rdOrModelDefault: DEFAULT_MODEL,
     });
   });
 
-  it('GET читает и manager — подсказка не секрет', async () => {
-    currentUser = as('manager');
+  it('GET: «Подсказки для RD» в ответе больше нет, даже если строка rd.prompt_hint осталась в БД', async () => {
     await putRow('rd.prompt_hint', 'Номер договора ищи в шапке');
+    try {
+      const res = await get();
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).not.toHaveProperty('rdPromptHint');
+    } finally {
+      await sql`DELETE FROM settings WHERE key = 'rd.prompt_hint'`;
+    }
+  });
+
+  it('GET читает и manager — модель не секрет', async () => {
+    currentUser = as('manager');
+    await putRow('rd.or_model', 'qwen/qwen3.8-flash');
     const res = await get();
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ rdPromptHint: 'Номер договора ищи в шапке' });
+    expect(res.json()).toMatchObject({ rdOrModel: 'qwen/qwen3.8-flash' });
   });
 
   it('PUT: manager — 403, ничего не записано', async () => {
     currentUser = as('manager');
-    const res = await put({ rdPromptHint: 'х' });
+    const res = await put({ rdOrModel: 'vendor/model' });
     expect(res.statusCode).toBe(403);
-    expect(await row('rd.prompt_hint')).toBeNull();
+    expect(await row('rd.or_model')).toBeNull();
   });
 
   describe('externalService', () => {
@@ -156,46 +170,101 @@ suite('/admin/settings — внешний сервис и подсказка RD 
     });
   });
 
-  describe('rdPromptHint', () => {
-    it('ровно 2000 знаков — сохраняется и отдаётся', async () => {
-      const hint = 'я'.repeat(2000);
-      const res = await put({ rdPromptHint: hint });
+  describe('rdOrModel', () => {
+    it.each([
+      'anthropic/claude-haiku-5.5',
+      'google/gemini-3-flash-preview',
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'qwen/qwen3-vl-30b-a3b-instruct',
+      'openai/gpt_6-luna',
+    ])('%s — сохраняется и отдаётся', async (model) => {
+      const res = await put({ rdOrModel: model });
       expect(res.statusCode).toBe(200);
-      expect(res.json().rdPromptHint).toBe(hint);
-      expect((await get()).json().rdPromptHint).toBe(hint);
+      expect(res.json().rdOrModel).toBe(model);
+      expect(res.json().rdOrModelDefault).toBe(DEFAULT_MODEL);
+      expect((await get()).json().rdOrModel).toBe(model);
+      expect((await row('rd.or_model'))?.value).toBe(model);
     });
 
-    it('2001 знак — 422 prompt_hint_too_long, прежнее значение цело', async () => {
-      await put({ rdPromptHint: 'старая подсказка' });
-      const res = await put({ rdPromptHint: 'я'.repeat(2001) });
-      expect(res.statusCode).toBe(422);
-      expect(res.json()).toMatchObject({ error: 'prompt_hint_too_long' });
-      expect((await get()).json().rdPromptHint).toBe('старая подсказка');
+    it('пробелы по краям срезаются перед записью', async () => {
+      const res = await put({ rdOrModel: '  qwen/qwen3.8-flash \n' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().rdOrModel).toBe('qwen/qwen3.8-flash');
+      expect((await row('rd.or_model'))?.value).toBe('qwen/qwen3.8-flash');
     });
 
-    it.each([[''], ['   \n'], [null]])('%j — подсказка снята, строка удалена', async (value) => {
-      await put({ rdPromptHint: 'что-то' });
-      expect((await row('rd.prompt_hint'))?.value).toBe('что-то');
-      const res = await put({ rdPromptHint: value });
+    it.each([
+      ['без слэша', 'gemini-3-flash'],
+      ['пустой вендор', '/model'],
+      ['пустая модель', 'vendor/'],
+      ['два слэша', 'a/b/c'],
+      ['пробел внутри', 'vendor/mo del'],
+      ['кириллица', 'вендор/модель'],
+      ['спецсимвол', 'vendor/model;drop'],
+      ['начинается с точки', 'vendor/.model'],
+    ])('%s — 400 rd_or_model_invalid, прежнее значение цело', async (_name, bad) => {
+      await put({ rdOrModel: 'old/model' });
+      const res = await put({ rdOrModel: bad });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ error: 'rd_or_model_invalid' });
+      expect((await get()).json().rdOrModel).toBe('old/model');
+    });
+
+    it('ровно 200 знаков — можно; 201 — 400 rd_or_model_too_long, прежнее значение цело', async () => {
+      const ok = `v/${'m'.repeat(198)}`;
+      expect(ok.length).toBe(200);
+      expect((await put({ rdOrModel: ok })).statusCode).toBe(200);
+      const res = await put({ rdOrModel: `${ok}m` });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ error: 'rd_or_model_too_long' });
+      expect((await get()).json().rdOrModel).toBe(ok);
+    });
+
+    it.each([[''], ['   \n'], [null]])('%j — настройка снята, строка удалена', async (value) => {
+      await put({ rdOrModel: 'old/model' });
+      expect((await row('rd.or_model'))?.value).toBe('old/model');
+      const res = await put({ rdOrModel: value });
       expect(res.statusCode).toBe(200);
-      expect(res.json().rdPromptHint).toBeNull();
-      expect(await row('rd.prompt_hint')).toBeNull();
+      expect(res.json().rdOrModel).toBeNull();
+      expect(res.json().rdOrModelDefault).toBe(DEFAULT_MODEL);
+      expect(await row('rd.or_model')).toBeNull();
     });
 
     it('не строка — 400 схемы', async () => {
-      expect((await put({ rdPromptHint: 5 })).statusCode).toBe(400);
+      expect((await put({ rdOrModel: 5 })).statusCode).toBe(400);
+    });
+
+    it('rdOrModelDefault в теле PUT — только для чтения, молча отбрасывается', async () => {
+      const res = await put({ rdOrModelDefault: 'x/y' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().rdOrModelDefault).toBe(DEFAULT_MODEL);
+      expect(await row('rd.or_model')).toBeNull();
+    });
+
+    it('rdPromptHint в теле PUT больше не пишется: поле отбрасывается, строка не создаётся', async () => {
+      const res = await put({ rdPromptHint: 'подсказка' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).not.toHaveProperty('rdPromptHint');
+      expect(await row('rd.prompt_hint')).toBeNull();
+    });
+
+    it('мусор в БД читается как «не задана»: страница настроек не падает', async () => {
+      await putRow('rd.or_model', 42);
+      const res = await get();
+      expect(res.statusCode).toBe(200);
+      expect(res.json().rdOrModel).toBeNull();
     });
   });
 
   describe('независимость полей', () => {
-    it('PUT подсказки не трогает способ распознавания и сервис', async () => {
+    it('PUT модели не трогает способ распознавания и сервис', async () => {
       await put({ updParseMode: 'local' });
       const before = await row('upd.parse_mode');
       expect(before?.value).toBe('local');
 
-      const res = await put({ rdPromptHint: 'подсказка' });
+      const res = await put({ rdOrModel: 'vendor/model' });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toMatchObject({ updParseMode: 'local', rdPromptHint: 'подсказка' });
+      expect(res.json()).toMatchObject({ updParseMode: 'local', rdOrModel: 'vendor/model' });
 
       const after = await row('upd.parse_mode');
       expect(after?.value).toBe('local');
@@ -203,22 +272,22 @@ suite('/admin/settings — внешний сервис и подсказка RD 
       expect(await row('external_service')).toBeNull();
     });
 
-    it('PUT {externalService} не трогает способ распознавания и подсказку', async () => {
-      await put({ updParseMode: 'local', rdPromptHint: 'подсказка' });
+    it('PUT {externalService} не трогает способ распознавания и модель', async () => {
+      await put({ updParseMode: 'local', rdOrModel: 'vendor/model' });
       const mode = await row('upd.parse_mode');
-      const hint = await row('rd.prompt_hint');
+      const model = await row('rd.or_model');
 
       const res = await put({ externalService: 'openrouter' });
       expect(res.statusCode).toBe(200);
 
       expect((await row('upd.parse_mode'))?.updated_at.getTime()).toBe(mode?.updated_at.getTime());
-      expect((await row('rd.prompt_hint'))?.updated_at.getTime()).toBe(hint?.updated_at.getTime());
-      expect(res.json()).toMatchObject({ updParseMode: 'local', rdPromptHint: 'подсказка' });
+      expect((await row('rd.or_model'))?.updated_at.getTime()).toBe(model?.updated_at.getTime());
+      expect(res.json()).toMatchObject({ updParseMode: 'local', rdOrModel: 'vendor/model' });
     });
 
-    it('PUT {updParseMode} не трогает подсказку и сервис', async () => {
-      await put({ rdPromptHint: 'подсказка', externalService: 'openrouter' });
-      const hint = await row('rd.prompt_hint');
+    it('PUT {updParseMode} не трогает модель и сервис', async () => {
+      await put({ rdOrModel: 'vendor/model', externalService: 'openrouter' });
+      const model = await row('rd.or_model');
       const service = await row('external_service');
 
       const res = await put({ updParseMode: 'local' });
@@ -226,31 +295,36 @@ suite('/admin/settings — внешний сервис и подсказка RD 
       expect(res.json()).toEqual({
         updParseMode: 'local',
         externalService: 'openrouter',
-        rdPromptHint: 'подсказка',
+        rdOrModel: 'vendor/model',
+        rdOrModelDefault: DEFAULT_MODEL,
       });
 
-      expect((await row('rd.prompt_hint'))?.updated_at.getTime()).toBe(hint?.updated_at.getTime());
+      expect((await row('rd.or_model'))?.updated_at.getTime()).toBe(model?.updated_at.getTime());
       expect((await row('external_service'))?.updated_at.getTime()).toBe(
         service?.updated_at.getTime(),
       );
     });
 
-    it('PUT {updParseMode} без подсказки не создаёт строку подсказки и сервиса', async () => {
+    it('PUT {updParseMode} без модели не создаёт строку модели и сервиса', async () => {
       expect((await put({ updParseMode: 'local' })).statusCode).toBe(200);
-      expect(await row('rd.prompt_hint')).toBeNull();
+      expect(await row('rd.or_model')).toBeNull();
       expect(await row('external_service')).toBeNull();
     });
 
     it("отказ по 'rd' не применяет соседнее поле из того же тела", async () => {
-      const res = await put({ updParseMode: 'local', externalService: 'rd', rdPromptHint: 'х' });
+      const res = await put({
+        updParseMode: 'local',
+        externalService: 'rd',
+        rdOrModel: 'vendor/model',
+      });
       expect(res.statusCode).toBe(422);
       expect(await row('upd.parse_mode')).toBeNull();
-      expect(await row('rd.prompt_hint')).toBeNull();
+      expect(await row('rd.or_model')).toBeNull();
     });
 
-    it('отказ по длине подсказки не применяет соседнее поле из того же тела', async () => {
-      const res = await put({ updParseMode: 'local', rdPromptHint: 'я'.repeat(2001) });
-      expect(res.statusCode).toBe(422);
+    it('отказ по id модели не применяет соседнее поле из того же тела', async () => {
+      const res = await put({ updParseMode: 'local', rdOrModel: 'без слэша' });
+      expect(res.statusCode).toBe(400);
       expect(await row('upd.parse_mode')).toBeNull();
     });
 

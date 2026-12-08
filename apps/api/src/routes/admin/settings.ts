@@ -4,15 +4,17 @@ import {
   AppSettingsSchema,
   AppSettingsUpdateSchema,
   ErrorResponseSchema,
-  RD_PROMPT_HINT_MAX_CHARS,
+  RD_OR_MODEL_MAX_CHARS,
+  RD_OR_MODEL_PATTERN,
 } from '@matcheck/contracts';
 import type { AppSettings } from '@matcheck/contracts';
 import {
+  RD_OR_DEFAULT_MODEL,
   getExternalService,
-  getRdPromptHint,
+  getRdOrModelStored,
   getUpdParseMode,
   setExternalService,
-  setRdPromptHint,
+  setRdOrModel,
   setUpdParseMode,
 } from '../../domain/settings/app-settings.js';
 
@@ -20,7 +22,8 @@ async function readSettings(): Promise<AppSettings> {
   return {
     updParseMode: await getUpdParseMode(),
     externalService: await getExternalService(),
-    rdPromptHint: await getRdPromptHint(),
+    rdOrModel: await getRdOrModelStored(),
+    rdOrModelDefault: RD_OR_DEFAULT_MODEL,
   };
 }
 
@@ -42,7 +45,7 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
       preHandler: [app.authenticate, app.authorize('admin')],
       schema: {
         body: AppSettingsUpdateSchema,
-        response: { 200: AppSettingsSchema, 422: ErrorResponseSchema },
+        response: { 200: AppSettingsSchema, 400: ErrorResponseSchema, 422: ErrorResponseSchema },
       },
     },
     async (req, reply) => {
@@ -59,15 +62,27 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
           message: 'RD не подключён к конвейеру распознавания',
         });
       }
-      if (
-        body.rdPromptHint !== undefined &&
-        body.rdPromptHint !== null &&
-        body.rdPromptHint.length > RD_PROMPT_HINT_MAX_CHARS
-      ) {
-        return reply.code(422).send({
-          error: 'prompt_hint_too_long',
-          message: `Подсказка для RD длиннее ${RD_PROMPT_HINT_MAX_CHARS} символов`,
-        });
+      // Модель OpenRouter окна RD: пусто (null, '' или пробелы) — снять настройку; иначе
+      // id вида `vendor/model`, ≤ 200 знаков. Проверка до записей, как и остальные.
+      let rdOrModel: string | null | undefined;
+      if (body.rdOrModel !== undefined) {
+        rdOrModel = body.rdOrModel === null ? null : body.rdOrModel.trim();
+        if (rdOrModel === '') rdOrModel = null;
+        if (rdOrModel !== null) {
+          if (rdOrModel.length > RD_OR_MODEL_MAX_CHARS) {
+            return reply.code(400).send({
+              error: 'rd_or_model_too_long',
+              message: `Id модели длиннее ${RD_OR_MODEL_MAX_CHARS} символов`,
+            });
+          }
+          if (!RD_OR_MODEL_PATTERN.test(rdOrModel)) {
+            return reply.code(400).send({
+              error: 'rd_or_model_invalid',
+              message:
+                'Id модели OpenRouter должен быть вида vendor/model, например google/gemini-3-flash-preview',
+            });
+          }
+        }
       }
 
       // Поля независимы: записывается только то, что пришло в теле.
@@ -77,8 +92,8 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
       if (body.externalService !== undefined) {
         await setExternalService(body.externalService);
       }
-      if (body.rdPromptHint !== undefined) {
-        await setRdPromptHint(body.rdPromptHint);
+      if (rdOrModel !== undefined) {
+        await setRdOrModel(rdOrModel);
       }
       return readSettings();
     },

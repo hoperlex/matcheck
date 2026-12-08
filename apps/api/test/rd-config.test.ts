@@ -3,7 +3,7 @@ import { readRdConfig } from '../src/domain/rd/config.js';
 
 const OK = {
   RD_BASE_URL: 'https://rd.example.test',
-  RD_EXTRACTION_TOKEN: 'rdext_CONFIG_TEST_TOKEN_123',
+  RD_OCR_TOKEN: 'rdext_CONFIG_TEST_TOKEN_123',
   RD_EXTERNAL_PROJECT_ID: 'matcheck',
   RD_PROJECT_NAME: 'MatCheck',
 };
@@ -15,7 +15,7 @@ describe('RD: конфигурация из env', () => {
     expect(cfg.error).toBeNull();
     expect(cfg.baseUrl).toBe('https://rd.example.test:8443');
     expect(cfg.host).toBe('rd.example.test:8443');
-    expect(cfg.token).toBe(OK.RD_EXTRACTION_TOKEN);
+    expect(cfg.token).toBe(OK.RD_OCR_TOKEN);
     expect(cfg.externalProjectId).toBe('matcheck');
     expect(cfg.projectName).toBe('MatCheck');
   });
@@ -30,12 +30,12 @@ describe('RD: конфигурация из env', () => {
   it('пробелы вокруг значений обрезаются', () => {
     const cfg = readRdConfig({
       RD_BASE_URL: '  https://rd.example.test  ',
-      RD_EXTRACTION_TOKEN: ` ${OK.RD_EXTRACTION_TOKEN}\n`,
+      RD_OCR_TOKEN: ` ${OK.RD_OCR_TOKEN}\n`,
       RD_EXTERNAL_PROJECT_ID: ' matcheck ',
       RD_PROJECT_NAME: ' MatCheck ',
     });
     expect(cfg.configured).toBe(true);
-    expect(cfg.token).toBe(OK.RD_EXTRACTION_TOKEN);
+    expect(cfg.token).toBe(OK.RD_OCR_TOKEN);
     expect(cfg.projectName).toBe('MatCheck');
   });
 
@@ -43,14 +43,14 @@ describe('RD: конфигурация из env', () => {
     const cfg = readRdConfig({});
     expect(cfg.configured).toBe(false);
     expect(cfg.error).toBe(
-      'RD не настроен: не заданы RD_BASE_URL, RD_EXTRACTION_TOKEN, RD_EXTERNAL_PROJECT_ID, RD_PROJECT_NAME',
+      'RD не настроен: не заданы RD_BASE_URL, RD_OCR_TOKEN, RD_EXTERNAL_PROJECT_ID, RD_PROJECT_NAME',
     );
     expect(cfg.baseUrl).toBeNull();
     expect(cfg.token).toBeNull();
   });
 
   it.each([
-    ['нет токена', { RD_EXTRACTION_TOKEN: '' }, 'не заданы RD_EXTRACTION_TOKEN'],
+    ['нет токена', { RD_OCR_TOKEN: '' }, 'не заданы RD_OCR_TOKEN'],
     ['пустые пробелы вместо адреса', { RD_BASE_URL: '   ' }, 'не заданы RD_BASE_URL'],
     ['нет проекта', { RD_EXTERNAL_PROJECT_ID: undefined }, 'не заданы RD_EXTERNAL_PROJECT_ID'],
     ['нет названия', { RD_PROJECT_NAME: '' }, 'не заданы RD_PROJECT_NAME'],
@@ -58,6 +58,14 @@ describe('RD: конфигурация из env', () => {
     const cfg = readRdConfig({ ...OK, ...patch });
     expect(cfg.configured).toBe(false);
     expect(cfg.error).toBe(`RD не настроен: ${reason}`);
+  });
+
+  it('прежняя переменная RD_EXTRACTION_TOKEN (контракт v2) не читается: токена нет — не настроен', () => {
+    const { RD_OCR_TOKEN: _drop, ...rest } = OK;
+    const cfg = readRdConfig({ ...rest, RD_EXTRACTION_TOKEN: 'rdext_OLD_V2_TOKEN' } as never);
+    expect(cfg.configured).toBe(false);
+    expect(cfg.error).toBe('RD не настроен: не заданы RD_OCR_TOKEN');
+    expect(String(cfg.error)).not.toContain('OLD_V2');
   });
 
   it.each([
@@ -81,9 +89,9 @@ describe('RD: конфигурация из env', () => {
   });
 
   it('токен с пробелом внутри и проект не по шаблону — configured: false', () => {
-    const spaced = readRdConfig({ ...OK, RD_EXTRACTION_TOKEN: 'rdext_AAA BBB' });
+    const spaced = readRdConfig({ ...OK, RD_OCR_TOKEN: 'rdext_AAA BBB' });
     expect(spaced.configured).toBe(false);
-    expect(spaced.error).toContain('RD_EXTRACTION_TOKEN');
+    expect(spaced.error).toContain('RD_OCR_TOKEN');
     expect(spaced.error).not.toContain('AAA');
 
     const badProject = readRdConfig({ ...OK, RD_EXTERNAL_PROJECT_ID: '-matcheck' });
@@ -118,7 +126,7 @@ describe('RD: конфигурация из env', () => {
     try {
       Object.assign(process.env, {
         RD_BASE_URL: 'http://127.0.0.1:9000',
-        RD_EXTRACTION_TOKEN: OK.RD_EXTRACTION_TOKEN,
+        RD_OCR_TOKEN: OK.RD_OCR_TOKEN,
         RD_EXTERNAL_PROJECT_ID: 'matcheck',
         RD_PROJECT_NAME: 'MatCheck',
       });
@@ -146,6 +154,6 @@ describe('RD: конфигурация из env', () => {
     expect(JSON.stringify(cfg)).not.toContain('CONFIG_TEST_TOKEN');
     expect(JSON.stringify({ ...cfg })).not.toContain('CONFIG_TEST_TOKEN');
     expect(Object.keys(cfg)).not.toContain('token');
-    expect(cfg.token).toBe(OK.RD_EXTRACTION_TOKEN);
+    expect(cfg.token).toBe(OK.RD_OCR_TOKEN);
   });
 });

@@ -1,8 +1,9 @@
 /**
- * Общий стенд интеграционных тестов прогонов RD (Б3): настоящий PostgreSQL,
- * Fastify с маршрутами `rdExtractionRoutes` (авторизация подменена), подставной RD
+ * Общий стенд интеграционных тестов прогонов RD OCR v1: настоящий PostgreSQL,
+ * Fastify с маршрутами `rdExtractionRoutes` (авторизация подменена), подставной RD v1
  * (`helpers/fake-rd.ts`), подмена S3 и конфигурации RD — их `vi.mock` пишет сам
- * тестовый файл (хойстинг), а сюда приходит общий держатель `hold`.
+ * тестовый файл (хойстинг), а сюда приходит общий держатель `hold`. Живых вызовов RD и
+ * OpenRouter в тестах нет.
  *
  * Не тестовый файл (нет `.test.`): vitest его сам не запускает.
  */
@@ -35,24 +36,42 @@ type Ref = { registryItemId: string | null; inputOrder: number; pageInFile: numb
 export type RunRowDb = {
   id: string;
   phase: string;
-  rd_request_id: string | null;
-  rd_state: string | null;
   error_code: string | null;
   error_message: string | null;
   send_lease_until: string | null;
-  next_poll_at: string | null;
   cancel_requested_at: string | null;
-  result_raw: string | null;
-  result_etag: string | null;
-  result_fetch_attempts: number;
   request_body: string;
-  prompt_hint: string | null;
   files: Array<Record<string, unknown>>;
-  last_status: Record<string, unknown> | null;
+  checks: Array<{ code: string; ok: boolean; severity: string; message: string }>;
   external_request_id: string;
   finished_at: string | null;
   submitted_at: string | null;
   created_at: string;
+};
+
+/** Заявка файла (`rd_ocr_requests`) без тела результата (он читается отдельно). */
+export type OcrRowDb = {
+  id: string;
+  run_id: string;
+  file_index: number;
+  external_request_id: string;
+  request_body: string;
+  phase: string;
+  send_lease_until: string | null;
+  next_send_at: string | null;
+  rd_request_id: string | null;
+  rd_state: string | null;
+  last_status: Record<string, unknown> | null;
+  next_poll_at: string | null;
+  last_x_request_id: string | null;
+  result_raw: string | null;
+  result_etag: string | null;
+  result_fetch_attempts: number;
+  error_code: string | null;
+  error_message: string | null;
+  submitted_at: string | null;
+  finished_at: string | null;
+  cancel_requested_at: string | null;
 };
 
 export class RdHarness {
@@ -119,7 +138,6 @@ export class RdHarness {
     await this.app?.close();
     if (!this.sql) return;
     await this.cleanup();
-    await this.sql`DELETE FROM settings WHERE key = 'rd.prompt_hint'`;
     await this.sql`DELETE FROM users WHERE id IN (${this.adminId}, ${this.managerId})`;
     await this.sql`DELETE FROM sites WHERE id = ${this.siteId}`;
     await this.sql.end({ timeout: 5 });
@@ -139,7 +157,6 @@ export class RdHarness {
     this.logLines.length = 0;
     this.user = this.as(this.adminId, 'admin');
     await this.cleanup();
-    await this.sql`DELETE FROM settings WHERE key = 'rd.prompt_hint'`;
     if (this.fake) {
       await this.fake.close();
       this.fake = null;
@@ -218,20 +235,66 @@ export class RdHarness {
       WHERE request_id = ${runId} ORDER BY file_index`;
   }
 
-  /** Срок следующего опроса — сейчас: имитация «прошло poll_after_sec». */
-  async makePollDue(runId: string): Promise<void> {
-    await this.sql`UPDATE rd_extraction_requests SET next_poll_at = now() - interval '1 second'
-      WHERE id = ${runId} AND phase = 'submitted'`;
+  /** Заявки файлов прогона по `file_index` (без тела результата). */
+  async ocrRows(runId: string): Promise<OcrRowDb[]> {
+    return this.sql<OcrRowDb[]>`
+      SELECT id, run_id, file_index, external_request_id, request_body, phase, send_lease_until,
+             next_send_at, rd_request_id, rd_state, last_status, next_poll_at, last_x_request_id,
+             result_raw, result_etag, result_fetch_attempts, error_code, error_message,
+             submitted_at, finished_at, cancel_requested_at
+      FROM rd_ocr_requests WHERE run_id = ${runId} ORDER BY file_index`;
   }
 
-  async setHint(hint: string | null): Promise<void> {
-    if (hint === null) {
-      await this.sql`DELETE FROM settings WHERE key = 'rd.prompt_hint'`;
-      return;
+  /** Заявка одного файла; нет — тест падает. */
+  async ocr(runId: string, fileIndex: number): Promise<OcrRowDb> {
+    const r = (await this.ocrRows(runId)).find((x) => x.file_index === fileIndex);
+    if (!r) throw new Error(`нет заявки файла ${fileIndex} прогона ${runId}`);
+    return r;
+  }
+
+  /** Срок следующего опроса — сейчас у всех отправленных файлов: имитация «прошло poll_after_sec». */
+  async makePollDue(runId: string): Promise<void> {
+    await this.sql`UPDATE rd_ocr_requests SET next_poll_at = now() - interval '1 second'
+      WHERE run_id = ${runId} AND phase = 'submitted'`;
+  }
+
+  /** Пауза досылки вышла у всех неотправленных файлов: имитация «прошёл Retry-After». */
+  async makeSendDue(runId: string): Promise<void> {
+    await this.sql`UPDATE rd_ocr_requests SET next_send_at = now() - interval '1 second'
+      WHERE run_id = ${runId} AND phase = 'pending' AND next_send_at IS NOT NULL`;
+  }
+
+  /** Номер заявки RD у файла прогона (в подставном RD). */
+  async rdIdOf(runId: string, fileIndex: number): Promise<string> {
+    const id = (await this.ocr(runId, fileIndex)).rd_request_id;
+    if (!id) throw new Error(`у файла ${fileIndex} нет rd_request_id`);
+    return id;
+  }
+
+  /** Шагнуть подставным RD по заявке файла (`FakeRd.advance`); возвращает состояние. */
+  async advanceFile(runId: string, fileIndex: number, steps = 1): Promise<string> {
+    return this.rd.advance(await this.rdIdOf(runId, fileIndex), steps);
+  }
+
+  /** Довести заявки всех отправленных файлов до терминала у RD (опрос ещё нужно сделать). */
+  async finishAtRd(runId: string): Promise<void> {
+    for (const r of await this.ocrRows(runId)) {
+      if (r.rd_request_id) this.rd.advanceUntilTerminal(r.rd_request_id);
     }
-    await this
-      .sql`INSERT INTO settings (key, value) VALUES ('rd.prompt_hint', ${JSON.stringify(hint)}::jsonb)
-      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  }
+
+  /**
+   * Опросить прогон `times` раз: каждый раз срок опроса «вышел» (у всех файлов), затем
+   * `GET /runs/:id` — опрос и досылка. Возвращает последний ответ.
+   */
+  async pollRun(runId: string, times = 1) {
+    let res!: Awaited<ReturnType<RdHarness['getRun']>>;
+    for (let i = 0; i < times; i += 1) {
+      await this.makePollDue(runId);
+      await this.makeSendDue(runId);
+      res = await this.getRun(runId);
+    }
+    return res;
   }
 
   // ─── Заготовка документов ─────────────────────────────────────────────────

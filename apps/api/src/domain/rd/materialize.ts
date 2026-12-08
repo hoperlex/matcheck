@@ -2,14 +2,19 @@
 // вырезать листы, посчитать размер, sha256 и число листов.
 //
 // Правила:
-//   * до скачивания — сумма размеров вложений против лимита RD на ВСЕ файлы
-//     вместе; больше — блокировка, ничего не читается;
+//   * до скачивания — размер КАЖДОГО вложения по БД против предела чтения
+//     (`RD_ATTACHMENT_READ_MAX_BYTES`, не больше `max_file_bytes` RD): больше —
+//     блокировка, вложение не читается. В RD OCR v1 заявка — на каждый файл, у
+//     RD нет общего предела на все файлы вместе, поэтому сумма вложений не
+//     ограничивается: память определяют самое большое вложение и удерживаемые
+//     вырезки;
 //   * вложения читаются по одному; байты файла «как есть» наружу не отдаются —
 //     только sha256, размер, тип и число листов (при отправке файл читается
 //     заново и сверяется с sha256);
 //   * вырезка — байты возвращаются (Б3 кладёт их в `rd_extraction_files`);
 //     потолок вырезки 16 МБ: postgres-js передаёт bytea hex-текстом, и объём
-//     в памяти удваивается;
+//     в памяти удваивается; сумма вырезок, удерживаемых до вставки, —
+//     не больше `RD_CUTS_RETAINED_MAX_BYTES`;
 //   * тип не из набора RD — блокировка, конвертаций нет.
 //
 // Сбой чтения из S3 — исключение, а не блокировка: это не свойство документа,
@@ -41,6 +46,21 @@ export { RdAbortedError };
 
 /** Потолок вырезки (байт). */
 export const RD_CUT_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Предел чтения ОДНОГО вложения при сборке превью (по `size_bytes` из БД, до скачивания):
+ * потолок контракта RD на файл. Фиксированный и не зависит от `capabilities`: поднимет RD свой
+ * лимит — память API (`mem_limit 700m`) от этого не вырастет. Реально берётся меньшее из него и
+ * `max_file_bytes` RD. На бою самое большое вложение — 10,4 МБ.
+ */
+export const RD_ATTACHMENT_READ_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Сумма байтов вырезок, удерживаемых в памяти до вставки в `rd_extraction_files` (каждая до
+ * `RD_CUT_MAX_BYTES`, файлов до 20; postgres-js при вставке удваивает объём hex-текстом).
+ * Файлы «как есть» не удерживаются — только sha256 и размер.
+ */
+export const RD_CUTS_RETAINED_MAX_BYTES = 128 * 1024 * 1024;
 
 export type RdMaterialFile = {
   fileIndex: number;
@@ -119,51 +139,49 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 }
 
 /**
- * @param maxTotalBytes лимит RD (`max_file_bytes`) на все файлы заявки вместе.
+ * @param maxFileBytes лимит RD (`max_file_bytes`) на файл: предел чтения вложения — меньшее из
+ *   него и `RD_ATTACHMENT_READ_MAX_BYTES`.
  * @param signal срок вызывающего: отмена между вложениями, во время чтения из S3
  *   и во время вырезки — `RdAbortedError`.
  */
 export async function materializeComposition(
   composed: RdComposedFile[],
-  opts: { maxTotalBytes: number; signal?: AbortSignal },
+  opts: { maxFileBytes: number; signal?: AbortSignal },
 ): Promise<RdMaterialization> {
-  const { maxTotalBytes, signal } = opts;
+  const { signal } = opts;
+  const readMax = Math.min(RD_ATTACHMENT_READ_MAX_BYTES, opts.maxFileBytes);
   const blockers: RdBlocker[] = [];
 
-  // 1. До скачивания: сумма размеров УНИКАЛЬНЫХ вложений по БД (разные листы
-  // одного PDF — одно вложение). Вложение без размера в БД проверить до чтения
-  // нельзя (`headObject` проекта размера не отдаёт, а `getObject` читает объект
-  // целиком), поэтому такое — блокировка без скачивания. На бою таких 0 из
-  // 16 242, ограничение памяти остаётся строгим.
+  // 1. До скачивания: размер каждого УНИКАЛЬНОГО вложения по БД (разные листы одного PDF —
+  // одно вложение) против предела чтения. Вложение без размера в БД проверить до чтения
+  // нельзя (`headObject` проекта размера не отдаёт, а `getObject` читает объект целиком),
+  // поэтому такое — блокировка без скачивания. На бою таких 0 из 16 242, ограничение памяти
+  // остаётся строгим.
   const sizes = new Map<string, { size: number | null; name: string }>();
   for (const f of composed) {
     if (!sizes.has(f.attachmentId)) {
       sizes.set(f.attachmentId, { size: f.sizeBytes, name: f.attachmentName });
     }
   }
-  let known = 0;
   for (const { size, name } of sizes.values()) {
     if (size == null) {
       blockers.push({
         code: 'size_unknown',
         message: `Размер вложения «${name}» неизвестен — RD Web не может проверить лимит`,
       });
-    } else {
-      known += size;
+    } else if (size > readMax) {
+      blockers.push({
+        code: 'attachment_too_big',
+        message: `Вложение «${name}» весит ${mb(size)} — больше предела чтения ${mb(readMax)} (лимит RD на файл или потолок окна); не читается`,
+      });
     }
-  }
-  if (known > maxTotalBytes) {
-    blockers.push({
-      code: 'total_too_big',
-      message: `Вложения документа вместе весят ${mb(known)} — больше лимита RD ${mb(maxTotalBytes)}`,
-    });
   }
   if (blockers.length > 0) return { files: [], blockers };
 
   // 2. По одному вложению; соседние файлы одного вложения (разные листы PDF)
   // читают одни и те же байты — держим только последние.
   const files: RdMaterialFile[] = [];
-  let total = 0;
+  let retainedCuts = 0;
   let cache: { key: string; buf: Buffer } | null = null;
   const missing = new Set<string>();
 
@@ -245,7 +263,6 @@ export async function materializeComposition(
     const whole = wanted.length === 0 || !isPdf || sameList(wanted, range(pageCount));
 
     if (whole) {
-      total += buf.length;
       files.push({
         fileIndex: f.fileIndex,
         attachmentId: f.attachmentId,
@@ -285,7 +302,15 @@ export async function materializeComposition(
         });
         continue;
       }
-      total += cut.length;
+      // Вырезки удерживаются в памяти до вставки в БД: сумма ограничена (см. шапку).
+      retainedCuts += cut.length;
+      if (retainedCuts > RD_CUTS_RETAINED_MAX_BYTES) {
+        blockers.push({
+          code: 'cuts_too_big',
+          message: `Вырезки листов вместе весят ${mb(retainedCuts)} — больше предела сборки превью ${mb(RD_CUTS_RETAINED_MAX_BYTES)}`,
+        });
+        break;
+      }
       files.push({
         fileIndex: f.fileIndex,
         attachmentId: f.attachmentId,
@@ -299,16 +324,6 @@ export async function materializeComposition(
         pageCount: wanted.length,
         bytes: cut,
       });
-    }
-
-    // Фактический вес с учётом вырезок: сумма по уникальным вложениям выше —
-    // лишь верхняя оценка до чтения, а в заявку один PDF может попасть дважды.
-    if (total > maxTotalBytes) {
-      blockers.push({
-        code: 'total_too_big',
-        message: `Файлы документа вместе весят ${mb(total)} — больше лимита RD ${mb(maxTotalBytes)}`,
-      });
-      break;
     }
   }
 

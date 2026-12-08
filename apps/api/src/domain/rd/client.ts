@@ -18,10 +18,10 @@ import {
 } from './parse.js';
 
 /**
- * Клиент RD API `/api/document-extraction/v1` (контракт v2 + итоговый отчёт RD
- * от 30.11.2026). Только транспорт и разбор: ничего не пишет в БД и ничего не
- * логирует — журнал ведёт вызывающий код по белому списку (`request_id`,
- * `external_request_id`, `rd_state`, `error.code`, `X-Request-ID`).
+ * Клиент RD API `/api/document-ocr/v1` (контракт RD OCR v1, результат
+ * `rdweb.document_ocr.result.v1`). Одна заявка — один файл. Только транспорт и разбор:
+ * ничего не пишет в БД и ничего не логирует — журнал ведёт вызывающий код по белому
+ * списку (`request_id`, `external_request_id`, `rd_state`, `error.code`, `X-Request-ID`).
  *
  * Утечки. Токен уходит ТОЛЬКО в заголовок `Authorization` вызовов к RD и
  * никогда на загрузку; ссылка загрузки подписана RD и сама несёт доступ. Из
@@ -29,7 +29,7 @@ import {
  * полей (см. errors.ts), а тексты ответов проходят `sanitizeRdText`.
  */
 
-export const RD_API_PREFIX = '/api/document-extraction/v1';
+export const RD_API_PREFIX = '/api/document-ocr/v1';
 
 /** Сроки (план 1.5): JSON-вызовы — 15 с, результат — 30 с, загрузка — от 60 с. */
 export const RD_JSON_TIMEOUT_MS = 15_000;
@@ -104,6 +104,18 @@ export type RdCallOptions = {
    * рвётся, ошибка `RdError` с кодом `aborted` (не transient).
    */
   signal?: AbortSignal;
+  /**
+   * Номер файла в прогоне (с нуля): у RD v1 заявка одна на файл и в ответах RD номера
+   * файла нет, поэтому метку для ошибок («файл N») ставит вызывающий. Попадает только в
+   * `RdError.fileIndex`.
+   */
+  fileIndex?: number;
+  /**
+   * Только `getResult`: настоящий sha256 в `ETag`, который не совпал с телом, НЕ бросает
+   * `etag_mismatch`, а отдаёт тело с `etagMismatch: true` — вызывающий решает сам (опрос
+   * перечитывает один раз и сравнивает sha256 двух чтений). По умолчанию — как раньше, бросает.
+   */
+  tolerateEtagMismatch?: boolean;
 };
 
 export type RdClientOptions = {
@@ -129,6 +141,11 @@ export type RdResultBody = {
    * не прислан либо это не sha256 (чужая метка): тело не проверено, но отдано.
    */
   etagVerified: boolean;
+  /**
+   * true — `ETag` — настоящий sha256, но не равен sha256 тела (только при
+   * `tolerateEtagMismatch`; иначе такой ответ — `etag_mismatch`). Тогда `etagVerified: false`.
+   */
+  etagMismatch: boolean;
   /** Наш sha256 байтов тела (hex) — отдельно от `etag`, есть всегда. */
   sha256: string;
   xRequestId: string | null;
@@ -138,7 +155,7 @@ export type RdClient = {
   getCapabilities(
     opts?: RdCallOptions,
   ): Promise<{ capabilities: RdCapabilities; xRequestId: string | null }>;
-  /** `body` — готовая строка JSON, уходит байт в байт. */
+  /** `body` — готовая строка JSON (`buildRdOcrRequestBody`), уходит байт в байт. */
   createRequest(
     body: string,
     opts?: RdCallOptions,
@@ -146,27 +163,42 @@ export type RdClient = {
   /**
    * PUT на ссылку S3: заголовки ровно `required_headers`, без `Authorization`.
    * `target` нельзя копировать spread'ом (`url` и `requiredHeaders` неперечисляемые).
+   * Ошибка при отсутствии/негодности ссылки метится `opts.fileIndex`.
    */
   uploadFile(
     target: RdUploadTarget,
     bytes: Buffer,
     opts?: RdCallOptions,
   ): Promise<{ httpStatus: number; xRequestId: null }>;
-  /** `status` — null, если RD ответил `2xx` без разбираемого статуса. */
+  /**
+   * `status` — null, если RD ответил `2xx` без разбираемого статуса. `409 upload_missing`
+   * (объекта ещё нет) — повторить через несколько секунд; `409 invalid_state` — запрос уже
+   * `canceled` / `expired`. Повтор после успеха безопасен.
+   */
   completeRequest(
     requestId: string,
     opts?: RdCallOptions,
   ): Promise<{ status: RdStatus | null; xRequestId: string | null }>;
+  /** Статус запроса; опрашивать не чаще `poll_after_sec`. */
   getStatus(
     requestId: string,
     opts?: RdCallOptions,
   ): Promise<{ status: RdStatus; xRequestId: string | null }>;
   /**
-   * Тело результата. `ETag` — настоящий sha256 и не совпал с телом — `etag_mismatch`
-   * (transient); `ETag` нет или это не sha256 — не ошибка: `etagVerified: false`,
+   * Тело результата (`rdweb.document_ocr.result.v1`) текстом; разбирает `parseOcrResult`.
+   * `409 result_not_ready` (запрос ещё не терминален) и `409 result_unavailable`
+   * (терминален, распознавания не было) приходят как `RdError`, не transient; различает их
+   * `classifyRdError`. `failed` по распознаванию и отмена после запуска отдают результат по
+   * листам, что успели, хотя `result_available` у них `false`. `ETag` — настоящий sha256 и
+   * не совпал с телом — `etag_mismatch` (transient; при `tolerateEtagMismatch` — не ошибка, а
+   * `etagMismatch: true`); `ETag` нет или это не sha256 — не ошибка: `etagVerified: false`,
    * решает вызывающий.
    */
   getResult(requestId: string, opts?: RdCallOptions): Promise<RdResultBody>;
+  /**
+   * До запуска (`launching`) отмена окончательна: `state: canceled`. После — флаг
+   * `cancel_requested: true`, `canceled` появится через один-два опроса. Повтор безопасен.
+   */
   cancelRequest(
     requestId: string,
     opts?: RdCallOptions,
@@ -242,15 +274,15 @@ function normalizeEtag(header: string | null): string | null {
   return value ? value.toLowerCase() : null;
 }
 
-type ParsedErrorBody = { code: string | null; message: string | null; fileIndex: number | null };
+type ParsedErrorBody = { code: string | null; message: string | null };
 
 /**
- * Ошибка RD: основной конверт `{"detail": {"code","message","file_index"?}}`,
- * запасной путь — `{"code","message"}` верхнего уровня. `detail` строкой
- * (FastAPI по умолчанию) — только текст. Кода нет — null.
+ * Ошибка RD: основной конверт `{"detail": {"code","message"}}`, запасной путь —
+ * `{"code","message"}` верхнего уровня. `detail` строкой (FastAPI по умолчанию) — только
+ * текст. Кода нет — null.
  */
 function parseErrorBody(text: string): ParsedErrorBody {
-  const empty: ParsedErrorBody = { code: null, message: null, fileIndex: null };
+  const empty: ParsedErrorBody = { code: null, message: null };
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -263,10 +295,6 @@ function parseErrorBody(text: string): ParsedErrorBody {
   const pick = (src: Record<string, unknown>): ParsedErrorBody => ({
     code: safeRdCode(src.code),
     message: typeof src.message === 'string' ? src.message : null,
-    fileIndex:
-      typeof src.file_index === 'number' && Number.isInteger(src.file_index) && src.file_index >= 0
-        ? src.file_index
-        : null,
   });
   if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
     const inner = pick(detail as Record<string, unknown>);
@@ -274,7 +302,6 @@ function parseErrorBody(text: string): ParsedErrorBody {
     return {
       code: inner.code ?? outer.code,
       message: inner.message ?? outer.message,
-      fileIndex: inner.fileIndex ?? outer.fileIndex,
     };
   }
   if (typeof detail === 'string') return { ...pick(top), message: detail };
@@ -456,7 +483,7 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
       ...common,
       code: parsed.code ?? `http_${raw.status}`,
       message: parsed.message ? sanitizeRdText(parsed.message, spec.secrets) : null,
-      fileIndex: parsed.fileIndex,
+      fileIndex: spec.fileIndex ?? null,
       transient,
     });
   }
@@ -522,6 +549,7 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
       timeoutMs?: number;
       maxBody?: number;
       signal?: AbortSignal | undefined;
+      fileIndex?: number | undefined;
     } = {},
   ): CallSpec {
     return {
@@ -538,6 +566,7 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
       maxBody: extra.maxBody ?? JSON_BODY_MAX,
       secrets: [config.token],
       signal: extra.signal,
+      fileIndex: extra.fileIndex,
     };
   }
 
@@ -606,7 +635,7 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
           op: 'upload',
           code: RD_LOCAL_CODES.badResponse,
           message: 'ссылка загрузки потеряна (цель загрузки нельзя копировать spread-ом)',
-          fileIndex: typeof target?.fileIndex === 'number' ? target.fileIndex : null,
+          fileIndex: opts?.fileIndex ?? null,
         });
       }
       if (!uploadUrlAllowed(target.url)) {
@@ -614,7 +643,7 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
           op: 'upload',
           code: RD_LOCAL_CODES.badResponse,
           message: 'ссылка загрузки не по https',
-          fileIndex: target.fileIndex,
+          fileIndex: opts?.fileIndex ?? null,
         });
       }
       // Заголовки — ровно `required_headers`: ничего своего, никакого
@@ -629,7 +658,7 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
         body: bytes,
         timeoutMs: uploadMs(bytes.length),
         maxBody: ERROR_BODY_MAX,
-        fileIndex: target.fileIndex,
+        fileIndex: opts?.fileIndex,
         secrets: [config.token, target.url],
         signal: opts?.signal,
       });
@@ -668,7 +697,8 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
       // sha256 (прокси снял его либо подставил свой, например MD5 хранилища) —
       // не ошибка: тело отдаём без отметки проверки.
       const comparable = etag !== null && /^[0-9a-f]{64}$/.test(etag);
-      if (comparable && etag !== sha) {
+      const mismatch = comparable && etag !== sha;
+      if (mismatch && !opts?.tolerateEtagMismatch) {
         throw new RdError({
           op: 'result',
           code: RD_LOCAL_CODES.etagMismatch,
@@ -693,7 +723,8 @@ export function createRdClient(config: RdClientConfig, options: RdClientOptions 
       return {
         raw: text,
         etag,
-        etagVerified: comparable,
+        etagVerified: comparable && !mismatch,
+        etagMismatch: mismatch,
         sha256: sha,
         xRequestId: raw.xRequestId,
       };

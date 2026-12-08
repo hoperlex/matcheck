@@ -1,55 +1,63 @@
-// Отправка черновика в RD (план, п. 1.5).
+// Отправка прогона в RD OCR v1: заявка на КАЖДЫЙ файл (план, §3).
 //
-//   аренда → проверка файлов → POST /requests (замороженное тело, строкой) →
-//   запись rd_request_id → PUT по uploads[] (по file_index) → POST /complete →
-//   одна транзакция «submitted».
+//   «Отправить»:  аренда прогона → проверка файлов (S3, sha256) → draft → submitted →
+//                 файлы по порядку.
+//   Файл:         аренда файла → байты (читаются ТОЛЬКО после аренды) →
+//                 POST /requests (замороженное тело файла, строкой) → запись rd_request_id →
+//                 PUT по upload.url → POST /complete → phase = submitted.
+//   Досылка:      то, что не ушло сразу (429 client_backlog_full, сбой RD, обрыв), остаётся
+//                 `pending` с `next_send_at`; досылает опрос окна (`runs-poll.ts`) тем же
+//                 `sendDueFiles`.
 //
 // Инварианты:
-//  * аренда (`send_lease_until`) вместо хранимого состояния «отправляется»:
-//    рестарт API посреди отправки — аренда истекла, кнопка снова работает;
-//  * байты читаются ТОЛЬКО после захвата аренды; «как есть» перечитываются из S3
-//    и сверяются с sha256 черновика (не совпало — 409 «файл изменился»), вырезки
-//    лежат в `rd_extraction_files`;
-//  * HTTP-вызовы к RD — вне транзакций БД; все с `signal` общего бюджета
-//    (5 минут ВМЕСТЕ с очередью ограничителя: меньше аренды и таймаута веба);
-//  * любой сбой до успешного `complete` — строка остаётся `draft`, аренда снята,
-//    причина в `error_code`/`error_message` (повтор — тем же телом и ключом: RD
-//    вернёт `duplicate: true` и свежие ссылки); исключение — `422` на `complete`
-//    и терминальное состояние при повторном `POST`: ключ сгорел, прогон
-//    завершается с ошибкой;
-//  * в память — один файл за раз.
+//  * аренда прогона (`send_lease_until`) защищает только черновик до перехода в `submitted`:
+//    «Новое превью» и вторая отправка не затрут то, что идёт; рестарт API — аренда истекла;
+//  * аренда файла (`rd_ocr_requests.send_lease_until`) — то же на уровне заявки: два
+//    отправителя (две вкладки, опрос и «Отправить») не пошлют один файл дважды;
+//  * все записи файла условные (`WHERE phase = 'pending'`): закрытый файл не перезаписывается;
+//  * HTTP-вызовы к RD — вне транзакций БД; все с `signal` общего бюджета;
+//  * повтор после обрыва — тем же телом и ключом: RD вернёт тот же `request_id`
+//    (`duplicate: true`) и свежую ссылку, пока заявка в `uploading`;
+//  * в память — один файл за раз; байты вырезок остаются в `rd_extraction_files` (нужны
+//    извлечению через OpenRouter: модель читает те же файлы, что ушли в RD).
 
 import { createHash } from 'node:crypto';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import type { RdRunDetail } from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
-import { rdExtractionFiles, rdExtractionRequests as t } from '../../db/schema.js';
+import {
+  rdExtractionFiles,
+  rdExtractionRequests as t,
+  rdOcrRequests as o,
+} from '../../db/schema.js';
 import { getObject } from '../storage/s3.signer.js';
 import { evaluateCanSend } from './checks.js';
-import { createRdClient } from './client.js';
+import { createRdClient, type RdClient } from './client.js';
 import { getRdConfig, type RdConfigured } from './config.js';
-import { RdError } from './errors.js';
+import { classifyRdError, RD_LOCAL_CODES, RdError } from './errors.js';
 import { runInRdSlot } from './limiter.js';
 import type { RdStatus, RdUploadTarget } from './parse.js';
+import { buildRunDetail, loadRun, RUN_COLS, type RdStoredFile, type RunRow } from './runs-dto.js';
 import {
-  loadRun,
-  RUN_COLS,
-  storedFileName,
-  toRunDetail,
-  type RdStoredFile,
-  type RunRow,
-} from './runs-dto.js';
-import { RD_DRAFT_MAX_AGE_HOURS, RdRunError, rdRunTuning } from './runs-errors.js';
+  RD_ACCESS_DENIED_PAUSE_SEC,
+  RD_DRAFT_MAX_AGE_HOURS,
+  RD_SEND_RETRY_PAUSE_SEC,
+  RdRunError,
+  rdRunTuning,
+} from './runs-errors.js';
 import {
   cancelQuietly,
-  isRdAccessDenied,
-  storableStatus,
+  closeRunIfDone,
+  describeUnexpected,
   RD_ACCESS_DENIED_CODE,
+  storableStatus,
   type RdLog,
   type RdLogFields,
 } from './runs-util.js';
 
 const sha256Hex = (buf: Buffer): string => createHash('sha256').update(buf).digest('hex');
+const clamp = (n: number, lo: number, hi: number) => Math.min(Math.max(n, lo), hi);
+const secs = (n: number) => sql`now() + ${n}::double precision * interval '1 second'`;
 
 /** Коды S3, которыми отвечает хранилище на просроченную ссылку загрузки. */
 const EXPIRED_LINK_CODES = new Set([
@@ -67,11 +75,17 @@ function isExpiredLink(err: RdError): boolean {
   );
 }
 
-/** Прогон исчез или перешёл в другую фазу посреди отправки (документ удалили, другой отправитель успел). */
-class LostRun extends Error {
+/** Прогон или файл исчез / перешёл в другую фазу посреди отправки (документ удалили, отмена). */
+class LostFile extends Error {
   constructor(readonly rdRequestId: string | null) {
-    super('Прогон изменился во время отправки');
+    super('Заявка файла изменилась во время отправки');
   }
+}
+
+export function storedFilesOf(row: Pick<RunRow, 'files'>): RdStoredFile[] {
+  return (Array.isArray(row.files) ? (row.files as unknown as RdStoredFile[]) : [])
+    .slice()
+    .sort((a, b) => a.file_index - b.file_index);
 }
 
 /** Отказ ДО захвата аренды: фаза, аренда, возраст, проверки черновика. */
@@ -96,7 +110,7 @@ function sendRefusal(row: RunRow): RdRunError | null {
   if (!verdict.canSend) {
     return new RdRunError('send_blocked', 409, verdict.reason ?? 'Отправка недоступна');
   }
-  if (row.requestBody === '' || (row.files as unknown[]).length === 0) {
+  if (storedFilesOf(row).length === 0) {
     return new RdRunError('send_blocked', 409, 'В заявке нет файлов');
   }
   return null;
@@ -130,9 +144,9 @@ async function doSend(
     throw new RdRunError('send_timeout', 409, 'Отправка не дождалась очереди — повторите');
   }
 
-  // Аренда: захват условным UPDATE; `RETURNING` отдаёт сразу строку прогона. Не захватилось —
-  // кто-то отправляет, либо прогон ушёл. Проверки черновика (состав, возраст) уже сделаны в
-  // `sendRun` и в `WHERE`: черновик неизменяем, второй раз их не повторяем.
+  // Аренда прогона: захват условным UPDATE; `RETURNING` отдаёт сразу строку прогона. Не
+  // захватилось — кто-то отправляет, либо прогон ушёл. Проверки черновика (состав, возраст)
+  // уже сделаны в `sendRun` и в `WHERE`: черновик неизменяем, второй раз их не повторяем.
   const [row] = await db
     .update(t)
     .set({
@@ -163,172 +177,78 @@ async function doSend(
     document_id: row.sourceDocumentId,
     external_request_id: row.externalRequestId,
   };
-  let rdRequestId = row.rdRequestId;
-  let xRequestId: string | null = null;
 
-  // Всё после захвата аренды — внутри `try`: любой сбой снимает аренду (иначе она держалась бы 6 минут).
+  // До перехода в `submitted`: любой сбой оставляет черновик (аренда снята, причина записана,
+  // в RD ничего не заведено) — «Отправить» снова доступна.
   try {
-    const client = createRdClient(config);
-    const files = (row.files as unknown as RdStoredFile[])
-      .slice()
-      .sort((a, b) => a.file_index - b.file_index);
-
-    // 1. Файлы на месте и не изменились — ДО заведения заявки в RD.
-    await verifyBeforeCreate(db, runId, files, budget);
-
-    // 2. Заявка: замороженное тело строкой, без пересборки.
-    const first = await client.createRequest(row.requestBody, { signal: budget });
-    let created = first.request;
-    rdRequestId = created.requestId;
-    xRequestId = first.xRequestId;
-    await recordRdRequestId(db, runId, rdRequestId);
-
-    // Состояние после `uploading` — прошлый `complete` прошёл, ответ потерялся: прогон уходит в
-    // `submitted`, дальше его ведёт опрос (`error.code` RD, возможный результат — даже у
-    // `failed`/`canceled`). Локально закрываем только `expired`: файлы не подтвердили вовремя,
-    // заявку не вернуть.
-    if (created.state === 'expired') {
-      return await finishExpiredAtCreate(db, {
-        row,
-        config,
-        log,
-        fields,
-        rdRequestId,
-        xRequestId,
-      });
+    await verifyBeforeSubmit(db, runId, storedFilesOf(row), budget);
+    const moved = await db
+      .update(t)
+      .set({
+        phase: 'submitted',
+        submittedAt: sql`now()`,
+        sendLeaseUntil: null,
+        errorCode: null,
+        errorMessage: null,
+      })
+      .where(and(eq(t.id, runId), eq(t.phase, 'draft')))
+      .returning({ id: t.id });
+    if (moved.length === 0) {
+      const now = await loadRun(db, runId);
+      if (!now) throw new RdRunError('run_not_found', 404, 'Прогон удалён во время отправки');
+      throw new RdRunError(
+        'run_finished',
+        409,
+        'Прогон изменился во время отправки — обновите окно',
+      );
     }
-    let status: RdStatus | null = null;
-    let state = created.state;
-
-    if (created.state === 'uploading') {
-      // 3. Загрузка по `uploads[]` (по file_index) и подтверждение; один повтор за свежими ссылками.
-      let targets = indexTargets(created.uploads);
-      let refreshed = false;
-      const refresh = async () => {
-        refreshed = true;
-        const again = await client.createRequest(row.requestBody, { signal: budget });
-        xRequestId = again.xRequestId;
-        created = again.request;
-        if (created.requestId !== rdRequestId) {
-          throw new RdError({
-            op: 'create',
-            code: 'bad_response',
-            message: 'повторное создание заявки вернуло другой идентификатор',
-          });
-        }
-        targets = indexTargets(created.uploads);
-      };
-
-      let pending = files.map((f) => f.file_index);
-      for (;;) {
-        // Загрузка ещё не загруженных файлов.
-        let restart = false;
-        for (const index of [...pending]) {
-          const file = files.find((f) => f.file_index === index);
-          const target = targets.get(index);
-          // Номер файла назвал RD (`upload_missing`): которого нет в нашем составе — не наш файл.
-          if (!file) {
-            throw new RdError({
-              op: 'complete',
-              code: 'bad_response',
-              message: 'RD назвал файл, которого нет в заявке',
-              fileIndex: index,
-            });
-          }
-          if (!target) {
-            throw new RdError({
-              op: 'create',
-              code: 'bad_response',
-              message: 'RD не выдал ссылку загрузки для файла',
-              fileIndex: index,
-            });
-          }
-          const bytes = await readFileBytes(db, runId, file, budget);
-          try {
-            await client.uploadFile(target, bytes, { signal: budget });
-          } catch (err) {
-            if (err instanceof RdError && isExpiredLink(err) && !refreshed) {
-              await refresh();
-              if (created.state !== 'uploading') break; // заявка уже ушла дальше — ниже
-              restart = true;
-              break;
-            }
-            throw err;
-          }
-          pending = pending.filter((i) => i !== index);
-        }
-        if (created.state !== 'uploading') {
-          state = created.state;
-          break;
-        }
-        if (restart) continue;
-
-        try {
-          const done = await client.completeRequest(rdRequestId, { signal: budget });
-          status = done.status;
-          xRequestId = done.xRequestId ?? xRequestId;
-          state = status?.state ?? 'uploaded';
-          break;
-        } catch (err) {
-          if (
-            err instanceof RdError &&
-            err.op === 'complete' &&
-            err.code === 'upload_missing' &&
-            !refreshed
-          ) {
-            await refresh();
-            if (created.state !== 'uploading') {
-              state = created.state;
-              break;
-            }
-            pending = err.fileIndex !== null ? [err.fileIndex] : files.map((f) => f.file_index);
-            continue;
-          }
-          throw err;
-        }
-      }
-      if (state === 'expired' && status === null) {
-        return await finishExpiredAtCreate(db, {
-          row,
-          config,
-          log,
-          fields,
-          rdRequestId,
-          xRequestId,
-        });
-      }
-    }
-
-    // 4. Одна транзакция: submitted + удаление байтов вырезок.
-    await submitRun(db, { runId, rdRequestId, state, status, xRequestId });
-    log.info(
-      { ...fields, request_id: rdRequestId, rd_state: state, x_request_id: xRequestId },
-      'rd: прогон отправлен',
-    );
   } catch (err) {
-    const outcome =
-      err instanceof LostRun
-        ? err
-        : await failSend(db, { err, row, log, fields, rdRequestId, xRequestId });
-    if (outcome instanceof LostRun) {
-      return settleLostRun(db, {
-        config,
-        log,
-        fields,
-        runId,
-        rdRequestId: outcome.rdRequestId ?? rdRequestId,
-      });
-    }
-    throw outcome;
+    await failBeforeSubmit(db, { err, runId, log, fields });
+    throw err;
   }
+  log.info({ ...fields, file_count: storedFilesOf(row).length }, 'rd: прогон отправляется');
+
+  // Файлы по порядку. Сбои файлов обрабатываются на уровне файла (пауза, закрытие с кодом);
+  // наверх выходит только неожиданное.
+  const submitted = await loadRun(db, runId);
+  if (!submitted) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
+  await sendDueFiles(db, { config, run: submitted, log, signal: budget });
 
   const fresh = await loadRun(db, runId);
   if (!fresh) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
-  return toRunDetail(fresh, { config, currentHint: undefined });
+  return buildRunDetail(db, fresh, config);
 }
 
-function indexTargets(uploads: RdUploadTarget[]): Map<number, RdUploadTarget> {
-  return new Map(uploads.map((u) => [u.fileIndex, u]));
+/** Черновик остаётся: аренда снята, причина записана (повтор — тем же телом и ключом). */
+async function failBeforeSubmit(
+  db: Db,
+  p: { err: unknown; runId: string; log: RdLog; fields: RdLogFields },
+): Promise<void> {
+  const { err, runId, log, fields } = p;
+  if (err instanceof RdRunError && (err.code === 'run_not_found' || err.code === 'run_finished')) {
+    return; // прогон ушёл из-под нас: снимать нечего
+  }
+  if (err instanceof RdRunError) {
+    await releaseDraft(db, runId, { code: err.code, message: err.message });
+    log.warn({ ...fields, error_code: err.code }, 'rd: отправка отклонена');
+    return;
+  }
+  // Неожиданный сбой (БД и т. п.): аренду снимаем, подробности — в журнал ошибки сервера.
+  await releaseDraft(db, runId, {
+    code: 'send_internal_error',
+    message: 'Внутренняя ошибка отправки — повторите; если повторяется, сообщите разработчику',
+  }).catch(() => undefined);
+}
+
+async function releaseDraft(
+  db: Db,
+  runId: string,
+  e: { code: string; message: string },
+): Promise<void> {
+  await db
+    .update(t)
+    .set({ sendLeaseUntil: null, errorCode: e.code, errorMessage: e.message })
+    .where(and(eq(t.id, runId), eq(t.phase, 'draft')));
 }
 
 // ─── Байты ──────────────────────────────────────────────────────────────────
@@ -407,10 +327,11 @@ async function readFileBytes(
 }
 
 /**
- * До заведения заявки в RD: «как есть» читаем и сверяем по очереди (байты тут же
- * отпускаем), вырезки сверяем в самой БД (`sha256()`), не вытаскивая байты.
+ * До перехода в `submitted`: «как есть» читаем и сверяем по очереди (байты тут же
+ * отпускаем), вырезки сверяем в самой БД (`sha256()`), не вытаскивая байты. Устаревшее
+ * превью отвергается целиком, пока в RD ничего не заведено.
  */
-async function verifyBeforeCreate(
+async function verifyBeforeSubmit(
   db: Db,
   runId: string,
   files: RdStoredFile[],
@@ -446,295 +367,595 @@ async function verifyBeforeCreate(
   }
 }
 
-// ─── Запись состояния ───────────────────────────────────────────────────────
+// ─── Файлы ──────────────────────────────────────────────────────────────────
 
-/** `rd_request_id` — сразу после успешного `POST`: фаза не меняется. */
-async function recordRdRequestId(db: Db, runId: string, rdRequestId: string): Promise<void> {
-  const rows = await db
-    .update(t)
-    .set({ rdRequestId })
-    .where(and(eq(t.id, runId), eq(t.phase, 'draft')))
-    .returning({ id: t.id });
-  if (rows.length === 0) throw new LostRun(rdRequestId);
+export type SendDueParams = {
+  config: RdConfigured;
+  /** Прогон в фазе `submitted` (файлы состава берутся из его `files`). */
+  run: RunRow;
+  log: RdLog;
+  /** Общий срок: прерывает идущие вызовы RD. */
+  signal: AbortSignal;
+  /** После этого момента (мс) новые файлы не начинаются; идущий доделывается. */
+  softDeadline?: number;
+};
+
+type Outcome = 'submitted' | 'closed' | 'wait' | 'skipped' | 'stopped';
+
+/**
+ * Отправить файлы прогона, которым подошёл срок (`pending`, нет паузы `next_send_at`, нет
+ * живой аренды), по порядку `file_index`. Первая пауза (429 `client_backlog_full`, сбой RD,
+ * отказ по доступу) останавливает отправку: этот файл и следующие ждут. Заканчивает проверкой
+ * «все файлы завершены» — закрывает прогон. Бросает только неожиданное (БД, код).
+ */
+export async function sendDueFiles(db: Db, p: SendDueParams): Promise<void> {
+  const { run } = p;
+  const files = new Map(storedFilesOf(run).map((f) => [f.file_index, f]));
+  const due = await db
+    .select({ id: o.id, fileIndex: o.fileIndex })
+    .from(o)
+    .where(
+      and(
+        eq(o.runId, run.id),
+        eq(o.phase, 'pending'),
+        isNull(o.cancelRequestedAt),
+        sql`(${o.nextSendAt} IS NULL OR ${o.nextSendAt} <= now())`,
+        sql`(${o.sendLeaseUntil} IS NULL OR ${o.sendLeaseUntil} <= now())`,
+      ),
+    )
+    .orderBy(asc(o.fileIndex));
+
+  for (const f of due) {
+    if (p.signal.aborted) break;
+    if (p.softDeadline !== undefined && Date.now() > p.softDeadline) break;
+    const file = files.get(f.fileIndex);
+    if (!file) continue; // заявка вне состава (чужая строка): не наш файл
+    const outcome = await sendFile(db, p, f.id, file);
+    if (outcome === 'wait' || outcome === 'stopped') break;
+  }
+  await closeRunIfDone(db, run.id);
 }
 
-/** Успех: `submitted`, `rd_request_id`, аренда снята, ошибки обнулены, байты вырезок удалены. */
-async function submitRun(
+/** Есть ли у прогона файлы, которые пора слать (дешёвая проверка до захвата слота ограничителя). */
+export async function hasDueFiles(db: Db, runId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: o.id })
+    .from(o)
+    .where(
+      and(
+        eq(o.runId, runId),
+        eq(o.phase, 'pending'),
+        isNull(o.cancelRequestedAt),
+        sql`(${o.nextSendAt} IS NULL OR ${o.nextSendAt} <= now())`,
+        sql`(${o.sendLeaseUntil} IS NULL OR ${o.sendLeaseUntil} <= now())`,
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
+type Claimed = { requestBody: string; rdRequestId: string | null };
+
+async function sendFile(
   db: Db,
+  p: SendDueParams,
+  ocrId: string,
+  file: RdStoredFile,
+): Promise<Outcome> {
+  const { config, run, log, signal } = p;
+  const fileIndex = file.file_index;
+  const fields: RdLogFields = {
+    run_id: run.id,
+    document_id: run.sourceDocumentId,
+    external_request_id: run.externalRequestId,
+    file_index: fileIndex,
+  };
+
+  // Аренда файла. Не захватилась — файл уже отправляет кто-то другой, он закрыт или ждёт.
+  const [claimed] = (await db
+    .update(o)
+    .set({
+      sendLeaseUntil: sql`now() + ${rdRunTuning.leaseMs}::double precision * interval '1 millisecond'`,
+    })
+    .where(
+      and(
+        eq(o.id, ocrId),
+        eq(o.phase, 'pending'),
+        isNull(o.cancelRequestedAt),
+        sql`(${o.nextSendAt} IS NULL OR ${o.nextSendAt} <= now())`,
+        sql`(${o.sendLeaseUntil} IS NULL OR ${o.sendLeaseUntil} <= now())`,
+        sql`EXISTS (SELECT 1 FROM rd_extraction_requests r WHERE r.id = ${o.runId} AND r.phase = 'submitted')`,
+      ),
+    )
+    .returning({ requestBody: o.requestBody, rdRequestId: o.rdRequestId })) as Claimed[];
+  if (!claimed) return 'skipped';
+
+  const client = createRdClient(config);
+  const call = { signal, fileIndex };
+  let rdRequestId = claimed.rdRequestId;
+  let xRequestId: string | null = null;
+
+  try {
+    const bytes = await readFileBytes(db, run.id, file, signal);
+
+    // Заявка: замороженное тело файла строкой, без пересборки.
+    const first = await client.createRequest(claimed.requestBody, call);
+    let created = first.request;
+    rdRequestId = created.requestId;
+    xRequestId = first.xRequestId;
+    await recordRdRequestId(db, ocrId, rdRequestId);
+
+    // Повторный `POST` вернул `expired` (прошлая отправка оборвалась, заявка у RD дожила до
+    // срока загрузки): ключ сгорел, файл закрыт, нужен новый прогон.
+    if (created.state === 'expired') {
+      return await closeFile(db, p, ocrId, {
+        code: 'upload_expired',
+        message: 'RD закрыл заявку: файл не подтвердили вовремя. Нужен новый прогон.',
+        rdState: 'expired',
+        rdRequestId,
+        xRequestId,
+        fields,
+        cancelInRd: false,
+      });
+    }
+
+    let status: RdStatus | null = null;
+    let state = created.state;
+
+    if (created.state === 'uploading') {
+      // Загрузка и подтверждение; один повтор за свежей ссылкой (протухла ссылка,
+      // `upload_missing`, пустой объект или не тот размер).
+      let target: RdUploadTarget = created.upload!;
+      let refreshed = false;
+      const refresh = async () => {
+        refreshed = true;
+        const again = await client.createRequest(claimed.requestBody, call);
+        xRequestId = again.xRequestId;
+        created = again.request;
+        if (created.requestId !== rdRequestId) {
+          throw new RdError({
+            op: 'create',
+            code: RD_LOCAL_CODES.badResponse,
+            message: 'повторное создание заявки вернуло другой идентификатор',
+            fileIndex,
+          });
+        }
+        if (created.upload) target = created.upload;
+      };
+
+      for (;;) {
+        try {
+          await client.uploadFile(target, bytes, call);
+        } catch (err) {
+          if (err instanceof RdError && isExpiredLink(err) && !refreshed) {
+            await refresh();
+            if (created.state !== 'uploading') {
+              state = created.state;
+              break; // заявка уже ушла дальше — загружать нечего
+            }
+            continue;
+          }
+          throw err;
+        }
+        try {
+          const done = await client.completeRequest(rdRequestId, call);
+          status = done.status;
+          xRequestId = done.xRequestId ?? xRequestId;
+          state = status?.state ?? 'uploaded';
+          break;
+        } catch (err) {
+          if (err instanceof RdError && err.op === 'complete' && !refreshed) {
+            const kind = classifyRdError(err).kind;
+            if (kind === 'upload_pending' || kind === 'reupload') {
+              await refresh();
+              if (created.state !== 'uploading') {
+                state = created.state;
+                break;
+              }
+              continue;
+            }
+          }
+          throw err;
+        }
+      }
+      if (state === 'expired' && status === null) {
+        return await closeFile(db, p, ocrId, {
+          code: 'upload_expired',
+          message: 'RD закрыл заявку: файл не подтвердили вовремя. Нужен новый прогон.',
+          rdState: 'expired',
+          rdRequestId,
+          xRequestId,
+          fields,
+          cancelInRd: false,
+        });
+      }
+    }
+
+    await submitFile(db, ocrId, { rdRequestId, state, status, xRequestId });
+    log.info(
+      { ...fields, request_id: rdRequestId, rd_state: state, x_request_id: xRequestId },
+      'rd: файл отправлен',
+    );
+    return 'submitted';
+  } catch (err) {
+    try {
+      return await onFileFailure(db, p, ocrId, { err, fields, rdRequestId, xRequestId, client });
+    } catch (inner) {
+      // Файл закрыли/отменили, пока мы записывали сбой: отправка ему не нужна.
+      if (!(inner instanceof LostFile)) throw inner;
+      await settleLostFile(db, p, ocrId, inner, fields);
+      return 'closed';
+    }
+  }
+}
+
+/** `rd_request_id` — сразу после успешного `POST`: фаза не меняется, файл остаётся `pending`. */
+async function recordRdRequestId(db: Db, ocrId: string, rdRequestId: string): Promise<void> {
+  const rows = await db
+    .update(o)
+    .set({ rdRequestId })
+    .where(and(eq(o.id, ocrId), eq(o.phase, 'pending')))
+    .returning({ id: o.id });
+  if (rows.length === 0) throw new LostFile(rdRequestId);
+}
+
+/** Успех: `submitted`, `rd_request_id`, аренда снята, ошибки обнулены, опрос — сразу. */
+async function submitFile(
+  db: Db,
+  ocrId: string,
   p: {
-    runId: string;
     rdRequestId: string;
-    state: string;
+    state: string | null;
     status: RdStatus | null;
     xRequestId: string | null;
   },
 ): Promise<void> {
-  const ok = await db.transaction(async (tx) => {
-    const rows = await tx
-      .update(t)
-      .set({
-        phase: 'submitted',
-        rdRequestId: p.rdRequestId,
-        submittedAt: sql`now()`,
-        sendLeaseUntil: null,
-        nextPollAt: sql`now()`,
-        rdState: p.state,
-        lastStatus: p.status ? storableStatus(p.status.raw) : null,
-        lastXRequestId: p.xRequestId,
-        // Ошибка прошлой отправки к ходу заявки не относится — окно хода показало бы её как текущую.
-        errorCode: null,
-        errorMessage: null,
-      })
-      .where(and(eq(t.id, p.runId), eq(t.phase, 'draft')))
-      .returning({ id: t.id });
-    if (rows.length === 0) return false;
-    await tx.delete(rdExtractionFiles).where(eq(rdExtractionFiles.requestId, p.runId));
-    return true;
-  });
-  if (!ok) throw new LostRun(p.rdRequestId);
-}
-
-/** Черновик остаётся: аренда снята, причина записана (повтор — тем же телом и ключом). */
-async function releaseDraft(
-  db: Db,
-  runId: string,
-  e: { code: string; message: string; xRequestId?: string | null },
-): Promise<void> {
-  await db
-    .update(t)
+  const rows = await db
+    .update(o)
     .set({
+      phase: 'submitted',
+      rdRequestId: p.rdRequestId,
+      submittedAt: sql`now()`,
       sendLeaseUntil: null,
-      errorCode: e.code,
-      errorMessage: e.message,
-      ...(e.xRequestId ? { lastXRequestId: e.xRequestId } : {}),
+      nextSendAt: null,
+      nextPollAt: sql`now()`,
+      rdState: p.state,
+      lastStatus: p.status ? storableStatus(p.status.raw) : null,
+      lastXRequestId: p.xRequestId,
+      // Ошибка прошлой попытки (пауза, сбой) к ходу заявки не относится — окно показало бы её как текущую.
+      errorCode: null,
+      errorMessage: null,
     })
-    .where(and(eq(t.id, runId), eq(t.phase, 'draft')));
+    .where(and(eq(o.id, ocrId), eq(o.phase, 'pending')))
+    .returning({ id: o.id });
+  if (rows.length === 0) throw new LostFile(p.rdRequestId);
 }
 
-/** Прогон завершается с ошибкой (ключ заявки сгорел): нужен новый прогон. */
-async function finishDraftWithError(
+/**
+ * Файл закрывается с ошибкой (`phase = finished`): ключ заявки сгорел либо повтор тем же
+ * запросом бессмыслен. Условно (`phase = 'pending'`). Заявку в RD, если она заведена,
+ * отменяем «на всякий случай» (иначе в `uploading` до 20 минут держит квоту проекта).
+ */
+async function closeFile(
   db: Db,
-  p: {
-    runId: string;
-    rdRequestId: string | null;
-    rdState: string | null;
+  p: SendDueParams,
+  ocrId: string,
+  c: {
     code: string;
     message: string;
+    rdState?: string | null;
+    rdRequestId: string | null;
     xRequestId: string | null;
+    fields: RdLogFields;
+    cancelInRd: boolean;
   },
-): Promise<boolean> {
-  return db.transaction(async (tx) => {
-    const rows = await tx
-      .update(t)
-      .set({
-        phase: 'finished',
-        finishedAt: sql`now()`,
-        sendLeaseUntil: null,
-        nextPollAt: null,
-        errorCode: p.code,
-        errorMessage: p.message,
-        ...(p.rdRequestId ? { rdRequestId: p.rdRequestId } : {}),
-        ...(p.rdState ? { rdState: p.rdState } : {}),
-        ...(p.xRequestId ? { lastXRequestId: p.xRequestId } : {}),
-      })
-      .where(and(eq(t.id, p.runId), eq(t.phase, 'draft')))
-      .returning({ id: t.id });
-    if (rows.length === 0) return false;
-    await tx.delete(rdExtractionFiles).where(eq(rdExtractionFiles.requestId, p.runId));
-    return true;
-  });
+): Promise<Outcome> {
+  const rows = await db
+    .update(o)
+    .set({
+      phase: 'finished',
+      finishedAt: sql`now()`,
+      sendLeaseUntil: null,
+      nextSendAt: null,
+      nextPollAt: null,
+      errorCode: c.code,
+      errorMessage: c.message,
+      ...(c.rdRequestId ? { rdRequestId: c.rdRequestId } : {}),
+      ...(c.rdState ? { rdState: c.rdState } : {}),
+      ...(c.xRequestId ? { lastXRequestId: c.xRequestId } : {}),
+    })
+    .where(and(eq(o.id, ocrId), eq(o.phase, 'pending')))
+    .returning({ id: o.id });
+  if (rows.length === 0) throw new LostFile(c.rdRequestId);
+  p.log.warn(
+    { ...c.fields, request_id: c.rdRequestId, error_code: c.code, x_request_id: c.xRequestId },
+    'rd: файл закрыт с ошибкой при отправке',
+  );
+  if (c.cancelInRd && c.rdRequestId) {
+    await cancelQuietly(createRdClient(p.config), c.rdRequestId, p.log, c.fields);
+  }
+  return 'closed';
 }
 
-const EXPIRED_AT_CREATE = {
-  code: 'upload_expired',
-  text: 'RD закрыл заявку: файлы не подтвердили вовремя. Нужен новый прогон.',
-};
-
 /**
- * Повторный `POST` вернул `expired` (прошлая отправка оборвалась, а заявка у RD дожила до
- * срока загрузки): ключ сгорел, прогон завершён с ошибкой, нужен новый. Другие терминальные
- * состояния сюда не попадают — их ведёт опрос.
+ * Файл ждёт: остаётся `pending`, аренда снята, `next_send_at` = через `sec` с; все следующие
+ * ещё не отправленные файлы прогона ждут не меньше (RD занят или недоступен — не молотим его
+ * остальными файлами).
  */
-async function finishExpiredAtCreate(
+async function waitFile(
   db: Db,
-  p: {
-    row: RunRow;
-    config: RdConfigured;
-    log: RdLog;
-    fields: RdLogFields;
-    rdRequestId: string;
+  p: SendDueParams,
+  ocrId: string,
+  fileIndex: number,
+  w: {
+    sec: number;
+    code: string;
+    message: string;
+    rdRequestId: string | null;
     xRequestId: string | null;
+    fields: RdLogFields;
   },
-): Promise<RdRunDetail> {
-  const ok = await finishDraftWithError(db, {
-    runId: p.row.id,
-    rdRequestId: p.rdRequestId,
-    rdState: 'expired',
-    code: EXPIRED_AT_CREATE.code,
-    message: EXPIRED_AT_CREATE.text,
-    xRequestId: p.xRequestId,
-  });
-  if (!ok) throw new LostRun(p.rdRequestId);
+): Promise<Outcome> {
+  const rows = await db
+    .update(o)
+    .set({
+      sendLeaseUntil: null,
+      nextSendAt: secs(w.sec),
+      errorCode: w.code,
+      errorMessage: w.message,
+      ...(w.rdRequestId ? { rdRequestId: w.rdRequestId } : {}),
+      ...(w.xRequestId ? { lastXRequestId: w.xRequestId } : {}),
+    })
+    .where(and(eq(o.id, ocrId), eq(o.phase, 'pending')))
+    .returning({ id: o.id });
+  if (rows.length === 0) throw new LostFile(w.rdRequestId);
+  await db
+    .update(o)
+    .set({ nextSendAt: sql`greatest(coalesce(${o.nextSendAt}, now()), ${secs(w.sec)})` })
+    .where(
+      and(
+        eq(o.runId, p.run.id),
+        eq(o.phase, 'pending'),
+        sql`${o.fileIndex} > ${fileIndex}`,
+        isNull(o.cancelRequestedAt),
+        sql`(${o.sendLeaseUntil} IS NULL OR ${o.sendLeaseUntil} <= now())`,
+      ),
+    );
   p.log.warn(
     {
-      ...p.fields,
-      request_id: p.rdRequestId,
-      rd_state: 'expired',
-      error_code: EXPIRED_AT_CREATE.code,
+      ...w.fields,
+      request_id: w.rdRequestId,
+      error_code: w.code,
+      x_request_id: w.xRequestId,
+      retry_after_sec: w.sec,
     },
-    'rd: заявка закрыта у RD до отправки',
+    'rd: отправка файла отложена',
   );
-  throw new RdRunError('rd_rejected', 422, EXPIRED_AT_CREATE.text);
+  return 'wait';
 }
 
-/**
- * Итоговая запись не нашла черновик (0 строк): перечитываем. Строки нет
- * (документ удалили) или она ушла с другим `rd_request_id` — заявка RD нам не
- * нужна, закрываем её. Строка уже `submitted`/`finished` с ТЕМ ЖЕ `rd_request_id`
- * (выиграл другой отправитель после истёкшей аренды) — отмену НЕ шлём.
- */
-async function settleLostRun(
+/** Сбой отправки файла → пауза, закрытие или остановка (ветвление по `classifyRdError`). */
+async function onFileFailure(
   db: Db,
-  p: {
-    config: RdConfigured;
-    log: RdLog;
-    fields: RdLogFields;
-    runId: string;
-    rdRequestId: string | null;
-  },
-): Promise<RdRunDetail> {
-  const now = await loadRun(db, p.runId);
-  if (now && p.rdRequestId && now.rdRequestId === p.rdRequestId) {
-    return toRunDetail(now, { config: p.config, currentHint: undefined });
-  }
-  if (p.rdRequestId) {
-    await cancelQuietly(createRdClient(p.config), p.rdRequestId, p.log, p.fields);
-  }
-  if (!now) {
-    throw new RdRunError('run_not_found', 404, 'Прогон удалён во время отправки');
-  }
-  throw new RdRunError('run_finished', 409, 'Прогон изменился во время отправки — обновите окно');
-}
-
-// ─── Сбои ───────────────────────────────────────────────────────────────────
-
-/**
- * «… — пересоберите превью» ставится после сути ошибки, а служебное `X-Request-ID` (его
- * `RdError` дописывает в конец текста) остаётся хвостом: суть, совет, потом справка для RD.
- */
-function rebuildHintText(message: string, suffix: string): string {
-  const marker = '; X-Request-ID ';
-  const at = message.lastIndexOf(marker);
-  const main = at >= 0 ? message.slice(0, at) : message;
-  const tail = at >= 0 ? message.slice(at) : '';
-  return `${main}${suffix} — пересоберите превью${tail}`;
-}
-
-/** Записывает сбой в строку и возвращает ошибку для ответа. */
-async function failSend(
-  db: Db,
-  p: {
+  p: SendDueParams,
+  ocrId: string,
+  f: {
     err: unknown;
-    row: RunRow;
-    log: RdLog;
     fields: RdLogFields;
     rdRequestId: string | null;
     xRequestId: string | null;
+    client: RdClient;
   },
-): Promise<unknown> {
-  const { err, row, log, fields } = p;
-  const runId = row.id;
+): Promise<Outcome> {
+  const { err, fields } = f;
+  const fileIndex = fields.file_index ?? 0;
+  const base = { rdRequestId: f.rdRequestId, xRequestId: f.xRequestId, fields };
 
-  // `rd_rejected` брошен после того, как прогон УЖЕ закрыт (строка finished, журнал записан):
-  // ни снимать аренду, ни писать вторую строку журнала не нужно.
-  if (err instanceof RdRunError && err.code === 'rd_rejected') return err;
+  // Заявку файла закрыли/отменили, пока мы отправляли: отправка не нужна.
+  if (err instanceof LostFile) {
+    await settleLostFile(db, p, ocrId, err, fields);
+    return 'closed';
+  }
 
-  // Наши отказы (файл изменился, хранилище, таймаут очереди): черновик остаётся.
+  // Наши отказы чтения байтов.
   if (err instanceof RdRunError) {
-    await releaseDraft(db, runId, { code: err.code, message: err.message });
-    log.warn(
-      { ...fields, request_id: p.rdRequestId, error_code: err.code },
-      'rd: отправка отклонена',
-    );
-    return err;
+    if (err.code === 'send_timeout') {
+      return stopFile(db, p, ocrId, base, fields);
+    }
+    if (err.code === 'storage_failed') {
+      return waitFile(db, p, ocrId, fileIndex, {
+        ...base,
+        sec: RD_SEND_RETRY_PAUSE_SEC,
+        code: err.code,
+        message: err.message,
+      });
+    }
+    // file_changed, draft_bytes_missing: пересобрать превью — новый прогон.
+    return closeFile(db, p, ocrId, {
+      ...base,
+      code: err.code,
+      message: err.message,
+      cancelInRd: false,
+    });
   }
 
   if (!(err instanceof RdError)) {
-    // Неожиданный сбой (БД и т. п.): аренду снимаем, подробности — в журнал ошибки сервера.
-    await releaseDraft(db, runId, {
-      code: 'send_internal_error',
-      message: 'Внутренняя ошибка отправки — повторите; если повторяется, сообщите разработчику',
-    }).catch(() => undefined);
-    return err;
+    // Неожиданный сбой (БД и т. п.): аренду снимаем, пауза, подробности — в журнал ошибки сервера.
+    await db
+      .update(o)
+      .set({
+        sendLeaseUntil: null,
+        nextSendAt: secs(60),
+        errorCode: 'send_internal_error',
+        errorMessage:
+          'Внутренняя ошибка отправки — повторим позже; если повторяется, сообщите разработчику',
+      })
+      .where(and(eq(o.id, ocrId), eq(o.phase, 'pending')))
+      .catch(() => undefined);
+    p.log.error(
+      { ...fields, error_code: 'send_internal_error', ...describeUnexpected(err) },
+      'rd: сбой отправки файла',
+    );
+    throw err;
   }
 
-  const fileName = storedFileName(row, err.fileIndex);
-  const suffix = fileName ? ` [файл «${fileName}»]` : '';
+  const cls = classifyRdError(err);
+  const withErr = { ...base, xRequestId: err.xRequestId ?? base.xRequestId };
   const retry = err.retryAfterSec;
-  const logFields = {
-    ...fields,
-    request_id: p.rdRequestId,
-    error_code: err.code,
-    x_request_id: err.xRequestId ?? p.xRequestId,
-    file_index: err.fileIndex,
-  };
 
-  // Бюджет отправки (5 мин) вышел.
-  if (err.code === 'aborted') {
-    const message =
-      'Отправка не уложилась в отведённое время. Заявка у RD сохраняется — повторите отправку.';
-    await releaseDraft(db, runId, { code: 'send_timeout', message });
-    log.warn({ ...logFields, error_code: 'send_timeout' }, 'rd: бюджет отправки исчерпан');
-    return new RdRunError('send_timeout', 409, message);
-  }
-
-  // 422 на `complete`: ключ сгорел, нужен новый прогон.
-  if (err.op === 'complete' && err.httpStatus === 422) {
-    const message = `RD не принял загруженный файл — нужен новый прогон. ${err.message}${suffix}`;
-    const ok = await finishDraftWithError(db, {
-      runId,
-      rdRequestId: p.rdRequestId,
-      rdState: null,
+  // Любой отказ ЗАГРУЗКИ (S3 по ссылке): ссылка живёт недолго и выдаётся заново повторным `POST`,
+  // поэтому это не отказ в доступе к RD и не отказ заявки — файл ждёт и пробует со свежей ссылкой.
+  if (err.op === 'upload' && cls.kind !== 'local') {
+    return waitFile(db, p, ocrId, fileIndex, {
+      ...withErr,
+      sec: clamp(retry ?? RD_SEND_RETRY_PAUSE_SEC, 5, 300),
       code: err.code,
-      message,
-      xRequestId: err.xRequestId,
+      message: err.message,
     });
-    log.warn(logFields, 'rd: заявка отклонена при подтверждении загрузки');
-    return ok ? new RdRunError('rd_rejected', 422, message) : new LostRun(p.rdRequestId);
   }
 
-  // Отказ в доступе: настройка на стороне RD, повторять бессмысленно.
-  if (isRdAccessDenied(err)) {
-    const message = `Ошибка доступа к RD — настройка на стороне RD. ${err.message}${suffix}`;
-    await releaseDraft(db, runId, {
-      code: RD_ACCESS_DENIED_CODE,
-      message,
-      xRequestId: err.xRequestId,
-    });
-    log.warn(logFields, 'rd: отказ в доступе при отправке');
-    return new RdRunError('rd_access_denied', 409, message);
+  switch (cls.kind) {
+    case 'backlog':
+      // 429 client_backlog_full / rate_limited: ждать Retry-After, попытку не тратить. Заявка в RD
+      // уже заведена (`rd_request_id` есть — 429 пришёл на `complete`) — не дольше 300 с: заявка в
+      // `uploading` живёт у RD ограниченное время, и пауза в час гарантировала бы `expired`.
+      return waitFile(db, p, ocrId, fileIndex, {
+        ...withErr,
+        sec: clamp(retry ?? RD_SEND_RETRY_PAUSE_SEC, 1, f.rdRequestId ? 300 : 3600),
+        code: err.code,
+        message: err.message,
+      });
+    case 'unavailable':
+    case 'upload_pending':
+      return waitFile(db, p, ocrId, fileIndex, {
+        ...withErr,
+        sec: clamp(retry ?? RD_SEND_RETRY_PAUSE_SEC, 5, 300),
+        code: err.code,
+        message: err.message,
+      });
+    case 'disabled':
+      // Контур выключен в RD: отложить тем же телом.
+      return waitFile(db, p, ocrId, fileIndex, {
+        ...withErr,
+        sec: clamp(retry ?? 60, 5, 300),
+        code: err.code,
+        message: err.message,
+      });
+    case 'access':
+      // Настройка на стороне RD: пауза, «Отмена» закроет файл локально.
+      return waitFile(db, p, ocrId, fileIndex, {
+        ...withErr,
+        sec: RD_ACCESS_DENIED_PAUSE_SEC,
+        code: RD_ACCESS_DENIED_CODE,
+        message: `Ошибка доступа к RD — настройка на стороне RD. ${err.message}`,
+      });
+    case 'invalid_state':
+      // `complete` по уже отменённой/просроченной заявке: пусть опрос заберёт её терминальное состояние.
+      if (f.rdRequestId) {
+        await submitFile(db, ocrId, {
+          rdRequestId: f.rdRequestId,
+          state: null,
+          status: null,
+          xRequestId: withErr.xRequestId,
+        });
+        return 'submitted';
+      }
+      return closeFile(db, p, ocrId, {
+        ...withErr,
+        code: err.code,
+        message: err.message,
+        cancelInRd: false,
+      });
+    case 'local':
+      if (err.code === RD_LOCAL_CODES.aborted) return stopFile(db, p, ocrId, base, fields);
+      if (err.code === RD_LOCAL_CODES.badResponse) {
+        // Ответ RD не разобрать (прокси, сбой): повторим позже.
+        return waitFile(db, p, ocrId, fileIndex, {
+          ...withErr,
+          sec: 60,
+          code: err.code,
+          message: err.message,
+        });
+      }
+      return closeFile(db, p, ocrId, {
+        ...withErr,
+        code: err.code,
+        message: err.message,
+        cancelInRd: true,
+      });
+    case 'unknown':
+      if (cls.retrySame) {
+        return waitFile(db, p, ocrId, fileIndex, {
+          ...withErr,
+          sec: clamp(retry ?? RD_SEND_RETRY_PAUSE_SEC, 5, 300),
+          code: err.code,
+          message: err.message,
+        });
+      }
+      return closeFile(db, p, ocrId, {
+        ...withErr,
+        code: err.code,
+        message: err.message,
+        cancelInRd: true,
+      });
+    default:
+      // rejected, reupload, not_found, result_*: тело или файл отвергнуты — повтор даст то же.
+      return closeFile(db, p, ocrId, {
+        ...withErr,
+        code: err.code,
+        message:
+          cls.kind === 'rejected'
+            ? `RD не принял заявку файла — нужен новый прогон. ${err.message}`
+            : err.message,
+        cancelInRd: cls.kind !== 'not_found',
+      });
   }
+}
 
-  // RD занят / приём выключен / сеть / 5xx — подождать и повторить.
-  const busy =
-    err.transient ||
-    err.httpStatus === 429 ||
-    (err.httpStatus === 404 && err.code === 'document_extraction_disabled') ||
-    (err.httpStatus !== null && err.httpStatus >= 500);
-  // RD отверг само тело заявки (422 invalid_request / unsupported_media_type, 413, 409 request_conflict):
-  // тело заморожено, ключ тот же — повтор даст то же самое. Нужно пересобрать превью.
-  const bodyRejected =
-    err.op === 'create' &&
-    err.httpStatus !== null &&
-    err.httpStatus >= 400 &&
-    err.httpStatus < 500 &&
-    ![401, 403, 404, 429].includes(err.httpStatus);
-  const message = busy
-    ? `RD занят или приём выключен — повторите позже. ${err.message}${suffix}`
-    : bodyRejected
-      ? rebuildHintText(err.message, suffix)
-      : `${err.message}${suffix}`;
-  await releaseDraft(db, runId, { code: err.code, message, xRequestId: err.xRequestId });
-  log.warn(logFields, 'rd: отправка не удалась');
-  return new RdRunError('rd_send_failed', 409, message, retry);
+/** Бюджет отправки вышел посреди файла: аренда снята, файл — на следующий опрос (заявка у RD сохраняется). */
+async function stopFile(
+  db: Db,
+  p: SendDueParams,
+  ocrId: string,
+  b: { rdRequestId: string | null; xRequestId: string | null },
+  fields: RdLogFields,
+): Promise<Outcome> {
+  await db
+    .update(o)
+    .set({
+      sendLeaseUntil: null,
+      nextSendAt: sql`now()`,
+      errorCode: 'send_timeout',
+      errorMessage:
+        'Отправка не уложилась в отведённое время. Заявка у RD сохраняется — досылка продолжится.',
+      ...(b.rdRequestId ? { rdRequestId: b.rdRequestId } : {}),
+      ...(b.xRequestId ? { lastXRequestId: b.xRequestId } : {}),
+    })
+    .where(and(eq(o.id, ocrId), eq(o.phase, 'pending')));
+  p.log.warn({ ...fields, error_code: 'send_timeout' }, 'rd: бюджет отправки исчерпан');
+  return 'stopped';
+}
+
+/**
+ * Итоговая запись не нашла файл в `pending` (0 строк): перечитываем. Строки нет (документ
+ * удалили) или файл ушёл с другим `rd_request_id` — заявка RD нам не нужна, закрываем её.
+ * Строка уже `submitted`/`finished` с ТЕМ ЖЕ `rd_request_id` (выиграл другой отправитель после
+ * истёкшей аренды) — отмену НЕ шлём.
+ */
+async function settleLostFile(
+  db: Db,
+  p: SendDueParams,
+  ocrId: string,
+  lost: LostFile,
+  fields: RdLogFields,
+): Promise<void> {
+  const [now] = await db
+    .select({ rdRequestId: o.rdRequestId })
+    .from(o)
+    .where(eq(o.id, ocrId))
+    .limit(1);
+  if (now && lost.rdRequestId && now.rdRequestId === lost.rdRequestId) return;
+  if (lost.rdRequestId) {
+    await cancelQuietly(createRdClient(p.config), lost.rdRequestId, p.log, fields);
+  }
 }

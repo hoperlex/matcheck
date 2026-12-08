@@ -1071,6 +1071,7 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/admin/rd/runs/:id/result', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/rd/runs/:id/send', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/rd/runs/:id/cancel', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/admin/rd/runs/:id/extract', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/sorting/run', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
   // «Заявки на доступ» единого входа su10 (routes/admin/identity-requests.ts).
   ['GET /api/v1/admin/identity-requests', st('admin.access_requests', 'view')],

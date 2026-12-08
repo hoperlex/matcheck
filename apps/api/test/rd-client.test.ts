@@ -1,8 +1,9 @@
 /**
- * Клиент RD на подставном RD (настоящий HTTP на 127.0.0.1): таблица отказов
- * контракта v2 с поправками итогового отчёта RD (ошибки в конверте `detail` и
- * без него), загрузка ровно с `required_headers` и без `Authorization`, терпимый
- * разбор, `etag_mismatch`. Утечки секретов — в rd-secrets.test.ts.
+ * Клиент RD OCR v1 на подставном RD (настоящий HTTP на 127.0.0.1): таблица отказов
+ * контракта (POST /requests, complete, result, транспорт) с классификацией «повтор
+ * поможет / нет», загрузка ровно с `required_headers` и без `Authorization`, статус и
+ * результат в терпимом разборе, `etag_mismatch`. Утечки секретов — в rd-secrets.test.ts,
+ * разбор результата — в rd-v1-parse.test.ts, сам подставной RD — в rd-v1-fake.test.ts.
  */
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +11,7 @@ import { readRdConfig } from '../src/domain/rd/config.js';
 import {
   createRdClient,
   parseRetryAfterSec,
+  RD_API_PREFIX,
   RD_MAX_ATTEMPTS,
   RD_RESULT_BODY_MAX_BYTES,
   RD_JSON_TIMEOUT_MS,
@@ -25,8 +27,12 @@ import {
   type RdClientConfig,
   type RdClientOptions,
 } from '../src/domain/rd/client.js';
-import { RdError } from '../src/domain/rd/errors.js';
-import type { RdCreateResponse, RdUploadTarget } from '../src/domain/rd/parse.js';
+import { classifyRdError, RdError, type RdCallErrorKind } from '../src/domain/rd/errors.js';
+import {
+  RD_OCR_STATES,
+  type RdCreateResponse,
+  type RdUploadTarget,
+} from '../src/domain/rd/parse.js';
 import { FakeRd, type FakeRdFailure, type FakeRdOp } from './helpers/fake-rd.js';
 
 const BYTES = Buffer.from('%PDF-1.4\n% fake pdf bytes for rd client tests\n', 'utf8');
@@ -36,11 +42,11 @@ let seq = 0;
 function createBody(over: Record<string, unknown> = {}, bytes: Buffer = BYTES): string {
   seq += 1;
   return JSON.stringify({
-    external_request_id: `matcheck:sd:test:${seq}`,
+    external_request_id: `matcheck:sd:test:${seq}:f0`,
     external_project_id: 'matcheck',
     project_name: 'MatCheck',
-    document_type: 'tabular',
     file_name: 'накладная.pdf',
+    display_name: 'Накладная 123',
     mime_type: 'application/pdf',
     size_bytes: bytes.length,
     sha256: sha(bytes),
@@ -70,8 +76,15 @@ function setup(options: RdClientOptions = {}): { client: RdClient; sleeps: numbe
 /** Создаёт заявку и (по умолчанию) грузит файл. */
 async function prepare(client: RdClient, upload = true): Promise<RdCreateResponse> {
   const { request } = await client.createRequest(createBody());
-  if (upload) await client.uploadFile(request.uploads[0]!, BYTES);
+  if (upload) await client.uploadFile(request.upload!, BYTES);
   return request;
+}
+
+/** Заявка с загруженным и подтверждённым файлом. */
+async function submitted(client: RdClient): Promise<string> {
+  const request = await prepare(client);
+  await client.completeRequest(request.requestId);
+  return request.requestId;
 }
 
 async function rejection(promise: Promise<unknown>): Promise<RdError> {
@@ -84,39 +97,78 @@ async function rejection(promise: Promise<unknown>): Promise<RdError> {
 }
 
 describe('RD-клиент: capabilities', () => {
-  it('разбирает потолки и features; X-Request-ID возвращается', async () => {
+  it('база — /api/document-ocr/v1; разбирает потолки на файл и modes; X-Request-ID возвращается', async () => {
+    expect(RD_API_PREFIX).toBe('/api/document-ocr/v1');
     const { client } = setup();
     const { capabilities, xRequestId } = await client.getCapabilities();
     expect(capabilities).toMatchObject({
+      schemaVersion: 'rdweb.document_ocr.capabilities.v1',
       enabled: true,
       maxFileBytes: 67_108_864,
       maxPages: 50,
-      maxFiles: 50,
-      maxPromptHintChars: 2000,
-      resultSchemaVersion: 'rdweb.document_extraction.v2',
-      features: ['execution', 'page_items', 'files', 'include_ocr_text'],
+      modes: [],
     });
-    expect(capabilities.allowedMimeTypes).toContain('application/pdf');
-    expect(capabilities.documentTypes).toEqual(['plain', 'tabular']);
+    expect(capabilities.allowedMimeTypes).toEqual([
+      'application/pdf',
+      'image/jpeg',
+      'image/png',
+      'image/tiff',
+      'image/webp',
+      'image/bmp',
+    ]);
     expect(xRequestId).toMatch(/^fake-\d+$/);
+    expect(fake.calls('capabilities')[0]!.path).toBe('/api/document-ocr/v1/capabilities');
   });
 
-  it('признака features нет (RD до выпуска) — features: [], maxFiles: 1', async () => {
-    fake.setFeatures(null);
+  it('незнакомые поля игнорируются, но остаются в raw; modes с новым режимом', async () => {
+    fake.setCapabilities({ brand_new_limit: 7, modes: ['careful', 'нечто_новое'] });
     const { capabilities } = await setup().client.getCapabilities();
-    expect(capabilities.features).toEqual([]);
-    expect(capabilities.maxFiles).toBe(1);
-  });
-
-  it('незнакомые поля игнорируются, но остаются в raw', async () => {
-    fake.setCapabilities({ brand_new_limit: 7, features: undefined });
-    fake.setFeatures(['execution', 'нечто_новое']);
-    const { capabilities } = await setup().client.getCapabilities();
-    expect(capabilities.features).toEqual(['execution', 'нечто_новое']);
+    expect(capabilities.modes).toEqual(['careful', 'нечто_новое']);
     expect((capabilities.raw as Record<string, unknown>).brand_new_limit).toBe(7);
   });
 
-  it('enabled: false разбирается как есть', async () => {
+  it('нет необязательных полей (modes, allowed_mime_types, schema_version) — пустые списки и null', async () => {
+    fake.inject({
+      op: 'capabilities',
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ enabled: true, max_file_bytes: 100, max_pages: 3 }),
+    });
+    const { capabilities } = await setup().client.getCapabilities();
+    expect(capabilities).toMatchObject({
+      schemaVersion: null,
+      enabled: true,
+      maxFileBytes: 100,
+      maxPages: 3,
+      allowedMimeTypes: [],
+      modes: [],
+    });
+  });
+
+  it('поля v2 (document_types, features, max_files…) не нужны и не мешают', async () => {
+    fake.setCapabilities({
+      document_types: ['plain', 'tabular'],
+      features: ['files'],
+      max_files: 50,
+      max_prompt_hint_chars: 2000,
+      result_schema_version: 'rdweb.document_extraction.v2',
+    });
+    const { capabilities } = await setup().client.getCapabilities();
+    expect(capabilities.enabled).toBe(true);
+    expect(Object.keys(capabilities).sort()).toEqual(
+      [
+        'allowedMimeTypes',
+        'enabled',
+        'maxFileBytes',
+        'maxPages',
+        'modes',
+        'raw',
+        'schemaVersion',
+      ].sort(),
+    );
+  });
+
+  it('enabled: false разбирается как есть (ответ 200)', async () => {
     fake.setCapabilities({ enabled: false });
     const { capabilities } = await setup().client.getCapabilities();
     expect(capabilities.enabled).toBe(false);
@@ -145,123 +197,133 @@ describe('RD-клиент: capabilities', () => {
   });
 });
 
-describe('RD-клиент: создание заявки', () => {
-  it('тело уходит байт в байт, Authorization есть, ответ с uploads[]', async () => {
+describe('RD-клиент: создание заявки (один файл)', () => {
+  it('тело уходит байт в байт, Authorization есть, ответ с одиночным upload', async () => {
     const body =
-      '{ "external_request_id" : "matcheck:sd:raw:1",\n  "external_project_id":"matcheck",' +
-      ' "project_name":"\\u041c\\u0430\\u0442\\u0427\\u0435\\u043a", "document_type":"tabular",' +
-      `"file_name":"счёт №1.pdf","mime_type":"application/pdf","size_bytes":${BYTES.length}}   `;
+      '{ "external_request_id" : "matcheck:sd:raw:1:f0",\n  "external_project_id":"matcheck",' +
+      ' "project_name":"\\u041c\\u0430\\u0442\\u0427\\u0435\\u043a", "display_name":"Счёт",' +
+      `"file_name":"счёт №1.pdf","mime_type":"application/pdf","size_bytes":${BYTES.length},"sha256":null}   `;
     const { client } = setup();
     const { request, xRequestId } = await client.createRequest(body);
     expect(fake.lastRequest()!.rawBody).toBe(body);
     expect(fake.calls('create')[0]!.hasAuthorization).toBe(true);
     expect(fake.calls('create')[0]!.headers['content-type']).toBe('application/json');
+    expect(fake.calls('create')[0]!.path).toBe('/api/document-ocr/v1/requests');
     expect(request.duplicate).toBe(false);
     expect(request.state).toBe('uploading');
-    expect(request.uploads).toHaveLength(1);
-    expect(request.uploads[0]).toMatchObject({ fileIndex: 0, method: 'PUT', expiresIn: 900 });
-    expect(request.uploads[0]!.requiredHeaders['x-amz-meta-request-id']).toBe(request.requestId);
+    expect(request.upload).toMatchObject({ method: 'PUT', expiresIn: 900 });
+    expect(request.upload!.requiredHeaders['x-amz-meta-request-id']).toBe(request.requestId);
+    expect(request.upload!.requiredHeaders['Content-Type']).toBe('application/pdf');
     expect(xRequestId).toMatch(/^fake-\d+$/);
+    // sha256: null — допустимо (контракт: «64 hex или null»).
+    expect(fake.lastRequest()!.file.sha256).toBeNull();
+    expect(fake.lastRequest()!.displayName).toBe('Счёт');
   });
 
-  it('запасной путь: только одиночный upload без uploads[] — элемент с file_index 0', async () => {
-    fake.setLegacyUploadOnly(true);
-    const { client } = setup();
-    const { request } = await client.createRequest(createBody());
-    expect(request.uploads).toHaveLength(1);
-    expect(request.uploads[0]!.fileIndex).toBe(0);
-    await client.uploadFile(request.uploads[0]!, BYTES);
-    expect(fake.uploaded(request.requestId)!.bytes.equals(BYTES)).toBe(true);
-  });
-
-  it('повтор с тем же ключом — duplicate: true и свежая ссылка', async () => {
+  it('повтор с тем же ключом — тот же request_id, duplicate: true и свежая ссылка', async () => {
     const { client } = setup();
     const body = createBody();
     const first = (await client.createRequest(body)).request;
     const second = (await client.createRequest(body)).request;
     expect(second.duplicate).toBe(true);
     expect(second.requestId).toBe(first.requestId);
-    expect(second.uploads[0]!.url).not.toBe(first.uploads[0]!.url);
+    expect(second.upload!.url).not.toBe(first.upload!.url);
     // Свежая ссылка рабочая.
-    await client.uploadFile(second.uploads[0]!, BYTES);
+    await client.uploadFile(second.upload!, BYTES);
     expect(fake.uploaded(first.requestId)).toBeDefined();
   });
 
-  it('несколько файлов: files[] и uploads[] по file_index', async () => {
+  it('отпечаток: mime_type, size_bytes, sha256 — другое содержимое под тем же ключом — 409 request_conflict', async () => {
     const { client } = setup();
-    const a = Buffer.from('%PDF-1.4 first', 'utf8');
-    const b = Buffer.from('%PDF-1.4 second file', 'utf8');
-    const body = createBody({
-      file_name: undefined,
-      mime_type: undefined,
-      size_bytes: undefined,
-      sha256: undefined,
-      files: [
-        { file_name: 'a.pdf', mime_type: 'application/pdf', size_bytes: a.length, sha256: sha(a) },
-        { file_name: 'b.pdf', mime_type: 'application/pdf', size_bytes: b.length, sha256: sha(b) },
-      ],
-    });
-    const { request } = await client.createRequest(body);
-    expect(request.uploads.map((u) => u.fileIndex)).toEqual([0, 1]);
-    // Грузим в обратном порядке: сопоставление по file_index, не по позиции.
-    await client.uploadFile(request.uploads[1]!, b);
-    await client.uploadFile(request.uploads[0]!, a);
-    expect(fake.uploaded(request.requestId, 0)!.bytes.equals(a)).toBe(true);
-    expect(fake.uploaded(request.requestId, 1)!.bytes.equals(b)).toBe(true);
-    const { status } = await client.completeRequest(request.requestId);
-    expect(status!.state).toBe('uploaded');
+    const key = { external_request_id: 'matcheck:sd:conflict:1:f0' };
+    await client.createRequest(createBody(key));
+    for (const over of [
+      { size_bytes: BYTES.length + 1 },
+      { sha256: sha('другое') },
+      { mime_type: 'image/png' },
+    ]) {
+      const err = await rejection(client.createRequest(createBody({ ...key, ...over })));
+      expect(err).toMatchObject({ httpStatus: 409, code: 'request_conflict', transient: false });
+    }
   });
 
-  it('строгое тело: незнакомое поле, files без features.files, оба варианта — 422 invalid_request', async () => {
+  it('file_name, display_name, project_name в отпечаток не входят — повтор проходит как duplicate', async () => {
     const { client } = setup();
-    const unknownField = await rejection(client.createRequest(createBody({ model: 'x' })));
-    expect(unknownField).toMatchObject({ httpStatus: 422, code: 'invalid_request' });
+    const key = { external_request_id: 'matcheck:sd:fingerprint:1:f0' };
+    const first = (await client.createRequest(createBody(key))).request;
+    const again = (
+      await client.createRequest(
+        createBody({ ...key, file_name: 'другое.pdf', display_name: 'Другое', project_name: 'X' }),
+      )
+    ).request;
+    expect(again).toMatchObject({ duplicate: true, requestId: first.requestId });
+  });
 
-    fake.setFeatures(['execution']);
-    const noFilesFeature = await rejection(
-      client.createRequest(
-        createBody({
-          file_name: undefined,
-          mime_type: undefined,
-          size_bytes: undefined,
-          sha256: undefined,
-          files: [{ file_name: 'a.pdf', mime_type: 'application/pdf', size_bytes: 1 }],
-        }),
-      ),
-    );
-    expect(noFilesFeature).toMatchObject({ httpStatus: 422, code: 'invalid_request' });
+  it('новый ключ (`:r2`) для другого содержимого — новая заявка', async () => {
+    const { client } = setup();
+    const a = (
+      await client.createRequest(createBody({ external_request_id: 'matcheck:sd:r:1:f0' }))
+    ).request;
+    const b = (
+      await client.createRequest(
+        createBody({ external_request_id: 'matcheck:sd:r:1:f0:r2', size_bytes: 1 }),
+      )
+    ).request;
+    expect(b.requestId).not.toBe(a.requestId);
+    expect(b.duplicate).toBe(false);
+  });
 
-    fake.setFeatures(['files']);
-    const both = await rejection(
-      client.createRequest(
-        createBody({
-          files: [{ file_name: 'a.pdf', mime_type: 'application/pdf', size_bytes: 1 }],
-        }),
-      ),
-    );
-    expect(both).toMatchObject({ httpStatus: 422, code: 'invalid_request' });
+  it('строгое тело: полей v2 (files, prompt_hint, document_type, include_ocr_text) и незнакомых нет — 422 invalid_request', async () => {
+    const { client } = setup();
+    for (const extra of [
+      { model: 'x' },
+      { prompt_hint: 'подсказка' },
+      { document_type: 'tabular' },
+      { include_ocr_text: true },
+      { files: [{ file_name: 'a.pdf', mime_type: 'application/pdf', size_bytes: 1 }] },
+    ]) {
+      const err = await rejection(client.createRequest(createBody(extra)));
+      expect(err).toMatchObject({ httpStatus: 422, code: 'invalid_request' });
+    }
     // Ни один из отказов не повторялся.
-    expect(fake.count('create')).toBe(3);
+    expect(fake.count('create')).toBe(5);
   });
 
-  it('409 request_conflict: тот же ключ, другая подсказка', async () => {
+  it('recognition_mode: нет режима в modes — 404 recognition_mode_disabled; чужое значение — 422', async () => {
     const { client } = setup();
-    const key = { external_request_id: 'matcheck:sd:conflict:1' };
-    await client.createRequest(createBody({ ...key, prompt_hint: 'одна' }));
-    const err = await rejection(
-      client.createRequest(createBody({ ...key, prompt_hint: 'другая' })),
-    );
-    expect(err).toMatchObject({ httpStatus: 409, code: 'request_conflict', transient: false });
+    expect(
+      await rejection(client.createRequest(createBody({ recognition_mode: 'careful' }))),
+    ).toMatchObject({
+      httpStatus: 404,
+      code: 'recognition_mode_disabled',
+    });
+    expect(
+      await rejection(client.createRequest(createBody({ recognition_mode: 'turbo' }))),
+    ).toMatchObject({
+      httpStatus: 422,
+      code: 'invalid_request',
+    });
+    // null — то же, что отсутствие поля.
+    const ok = await client.createRequest(createBody({ recognition_mode: null }));
+    expect(ok.request.state).toBe('uploading');
   });
 
-  it('uploads/ссылка не попадают в JSON.stringify ответа (неперечисляемые свойства)', async () => {
+  it('синоним типа приводится к каноническому, в required_headers — канонический', async () => {
+    const { client } = setup();
+    const { request } = await client.createRequest(createBody({ mime_type: 'image/jpg' }));
+    expect(request.upload!.requiredHeaders['Content-Type']).toBe('image/jpeg');
+    await client.uploadFile(request.upload!, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    expect(fake.uploaded(request.requestId)!.headers['content-type']).toBe('image/jpeg');
+  });
+
+  it('ссылка не попадает в JSON.stringify ответа (неперечисляемые свойства)', async () => {
     const { request } = await setup().client.createRequest(createBody());
     const text = JSON.stringify(request);
     expect(text).not.toContain('X-Amz-Signature');
     expect(text).not.toContain('/upload/');
     expect(text).not.toContain('x-amz-meta');
     // Но явное чтение работает.
-    expect(request.uploads[0]!.url).toContain('X-Amz-Signature=');
+    expect(request.upload!.url).toContain('X-Amz-Signature=');
   });
 
   it('ссылка не для PUT или неверная — bad_response', async () => {
@@ -271,10 +333,10 @@ describe('RD-клиент: создание заявки', () => {
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        request_id: 'dex_x',
+        request_id: 'dococr_x',
         duplicate: false,
         state: 'uploading',
-        uploads: [{ file_index: 0, method: 'GET', url: 'http://x/y', required_headers: {} }],
+        upload: { method: 'GET', url: 'http://x/y', required_headers: {} },
       }),
     });
     const err = await rejection(client.createRequest(createBody()));
@@ -284,19 +346,22 @@ describe('RD-клиент: создание заявки', () => {
 
 describe('RD-клиент: разбор ответа создания строгий там, где это важно', () => {
   it.each([
-    ['ссылка без url', { uploads: [{ file_index: 0, method: 'PUT' }] }],
-    [
-      'file_index не числом',
-      { uploads: [{ file_index: 'один', method: 'PUT', url: 'http://x/y' }] },
-    ],
-    ['uploading без ссылок', { uploads: [] }],
-    ['uploading без ссылок и без upload', {}],
+    ['ссылка без url', { upload: { method: 'PUT' } }],
+    ['ссылка — не объект', { upload: 'мусор' }],
+    ['заголовки не строками', { upload: { url: 'http://x/y', required_headers: { a: 1 } } }],
+    ['uploading с upload: null', { upload: null }],
+    ['uploading без upload', {}],
   ])('%s — bad_response, без повторов', async (_name, extra) => {
     fake.inject({
       op: 'create',
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ request_id: 'dex_x', duplicate: false, state: 'uploading', ...extra }),
+      body: JSON.stringify({
+        request_id: 'dococr_x',
+        duplicate: false,
+        state: 'uploading',
+        ...extra,
+      }),
       times: Infinity,
     });
     const err = await rejection(setup().client.createRequest(createBody()));
@@ -304,14 +369,48 @@ describe('RD-клиент: разбор ответа создания строг
     expect(fake.count('create')).toBe(1);
   });
 
-  it('повтор после стадии uploading: ссылок нет, state передаётся как есть', async () => {
+  it('нет request_id или state — bad_response', async () => {
+    for (const body of [{ state: 'uploading' }, { request_id: 'dococr_x' }]) {
+      fake.inject({
+        op: 'create',
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(body),
+      });
+      expect(await rejection(setup().client.createRequest(createBody()))).toMatchObject({
+        code: 'bad_response',
+      });
+    }
+  });
+
+  it('повтор после стадии uploading: upload: null, state передаётся как есть', async () => {
     const { client } = setup();
     const body = createBody();
     const first = (await client.createRequest(body)).request;
-    await client.uploadFile(first.uploads[0]!, BYTES);
+    await client.uploadFile(first.upload!, BYTES);
     await client.completeRequest(first.requestId);
     const again = (await client.createRequest(body)).request;
-    expect(again).toMatchObject({ duplicate: true, state: 'uploaded', uploads: [] });
+    expect(again).toMatchObject({ duplicate: true, state: 'uploaded', upload: null });
+  });
+
+  it('повтор по отменённому/просроченному запросу: upload: null, ключ занят — нужен `:r2`', async () => {
+    const { client } = setup();
+    const body = createBody();
+    const first = (await client.createRequest(body)).request;
+    await client.cancelRequest(first.requestId);
+    expect((await client.createRequest(body)).request).toMatchObject({
+      duplicate: true,
+      state: 'canceled',
+      upload: null,
+    });
+    const body2 = createBody();
+    const second = (await client.createRequest(body2)).request;
+    fake.expireRequest(second.requestId);
+    expect((await client.createRequest(body2)).request).toMatchObject({
+      duplicate: true,
+      state: 'expired',
+      upload: null,
+    });
   });
 });
 
@@ -319,7 +418,7 @@ describe('RD-клиент: загрузка', () => {
   it('PUT уходит ровно с required_headers и без Authorization; байты и тело целы', async () => {
     const { client } = setup();
     const request = await prepare(client, false);
-    const target = request.uploads[0]!;
+    const target = request.upload!;
     const result = await client.uploadFile(target, BYTES);
     expect(result.httpStatus).toBe(200);
 
@@ -334,13 +433,13 @@ describe('RD-клиент: загрузка', () => {
     );
     expect(saved.headers).toEqual(expected);
     expect(saved.bytes.equals(BYTES)).toBe(true);
-    expect(sha(saved.bytes)).toBe(fake.request(request.requestId)!.files[0]!.sha256);
+    expect(sha(saved.bytes)).toBe(fake.request(request.requestId)!.file.sha256);
   });
 
   it('подставной RD строг: лишний x-amz-*, Authorization и нехватка — 403 (проверка самого стенда)', async () => {
     const { client } = setup();
     const request = await prepare(client, false);
-    const target = request.uploads[0]!;
+    const target = request.upload!;
     const put = (headers: Record<string, string>) =>
       fetch(target.url, { method: 'PUT', headers, body: BYTES });
     const required = { ...target.requiredHeaders };
@@ -355,25 +454,26 @@ describe('RD-клиент: загрузка', () => {
     expect((await put(required)).status).toBe(200);
   });
 
-  it('403 S3 с XML: RdError с кодом из <Code>, статусом и file_index, без повторов', async () => {
+  it('403 S3 с XML: RdError с кодом из <Code>, статусом и меткой файла, без повторов', async () => {
     const { client, sleeps } = setup();
     const request = await prepare(client, false);
     fake.expireLinks(request.requestId);
-    const err = await rejection(client.uploadFile(request.uploads[0]!, BYTES));
+    const err = await rejection(client.uploadFile(request.upload!, BYTES, { fileIndex: 2 }));
     expect(err).toMatchObject({
       op: 'upload',
       httpStatus: 403,
       code: 'ExpiredToken',
-      fileIndex: 0,
+      fileIndex: 2,
       transient: false,
     });
+    expect(err.message).toContain('файл 3');
     expect(fake.count('upload')).toBe(1);
     expect(sleeps).toEqual([]);
 
     // Протухла ссылка — повторный POST выдаёт свежую, и загрузка проходит.
     const again = (await client.createRequest(fake.request(request.requestId)!.rawBody)).request;
     expect(again.duplicate).toBe(true);
-    await client.uploadFile(again.uploads[0]!, BYTES);
+    await client.uploadFile(again.upload!, BYTES);
     expect(fake.uploaded(request.requestId)).toBeDefined();
   });
 
@@ -381,7 +481,7 @@ describe('RD-клиент: загрузка', () => {
     const { client, sleeps } = setup();
     const request = await prepare(client, false);
     fake.inject({ op: 'upload', status: 503, s3Code: 'SlowDown', times: 2 });
-    await client.uploadFile(request.uploads[0]!, BYTES);
+    await client.uploadFile(request.upload!, BYTES);
     expect(fake.count('upload')).toBe(3);
     expect(sleeps).toEqual([...RD_FAST_RETRY_DELAYS_MS]);
     expect(fake.uploaded(request.requestId)!.bytes.equals(BYTES)).toBe(true);
@@ -391,7 +491,7 @@ describe('RD-клиент: загрузка', () => {
     const { client } = setup();
     const request = await prepare(client, false);
     fake.inject({ op: 'upload', status: 500, s3Code: 'InternalError', times: Infinity });
-    const err = await rejection(client.uploadFile(request.uploads[0]!, BYTES));
+    const err = await rejection(client.uploadFile(request.upload!, BYTES));
     expect(err).toMatchObject({ httpStatus: 500, code: 'InternalError', transient: true });
     expect(fake.count('upload')).toBe(3);
   });
@@ -405,83 +505,240 @@ describe('RD-клиент: загрузка', () => {
 });
 
 describe('RD-клиент: подтверждение, статус, отмена', () => {
-  it('complete → uploaded; статус идёт по состояниям с poll_after_sec и причиной ожидания', async () => {
+  it('complete → uploaded; статус v1: pages, file, cancel_requested, poll_after_sec', async () => {
     const { client } = setup();
-    const request = await prepare(client);
+    const request = await prepare(client, false);
+    const before = (await client.getStatus(request.requestId)).status;
+    expect(before).toMatchObject({
+      requestId: request.requestId,
+      state: 'uploading',
+      terminal: false,
+      resultAvailable: false,
+      cancelRequested: false,
+      pollAfterSec: 10,
+      pages: { total: null, recognized: 0, failed: 0 },
+      file: { fileName: 'накладная.pdf', mimeType: 'application/pdf', detectedMimeType: null },
+      error: null,
+      completedAt: null,
+    });
+    expect(before.externalRequestId).toMatch(/^matcheck:sd:test:\d+:f0$/);
+    expect(before.createdAt).toMatch(/^\d{4}-/);
+
+    await client.uploadFile(request.upload!, BYTES);
     const done = await client.completeRequest(request.requestId);
     expect(done.status).toMatchObject({ state: 'uploaded', terminal: false });
 
     fake.advance(request.requestId, 2); // rendering → ready
     let { status } = await client.getStatus(request.requestId);
-    expect(status).toMatchObject({ state: 'ready', pollAfterSec: 10, terminal: false });
+    expect(status).toMatchObject({
+      state: 'ready',
+      pollAfterSec: 10,
+      terminal: false,
+      file: { detectedMimeType: 'application/pdf', sizeBytes: BYTES.length },
+      pages: { total: 2, recognized: 0, failed: 0 },
+    });
 
-    fake.advance(request.requestId, 2); // launching → running
+    fake.advance(request.requestId, 3); // launching → queued → running
     fake.setWaitingReason(request.requestId, 'inflight_limit');
     ({ status } = await client.getStatus(request.requestId));
     expect(status).toMatchObject({
       state: 'running',
       pollAfterSec: 20,
       waitingReason: 'inflight_limit',
-      runKind: 'ocr',
+      resultAvailable: false,
+      pages: { total: 2, recognized: 1, failed: 0 },
+    });
+    // Сырой JSON статуса возвращается целиком.
+    expect((status.raw as Record<string, unknown>).state).toBe('running');
+  });
+
+  it('все 12 состояний разбираются: терминальность и result_available по контракту', async () => {
+    const { client } = setup();
+    const id = await prepare(client);
+    const terminal = ['completed', 'completed_with_issues', 'failed', 'canceled', 'expired'];
+    expect(RD_OCR_STATES).toHaveLength(12);
+    for (const state of RD_OCR_STATES) {
+      fake.setState(id.requestId, state);
+      const { status } = await client.getStatus(id.requestId);
+      expect(status.state, state).toBe(state);
+      expect(status.terminal, state).toBe(terminal.includes(state));
+      // `result_available` ровно в completed и completed_with_issues.
+      expect(status.resultAvailable, state).toBe(
+        state === 'completed' || state === 'completed_with_issues',
+      );
+      expect(status.pollAfterSec, state).toBe(
+        ['uploading', 'uploaded', 'rendering', 'ready'].includes(state) ? 10 : 20,
+      );
+    }
+  });
+
+  it('terminal и result_available не присланы — выводятся из состояния; pages разбираются терпимо', async () => {
+    const stub = (body: unknown) => {
+      fake.inject({
+        op: 'status',
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(body),
+      });
+      return setup().client.getStatus('dococr_x');
+    };
+    expect((await stub({ state: 'completed_with_issues' })).status).toMatchObject({
+      terminal: true,
+      resultAvailable: true,
+      pages: null,
+      file: null,
+      cancelRequested: false,
+      waitingReason: null,
+      pollAfterSec: null,
+    });
+    expect((await stub({ state: 'queued' })).status).toMatchObject({
+      terminal: false,
       resultAvailable: false,
     });
-    expect(status.deadlineAt).toMatch(/^\d{4}-/);
-    // Сырой JSON статуса возвращается целиком, с незнакомыми полями.
-    const raw = status.raw as Record<string, unknown>;
-    expect(raw.execution).toBeTruthy();
-    expect(raw.files).toBeTruthy();
+    // Мусор в необязательных полях — null, а не ошибка.
+    const odd = (
+      await stub({
+        state: 'running',
+        pages: 'три',
+        file: 7,
+        poll_after_sec: 'скоро',
+        cancel_requested: 'да',
+        error: 'сломалось',
+        x_future: { a: 1 },
+      })
+    ).status;
+    expect(odd).toMatchObject({
+      pages: null,
+      file: null,
+      pollAfterSec: null,
+      cancelRequested: false,
+      error: null,
+    });
+    expect((odd.raw as Record<string, unknown>).x_future).toEqual({ a: 1 });
+    // pages с частью полей.
+    expect((await stub({ state: 'running', pages: { total: 3 } })).status.pages).toEqual({
+      total: 3,
+      recognized: null,
+      failed: null,
+    });
   });
 
-  it('execution в статусе — null до complete', async () => {
-    const { client } = setup();
-    const request = await prepare(client, false);
-    const { status } = await client.getStatus(request.requestId);
-    expect(status.state).toBe('uploading');
-    expect((status.raw as { execution: unknown }).execution).toBeNull();
+  it('нет state — bad_response', async () => {
+    fake.inject({
+      op: 'status',
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ terminal: false }),
+    });
+    expect(await rejection(setup().client.getStatus('dococr_x'))).toMatchObject({
+      code: 'bad_response',
+    });
   });
 
-  it('failed с error: код и текст; терминал; незнакомое состояние не прячется', async () => {
+  it('failed с error: код и текст; терминал; незнакомые состояние и причина ожидания не прячутся', async () => {
     const { client } = setup();
-    const request = await prepare(client);
-    await client.completeRequest(request.requestId);
-    fake.fail(request.requestId, 'corrupt_file', 'файл 1 (a.pdf): не открывается');
-    const { status } = await client.getStatus(request.requestId);
+    const id = await submitted(client);
+    fake.fail(id, 'corrupt_file', 'файл (a.pdf): не открывается');
+    const { status } = await client.getStatus(id);
     expect(status).toMatchObject({
       state: 'failed',
       terminal: true,
-      error: { code: 'corrupt_file', message: 'файл 1 (a.pdf): не открывается' },
+      error: { code: 'corrupt_file', message: 'файл (a.pdf): не открывается' },
     });
 
-    fake.setState(request.requestId, 'парковка');
-    const odd = (await client.getStatus(request.requestId)).status;
-    expect(odd).toMatchObject({ state: 'парковка', terminal: false });
+    fake.setState(id, 'парковка');
+    fake.setWaitingReason(id, 'новая_причина');
+    const odd = (await client.getStatus(id)).status;
+    expect(odd).toMatchObject({
+      state: 'парковка',
+      terminal: false,
+      waitingReason: 'новая_причина',
+    });
   });
 
-  it('cancel идемпотентна; после публикации результата состояние не меняется', async () => {
+  it('cancel до запуска окончательна и идемпотентна; после публикации результата состояние не меняется', async () => {
     const { client } = setup();
-    const a = await prepare(client);
-    await client.completeRequest(a.requestId);
-    expect((await client.cancelRequest(a.requestId)).status!.state).toBe('canceled');
-    expect((await client.cancelRequest(a.requestId)).status!.state).toBe('canceled');
+    const a = await submitted(client);
+    expect((await client.cancelRequest(a)).status).toMatchObject({
+      state: 'canceled',
+      cancelRequested: false,
+      terminal: true,
+    });
+    expect((await client.cancelRequest(a)).status!.state).toBe('canceled');
     expect(fake.count('cancel')).toBe(2);
 
-    const b = await prepare(client);
-    await client.completeRequest(b.requestId);
-    fake.advance(b.requestId, 7);
-    expect((await client.cancelRequest(b.requestId)).status!.state).toBe('completed');
+    const b = await submitted(client);
+    fake.advanceUntilTerminal(b);
+    expect((await client.cancelRequest(b)).status!.state).toBe('completed');
+  });
+
+  it('cancel после запуска — флаг cancel_requested, canceled через опрос; повтор безопасен', async () => {
+    const { client } = setup();
+    const id = await submitted(client);
+    fake.advance(id, 5); // running
+    const first = (await client.cancelRequest(id)).status!;
+    expect(first).toMatchObject({ state: 'running', cancelRequested: true, terminal: false });
+    expect((await client.cancelRequest(id)).status).toMatchObject({
+      state: 'running',
+      cancelRequested: true,
+    });
+    expect((await client.getStatus(id)).status).toMatchObject({
+      state: 'running',
+      cancelRequested: true,
+    });
+    fake.advance(id);
+    expect((await client.getStatus(id)).status).toMatchObject({
+      state: 'canceled',
+      terminal: true,
+      resultAvailable: false,
+    });
+  });
+
+  it('complete: повтор после успеха — 200 без побочных эффектов; после cancel — 409 invalid_state', async () => {
+    const { client } = setup();
+    const id = await submitted(client);
+    expect((await client.completeRequest(id)).status!.state).toBe('uploaded');
+    fake.advance(id);
+    expect((await client.completeRequest(id)).status!.state).toBe('rendering');
+
+    const request = await prepare(client);
+    await client.cancelRequest(request.requestId);
+    const err = await rejection(client.completeRequest(request.requestId));
+    expect(err).toMatchObject({ httpStatus: 409, code: 'invalid_state', transient: false });
+  });
+
+  it('complete: upload_missing → загрузили → проходит; пустой и не того размера объект — 422', async () => {
+    const { client } = setup();
+    const { request } = await client.createRequest(createBody());
+    expect(await rejection(client.completeRequest(request.requestId))).toMatchObject({
+      httpStatus: 409,
+      code: 'upload_missing',
+    });
+    await client.uploadFile(request.upload!, Buffer.alloc(0));
+    expect(await rejection(client.completeRequest(request.requestId))).toMatchObject({
+      httpStatus: 422,
+      code: 'upload_empty',
+    });
+    await client.uploadFile(request.upload!, Buffer.concat([BYTES, Buffer.from('лишнее')]));
+    expect(await rejection(client.completeRequest(request.requestId))).toMatchObject({
+      httpStatus: 422,
+      code: 'size_mismatch',
+    });
+    // После отказа запрос остаётся uploading: перезалили — complete проходит.
+    await client.uploadFile(request.upload!, BYTES);
+    expect((await client.completeRequest(request.requestId)).status!.state).toBe('uploaded');
   });
 });
 
 describe('RD-клиент: результат', () => {
   async function completed(client: RdClient): Promise<string> {
-    const request = await prepare(client);
-    await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 7);
-    return request.requestId;
+    const id = await submitted(client);
+    fake.advanceUntilTerminal(id);
+    return id;
   }
 
   it('тело — текстом как пришло (отступы, кириллица), ETag сверен с sha256 тела', async () => {
-    const text = ' {"schema_version":"rdweb.document_extraction.v2",\n  "title":"Счёт №5"  }\n\n';
+    const text = ' {"schema_version":"rdweb.document_ocr.result.v1",\n  "pages":[]  }\n\n';
     fake.setResultFixture({ text });
     const { client } = setup();
     const id = await completed(client);
@@ -489,6 +746,7 @@ describe('RD-клиент: результат', () => {
     expect(result.raw).toBe(text);
     expect(result.etag).toBe(sha(Buffer.from(text, 'utf8')));
     expect(result.xRequestId).toMatch(/^fake-\d+$/);
+    expect(fake.calls('result')[0]!.path).toBe(`/api/document-ocr/v1/requests/${id}/result`);
   });
 
   it.each(['quoted', 'weak', 'bare'] as const)('ETag в виде %s принимается', async (style) => {
@@ -499,34 +757,52 @@ describe('RD-клиент: результат', () => {
     expect(result.etag).toBe(sha(Buffer.from(result.raw, 'utf8')));
   });
 
-  it('терпимый разбор: v2 с execution, pages.items, files[], ocr_text и незнакомым полем', async () => {
+  it('результат v1 приходит как есть: листы, склеенные markdown/text, recognition, незнакомое поле', async () => {
     fake.setResultFixture('full');
     const { client } = setup();
-    const request = await prepare(client);
-    await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 7);
-    const { raw } = await client.getResult(request.requestId);
+    const id = await completed(client);
+    const { raw } = await client.getResult(id);
     const json = JSON.parse(raw) as {
-      pages: { items: Array<Record<string, unknown>> };
-      execution: { stages: unknown[] };
-      files: unknown[];
+      schema_version: string;
+      page_count: number;
+      pages: Array<Record<string, unknown>>;
+      recognition: Record<string, unknown>;
       x_future_field: unknown;
     };
-    expect(json.pages.items).toHaveLength(2);
-    expect(json.execution.stages).toHaveLength(3);
-    expect(json.files).toHaveLength(1);
+    expect(json.schema_version).toBe('rdweb.document_ocr.result.v1');
+    expect(json.page_count).toBe(2);
+    expect(json.pages[1]).toMatchObject({ blank: true, markdown: '', status: 'recognized' });
+    expect(json.pages[0]!.layout).toBeTruthy();
+    expect(json.recognition).toMatchObject({ model_id: 'chandra-fake', refinement: false });
     expect(json.x_future_field).toEqual({ note: 'не из контракта', values: [1, 2, 3] });
   });
 
-  it('частичный и не-v2 результаты возвращаются как есть (решает вызывающий)', async () => {
+  it('частичный результат completed_with_issues и чужая версия схемы возвращаются как есть (решает вызывающий)', async () => {
     const { client } = setup();
-    fake.setResultFixture('partial');
-    const a = await completed(client);
-    expect(JSON.parse((await client.getResult(a)).raw).pages.failed).toEqual([1]);
-    fake.setResultFixture('notV2');
+    fake.setScenario(/:issues$/, { outcome: 'completed_with_issues' });
+    const issues = (await client.createRequest(createBody({ external_request_id: 'x:issues' })))
+      .request;
+    await client.uploadFile(issues.upload!, BYTES);
+    await client.completeRequest(issues.requestId);
+    fake.advanceUntilTerminal(issues.requestId);
+    const status = (await client.getStatus(issues.requestId)).status;
+    expect(status).toMatchObject({
+      state: 'completed_with_issues',
+      terminal: true,
+      resultAvailable: true,
+      pages: { total: 2, recognized: 1, failed: 1 },
+    });
+    const pages = JSON.parse((await client.getResult(issues.requestId)).raw).pages as Array<{
+      status: string;
+      reason: string | null;
+    }>;
+    expect(pages.map((p) => p.status)).toEqual(['recognized', 'failed']);
+    expect(pages[1]!.reason).toBe('output_truncated');
+
+    fake.setResultFixture('notV1');
     const b = await completed(client);
     expect(JSON.parse((await client.getResult(b)).raw).schema_version).toBe(
-      'rdweb.document_extraction.v3',
+      'rdweb.document_ocr.result.v2',
     );
   });
 
@@ -547,8 +823,30 @@ describe('RD-клиент: результат', () => {
     expect(fake.count('result')).toBe(1);
   });
 
+  it('tolerateEtagMismatch: настоящий sha256, не совпавший с телом, не бросает — тело отдаётся с etagMismatch: true и etagVerified: false', async () => {
+    fake.setEtagMode('corrupt');
+    const { client } = setup();
+    const id = await completed(client);
+    const result = await client.getResult(id, { tolerateEtagMismatch: true });
+    expect(result).toMatchObject({ etagMismatch: true, etagVerified: false });
+    expect(result.etag).not.toBe(result.sha256);
+    expect(result.sha256).toBe(sha(Buffer.from(result.raw, 'utf8')));
+    // Без флага поведение прежнее — etag_mismatch.
+    expect(await rejection(client.getResult(id))).toMatchObject({ code: 'etag_mismatch' });
+  });
+
+  it('etagMismatch: false у проверенного, отсутствующего и чужого ETag', async () => {
+    const { client } = setup();
+    const id = await completed(client);
+    expect(await client.getResult(id)).toMatchObject({ etagMismatch: false, etagVerified: true });
+    fake.setEtagMode('missing', 'quoted', id);
+    expect(await client.getResult(id)).toMatchObject({ etagMismatch: false, etagVerified: false });
+    fake.setEtagMode('foreign', 'quoted', id);
+    expect(await client.getResult(id)).toMatchObject({ etagMismatch: false, etagVerified: false });
+  });
+
   it('ETag не прислан — не ошибка: тело отдаётся с etag: null, etagVerified: false и нашим sha256', async () => {
-    const text = '{"schema_version":"rdweb.document_extraction.v2"}\n';
+    const text = '{"schema_version":"rdweb.document_ocr.result.v1","pages":[]}\n';
     fake.setResultFixture({ text });
     fake.setEtagMode('missing');
     const { client } = setup();
@@ -605,61 +903,109 @@ describe('RD-клиент: результат', () => {
     expect((await client.getResult(good)).etagVerified).toBe(true);
   });
 
-  it('до готовности — 409 result_not_ready; у терминала без результата — result_unavailable', async () => {
+  it('до готовности — 409 result_not_ready; терминал без распознавания — 409 result_unavailable', async () => {
     const { client } = setup();
-    const request = await prepare(client);
-    await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 3);
-    const notReady = await rejection(client.getResult(request.requestId));
+    const id = await submitted(client);
+    fake.advance(id, 3); // launching
+    const notReady = await rejection(client.getResult(id));
     expect(notReady).toMatchObject({ httpStatus: 409, code: 'result_not_ready', transient: false });
+    expect(classifyRdError(notReady)).toEqual({ kind: 'result_not_ready', retrySame: true });
 
-    // Заявка уже запущена (launching): отмена — флагом, `canceled` на следующем шаге.
-    await client.cancelRequest(request.requestId);
-    expect((await client.getStatus(request.requestId)).status.state).toBe('launching');
-    fake.advance(request.requestId);
-    const unavailable = await rejection(client.getResult(request.requestId));
+    // Отмена до запуска (на `rendering`): распознавания не было — результата не будет.
+    const early = await submitted(client);
+    fake.advance(early, 1);
+    await client.cancelRequest(early);
+    const unavailable = await rejection(client.getResult(early));
     expect(unavailable).toMatchObject({ httpStatus: 409, code: 'result_unavailable' });
+    expect(classifyRdError(unavailable)).toEqual({ kind: 'result_unavailable', retrySame: false });
+
+    // `expired`: тоже без результата.
+    const expired = await prepare(client, false);
+    fake.expireRequest(expired.requestId);
+    expect(await rejection(client.getResult(expired.requestId))).toMatchObject({
+      httpStatus: 409,
+      code: 'result_unavailable',
+    });
   });
 
-  it('результат у canceled, но опубликованный — отдаётся', async () => {
+  it('failed по распознаванию: частичный результат отдаётся, result_available при этом false', async () => {
     const { client } = setup();
-    const request = await prepare(client);
+    fake.setScenario(/:partial$/, {
+      outcome: 'failed',
+      error: { code: 'recognition_failed' },
+      partialResult: true,
+      pageCount: 4,
+    });
+    const request = (await client.createRequest(createBody({ external_request_id: 'x:partial' })))
+      .request;
+    await client.uploadFile(request.upload!, BYTES);
     await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 5);
-    await client.cancelRequest(request.requestId);
-    fake.advance(request.requestId);
-    fake.publishResult(request.requestId);
+    fake.advanceUntilTerminal(request.requestId);
     const { status } = await client.getStatus(request.requestId);
-    expect(status).toMatchObject({ state: 'canceled', resultAvailable: true });
-    const result = await client.getResult(request.requestId);
-    expect(JSON.parse(result.raw).schema_version).toBe('rdweb.document_extraction.v2');
+    expect(status).toMatchObject({
+      state: 'failed',
+      resultAvailable: false,
+      error: { code: 'recognition_failed' },
+      pages: { total: 4, recognized: 2, failed: 2 },
+    });
+    const pages = JSON.parse((await client.getResult(request.requestId)).raw).pages as Array<{
+      status: string;
+      reason: string | null;
+    }>;
+    expect(pages.map((p) => p.status)).toEqual(['recognized', 'recognized', 'missing', 'missing']);
+    expect(pages[3]!.reason).toBe('not_recognized');
   });
 
-  it('410 result_missing — без повторов', async () => {
+  it('failed без частичного результата и отмена после запуска', async () => {
     const { client } = setup();
-    const id = await completed(client);
-    fake.setResultMode(id, 'missing');
-    const err = await rejection(client.getResult(id));
-    expect(err).toMatchObject({ httpStatus: 410, code: 'result_missing', transient: false });
-    expect(fake.count('result')).toBe(1);
+    const failed = await submitted(client);
+    fake.fail(failed, 'recognition_failed');
+    expect(await rejection(client.getResult(failed))).toMatchObject({ code: 'result_unavailable' });
+
+    // Отмена после запуска: результат — по листам, что успели.
+    const id = await submitted(client);
+    fake.advance(id, 5);
+    await client.cancelRequest(id);
+    fake.advance(id);
+    const { status } = await client.getStatus(id);
+    expect(status).toMatchObject({ state: 'canceled', resultAvailable: false });
+    const result = JSON.parse((await client.getResult(id)).raw);
+    expect(result.schema_version).toBe('rdweb.document_ocr.result.v1');
+    expect(result.state).toBe('canceled');
+  });
+
+  it('результат у canceled, опубликованный принудительно, — result_available: true', async () => {
+    const { client } = setup();
+    const id = await submitted(client);
+    fake.advance(id, 5);
+    await client.cancelRequest(id);
+    fake.advance(id);
+    fake.publishResult(id);
+    const { status } = await client.getStatus(id);
+    expect(status).toMatchObject({ state: 'canceled', resultAvailable: true });
+    expect(JSON.parse((await client.getResult(id)).raw).schema_version).toBe(
+      'rdweb.document_ocr.result.v1',
+    );
   });
 });
 
 // ------------------------------------------------------------------------------
-// Таблица отказов контракта v2 («Отказы и повторы») с учётом итогового отчёта RD.
+// Таблица отказов контракта OCR v1 (POST /requests, complete, result) + транспорт.
+// Каждая строка проверяет и разбор (`RdError`), и классификацию «повтор поможет / нет».
 
 type Row = {
   name: string;
   op: FakeRdOp;
   fail: FakeRdFailure;
   /** Ожидаемые поля RdError. */
-  error: Partial<
-    Pick<RdError, 'httpStatus' | 'code' | 'transient' | 'retryAfterSec' | 'fileIndex'>
-  >;
+  error: Partial<Pick<RdError, 'httpStatus' | 'code' | 'transient' | 'retryAfterSec'>>;
   /** Сколько HTTP-вызовов этой операции (попытки с повторами). */
   attempts: number;
   sleeps?: number[];
   timeouts?: RdClientOptions['timeouts'];
+  /** Ожидаемая классификация. */
+  kind: RdCallErrorKind;
+  retrySame: boolean;
 };
 
 const FAST = [...RD_FAST_RETRY_DELAYS_MS];
@@ -673,6 +1019,8 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: null, code: 'network_error', transient: true },
     attempts: 3,
     sleeps: FAST,
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
     name: 'таймаут — 2 повтора, затем transient',
@@ -682,6 +1030,8 @@ const NETWORK_ROWS: Row[] = [
     attempts: 3,
     sleeps: FAST,
     timeouts: { jsonMs: 60 },
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
     name: '500 с конвертом — повторы, затем transient',
@@ -690,22 +1040,28 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 500, code: 'internal_error', transient: true },
     attempts: 3,
     sleeps: FAST,
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
-    name: '503 без Retry-After — быстрые повторы, затем transient',
-    op: 'status',
-    fail: { op: 'status', status: 503, code: 'service_unavailable', ...always },
-    error: { httpStatus: 503, code: 'service_unavailable', transient: true, retryAfterSec: null },
+    name: '503 storage_unavailable без Retry-After — быстрые повторы, затем transient',
+    op: 'create',
+    fail: { op: 'create', status: 503, code: 'storage_unavailable', ...always },
+    error: { httpStatus: 503, code: 'storage_unavailable', transient: true, retryAfterSec: null },
     attempts: 3,
     sleeps: FAST,
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
-    name: '503 с Retry-After 30 — как 429: без быстрых повторов, retryAfterSec 30',
-    op: 'status',
-    fail: { op: 'status', status: 503, code: 'service_unavailable', retryAfter: 30, ...always },
-    error: { httpStatus: 503, code: 'service_unavailable', transient: true, retryAfterSec: 30 },
+    name: '503 database_unavailable с Retry-After 30 — без быстрых повторов, retryAfterSec 30',
+    op: 'create',
+    fail: { op: 'create', status: 503, code: 'database_unavailable', retryAfter: 30, ...always },
+    error: { httpStatus: 503, code: 'database_unavailable', transient: true, retryAfterSec: 30 },
     attempts: 1,
     sleeps: [],
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
     name: '503 с Retry-After 2 — одна пауза 2 с, один повтор, затем ошибка без быстрых повторов',
@@ -714,6 +1070,8 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 503, code: 'service_unavailable', transient: true, retryAfterSec: 2 },
     attempts: 2,
     sleeps: [2000],
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
     name: '502 с HTML от прокси (кода нет) — http_502, повторы',
@@ -722,6 +1080,8 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 502, code: 'http_502', transient: true },
     attempts: 3,
     sleeps: FAST,
+    kind: 'unavailable',
+    retrySame: true,
   },
   {
     name: '429 client_backlog_full, Retry-After 60 — без ожидания, retryAfterSec 60',
@@ -730,6 +1090,18 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 429, code: 'client_backlog_full', transient: true, retryAfterSec: 60 },
     attempts: 1,
     sleeps: [],
+    kind: 'backlog',
+    retrySame: true,
+  },
+  {
+    name: '429 client_backlog_full, Retry-After 2 — одна пауза, один повтор, затем ошибка',
+    op: 'create',
+    fail: { op: 'create', status: 429, code: 'client_backlog_full', retryAfter: 2, ...always },
+    error: { httpStatus: 429, code: 'client_backlog_full', transient: true, retryAfterSec: 2 },
+    attempts: 2,
+    sleeps: [2000],
+    kind: 'backlog',
+    retrySame: true,
   },
   {
     name: '429 rate_limited, Retry-After 2 — одна пауза, один повтор, затем ошибка',
@@ -738,6 +1110,8 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 429, code: 'rate_limited', transient: true, retryAfterSec: 2 },
     attempts: 2,
     sleeps: [2000],
+    kind: 'backlog',
+    retrySame: true,
   },
   {
     name: '429 без Retry-After — не ждём, retryAfterSec null',
@@ -746,6 +1120,8 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 429, code: 'rate_limited', transient: true, retryAfterSec: null },
     attempts: 1,
     sleeps: [],
+    kind: 'backlog',
+    retrySame: true,
   },
   {
     name: '3xx — redirect_not_followed, без повторов',
@@ -754,118 +1130,100 @@ const NETWORK_ROWS: Row[] = [
     error: { httpStatus: 301, code: 'redirect_not_followed', transient: false },
     attempts: 1,
     sleeps: [],
+    kind: 'local',
+    retrySame: false,
   },
 ];
 
+type NoRetryRow = {
+  name: string;
+  op: FakeRdOp;
+  fail: FakeRdFailure;
+  error: Partial<Pick<RdError, 'httpStatus' | 'code' | 'transient'>>;
+  kind: RdCallErrorKind;
+  retrySame: boolean;
+};
+
 /** Строки, которые одинаково выглядят в конверте `detail` и в запасном верхнего уровня. */
-const NO_RETRY_ROWS: Array<Omit<Row, 'fail' | 'attempts' | 'sleeps'> & { fail: FakeRdFailure }> = [
+const NO_RETRY_ROWS: NoRetryRow[] = [
+  // POST /requests
+  ...(
+    [
+      [401, 'invalid_principal', 'access', false],
+      [403, 'scope_forbidden', 'access', false],
+      [403, 'project_forbidden', 'access', false],
+      [404, 'document_ocr_disabled', 'disabled', true],
+      [404, 'recognition_mode_disabled', 'disabled', true],
+      [409, 'request_conflict', 'rejected', false],
+      [413, 'file_too_large', 'rejected', false],
+      [422, 'recognition_mode_not_allowed', 'rejected', false],
+      [422, 'unsupported_media_type', 'rejected', false],
+      [422, 'invalid_request', 'rejected', false],
+    ] as const
+  ).map(
+    ([status, code, kind, retrySame]): NoRetryRow => ({
+      name: `POST /requests: ${status} ${code}`,
+      op: 'create',
+      fail: { op: 'create', status, code },
+      error: { httpStatus: status, code, transient: false },
+      kind,
+      retrySame,
+    }),
+  ),
+  // POST /requests/{id}/complete
+  ...(
+    [
+      [409, 'upload_missing', 'upload_pending', true],
+      [422, 'upload_empty', 'reupload', false],
+      [422, 'size_mismatch', 'reupload', false],
+      [413, 'file_too_large', 'rejected', false],
+      [422, 'content_mismatch', 'rejected', false],
+      [422, 'unsupported_content', 'rejected', false],
+      [409, 'invalid_state', 'invalid_state', false],
+      [404, 'request_not_found', 'not_found', false],
+    ] as const
+  ).map(
+    ([status, code, kind, retrySame]): NoRetryRow => ({
+      name: `complete: ${status} ${code}`,
+      op: 'complete',
+      fail: { op: 'complete', status, code },
+      error: { httpStatus: status, code, transient: false },
+      kind,
+      retrySame,
+    }),
+  ),
+  // GET status / result / cancel
   {
-    name: '404 document_extraction_disabled',
-    op: 'create',
-    fail: { op: 'create', status: 404, code: 'document_extraction_disabled' },
-    error: { httpStatus: 404, code: 'document_extraction_disabled', transient: false },
-  },
-  {
-    name: '401 invalid_principal',
-    op: 'capabilities',
-    fail: { op: 'capabilities', status: 401, code: 'invalid_principal' },
-    error: { httpStatus: 401, code: 'invalid_principal', transient: false },
-  },
-  {
-    name: '403 scope_forbidden',
-    op: 'create',
-    fail: { op: 'create', status: 403, code: 'scope_forbidden' },
-    error: { httpStatus: 403, code: 'scope_forbidden', transient: false },
-  },
-  {
-    name: '403 project_forbidden',
-    op: 'create',
-    fail: { op: 'create', status: 403, code: 'project_forbidden' },
-    error: { httpStatus: 403, code: 'project_forbidden', transient: false },
-  },
-  {
-    name: '403 client_not_configured',
-    op: 'create',
-    fail: { op: 'create', status: 403, code: 'client_not_configured' },
-    error: { httpStatus: 403, code: 'client_not_configured', transient: false },
-  },
-  {
-    name: '413 file_too_large',
-    op: 'create',
-    fail: { op: 'create', status: 413, code: 'file_too_large' },
-    error: { httpStatus: 413, code: 'file_too_large', transient: false },
-  },
-  {
-    name: '422 unsupported_media_type',
-    op: 'create',
-    fail: { op: 'create', status: 422, code: 'unsupported_media_type' },
-    error: { httpStatus: 422, code: 'unsupported_media_type', transient: false },
-  },
-  {
-    name: '422 invalid_request',
-    op: 'create',
-    fail: { op: 'create', status: 422, code: 'invalid_request' },
-    error: { httpStatus: 422, code: 'invalid_request', transient: false },
-  },
-  {
-    name: '409 request_conflict',
-    op: 'create',
-    fail: { op: 'create', status: 409, code: 'request_conflict' },
-    error: { httpStatus: 409, code: 'request_conflict', transient: false },
-  },
-  {
-    name: '404 request_not_found',
+    name: 'status: 404 request_not_found',
     op: 'status',
     fail: { op: 'status', status: 404, code: 'request_not_found' },
     error: { httpStatus: 404, code: 'request_not_found', transient: false },
+    kind: 'not_found',
+    retrySame: false,
   },
   {
-    name: '409 upload_missing с file_index',
-    op: 'complete',
-    fail: { op: 'complete', status: 409, code: 'upload_missing', fileIndex: 1 },
-    error: { httpStatus: 409, code: 'upload_missing', transient: false, fileIndex: 1 },
-  },
-  {
-    name: '422 size_mismatch',
-    op: 'complete',
-    fail: { op: 'complete', status: 422, code: 'size_mismatch', fileIndex: 0 },
-    error: { httpStatus: 422, code: 'size_mismatch', transient: false, fileIndex: 0 },
-  },
-  {
-    name: '422 content_mismatch',
-    op: 'complete',
-    fail: { op: 'complete', status: 422, code: 'content_mismatch' },
-    error: { httpStatus: 422, code: 'content_mismatch', transient: false },
-  },
-  {
-    name: '422 unsupported_content',
-    op: 'complete',
-    fail: { op: 'complete', status: 422, code: 'unsupported_content' },
-    error: { httpStatus: 422, code: 'unsupported_content', transient: false },
-  },
-  {
-    name: '409 result_not_ready',
+    name: 'result: 409 result_not_ready',
     op: 'result',
     fail: { op: 'result', status: 409, code: 'result_not_ready' },
     error: { httpStatus: 409, code: 'result_not_ready', transient: false },
+    kind: 'result_not_ready',
+    retrySame: true,
   },
   {
-    name: '409 result_unavailable',
+    name: 'result: 409 result_unavailable',
     op: 'result',
     fail: { op: 'result', status: 409, code: 'result_unavailable' },
     error: { httpStatus: 409, code: 'result_unavailable', transient: false },
+    kind: 'result_unavailable',
+    retrySame: false,
   },
   {
-    name: '410 result_missing',
-    op: 'result',
-    fail: { op: 'result', status: 410, code: 'result_missing' },
-    error: { httpStatus: 410, code: 'result_missing', transient: false },
-  },
-  {
-    name: '404 request_not_found при отмене',
+    name: 'cancel: 404 request_not_found',
     op: 'cancel',
     fail: { op: 'cancel', status: 404, code: 'request_not_found' },
     error: { httpStatus: 404, code: 'request_not_found', transient: false },
+    kind: 'not_found',
+    retrySame: false,
   },
 ];
 
@@ -876,7 +1234,7 @@ async function invoke(op: FakeRdOp, client: RdClient, request: RdCreateResponse)
     case 'create':
       return client.createRequest(createBody());
     case 'upload':
-      return client.uploadFile(request.uploads[0]!, BYTES);
+      return client.uploadFile(request.upload!, BYTES);
     case 'complete':
       return client.completeRequest(request.requestId);
     case 'status':
@@ -888,7 +1246,7 @@ async function invoke(op: FakeRdOp, client: RdClient, request: RdCreateResponse)
   }
 }
 
-describe('RD-клиент: таблица отказов контракта v2', () => {
+describe('RD-клиент: таблица отказов контракта OCR v1', () => {
   async function run(row: {
     op: FakeRdOp;
     fail: FakeRdFailure;
@@ -910,28 +1268,31 @@ describe('RD-клиент: таблица отказов контракта v2',
     expect(attempts).toBe(row.attempts);
     expect(sleeps).toEqual(row.sleeps);
     expect(err.op).toBe(row.op);
+    expect(classifyRdError(err)).toEqual({ kind: row.kind, retrySame: row.retrySame });
   });
 
   describe.each(['detail', 'top'] as const)('ошибка в конверте «%s»', (envelope) => {
     it.each(NO_RETRY_ROWS)('$name — ветвление по code, без повторов', async (row) => {
       const { err, sleeps, attempts } = await run({
         op: row.op,
-        fail: { ...row.fail, envelope, message: 'Файл 2: сообщение для людей' },
+        fail: { ...row.fail, envelope, message: 'Сообщение для людей' },
       });
       expect(err).toMatchObject(row.error);
-      expect(err.message).toContain('сообщение для людей');
+      expect(err.message).toContain('Сообщение для людей');
       expect(err.xRequestId).toMatch(/^fake-\d+$/);
       expect(attempts).toBe(1);
       expect(sleeps).toEqual([]);
+      expect(classifyRdError(err)).toEqual({ kind: row.kind, retrySame: row.retrySame });
     });
   });
 
-  it('ошибка без JSON (plain-текст) — код по статусу: http_<статус>', async () => {
+  it('ошибка без JSON (plain-текст) — код по статусу: http_<статус>, класс unknown', async () => {
     const { err } = await run({
       op: 'create',
       fail: { op: 'create', status: 400, envelope: 'text', message: 'bad request' },
     });
     expect(err).toMatchObject({ httpStatus: 400, code: 'http_400', transient: false });
+    expect(classifyRdError(err)).toEqual({ kind: 'unknown', retrySame: false });
   });
 
   it('detail строкой (FastAPI по умолчанию) — только текст, код по статусу', async () => {
@@ -966,6 +1327,22 @@ describe('RD-клиент: таблица отказов контракта v2',
     expect(err.code).toBe('http_422');
   });
 
+  it('file_index из ответа RD игнорируется (у v1 его нет); метку файла ставит вызывающий', async () => {
+    const request = await prepare(setup().client);
+    fake.inject({
+      op: 'complete',
+      status: 409,
+      body: JSON.stringify({ detail: { code: 'upload_missing', message: 'нет', file_index: 7 } }),
+      contentType: 'application/json',
+    });
+    const { client } = setup();
+    const err = await rejection(client.completeRequest(request.requestId, { fileIndex: 1 }));
+    expect(err).toMatchObject({ code: 'upload_missing', fileIndex: 1 });
+    expect(err.message).toContain('файл 2');
+    fake.inject({ op: 'status', status: 404, code: 'request_not_found' });
+    expect((await rejection(client.getStatus(request.requestId))).fileIndex).toBeNull();
+  });
+
   describe('успех после повторов', () => {
     it('обрыв один раз — повтор через 0,5 с и успех', async () => {
       const { client, sleeps } = setup();
@@ -984,11 +1361,17 @@ describe('RD-клиент: таблица отказов контракта v2',
       expect(sleeps).toEqual([500, 1500]);
     });
 
-    it('429 с Retry-After 1 — ждём 1 с и повторяем один раз', async () => {
+    it('429 client_backlog_full с Retry-After 1 — ждём 1 с и повторяем один раз', async () => {
       const { client, sleeps } = setup();
-      fake.inject({ op: 'capabilities', status: 429, code: 'rate_limited', retryAfter: 1 });
-      await client.getCapabilities();
-      expect(fake.count('capabilities')).toBe(2);
+      fake.inject({
+        op: 'create',
+        status: 429,
+        code: 'client_backlog_full',
+        retryAfter: 1,
+      });
+      const { request } = await client.createRequest(createBody());
+      expect(request.state).toBe('uploading');
+      expect(fake.count('create')).toBe(2);
       expect(sleeps).toEqual([1000]);
     });
 
@@ -1019,17 +1402,18 @@ describe('RD-клиент: таблица отказов контракта v2',
       expect(err).toMatchObject({ httpStatus: 403, code: 'project_forbidden' });
     });
 
-    it('404 document_extraction_disabled при enabled: false', async () => {
+    it('404 document_ocr_disabled при enabled: false', async () => {
       fake.setCapabilities({ enabled: false });
       const err = await rejection(setup().client.createRequest(createBody()));
-      expect(err).toMatchObject({ httpStatus: 404, code: 'document_extraction_disabled' });
+      expect(err).toMatchObject({ httpStatus: 404, code: 'document_ocr_disabled' });
+      expect(classifyRdError(err)).toEqual({ kind: 'disabled', retrySame: true });
     });
 
     it('422 unsupported_media_type и 413 file_too_large', async () => {
       const { client } = setup();
       expect(
         await rejection(client.createRequest(createBody({ mime_type: 'application/zip' }))),
-      ).toMatchObject({ httpStatus: 422, code: 'unsupported_media_type', fileIndex: 0 });
+      ).toMatchObject({ httpStatus: 422, code: 'unsupported_media_type' });
       fake.setCapabilities({ max_file_bytes: 10 });
       expect(await rejection(client.createRequest(createBody()))).toMatchObject({
         httpStatus: 413,
@@ -1037,43 +1421,37 @@ describe('RD-клиент: таблица отказов контракта v2',
       });
     });
 
-    it('409 upload_missing с file_index: загружен только один из двух файлов', async () => {
-      const { client } = setup();
-      const body = createBody({
-        file_name: undefined,
-        mime_type: undefined,
-        size_bytes: undefined,
-        sha256: undefined,
-        files: [
-          { file_name: 'a.pdf', mime_type: 'application/pdf', size_bytes: BYTES.length },
-          { file_name: 'b.pdf', mime_type: 'application/pdf', size_bytes: BYTES.length },
-        ],
+    it('429 client_backlog_full с Retry-After при потолке незакрытых заявок; повтор идемпотентного тела проходит', async () => {
+      fake.setMaxOpenRequests(1, 45);
+      const { client, sleeps } = setup();
+      const body = createBody();
+      const first = (await client.createRequest(body)).request;
+      const err = await rejection(client.createRequest(createBody()));
+      expect(err).toMatchObject({
+        httpStatus: 429,
+        code: 'client_backlog_full',
+        retryAfterSec: 45,
+        transient: true,
       });
-      const { request } = await client.createRequest(body);
-      await client.uploadFile(request.uploads[0]!, BYTES);
-      const err = await rejection(client.completeRequest(request.requestId));
-      expect(err).toMatchObject({ httpStatus: 409, code: 'upload_missing', fileIndex: 1 });
-      expect(err.message).toContain('Файл 2');
-      // Дозагрузили недостающий — complete проходит.
-      await client.uploadFile(request.uploads[1]!, BYTES);
-      expect((await client.completeRequest(request.requestId)).status!.state).toBe('uploaded');
-    });
-
-    it('422 size_mismatch: загружено не столько, сколько заявлено', async () => {
-      const { client } = setup();
-      const { request } = await client.createRequest(createBody());
-      await client.uploadFile(request.uploads[0]!, Buffer.concat([BYTES, Buffer.from('лишнее')]));
-      const err = await rejection(client.completeRequest(request.requestId));
-      expect(err).toMatchObject({ httpStatus: 422, code: 'size_mismatch', fileIndex: 0 });
+      expect(sleeps).toEqual([]);
+      expect(classifyRdError(err)).toEqual({ kind: 'backlog', retrySame: true });
+      // Тот же ключ — не новая заявка: проходит и отдаёт тот же request_id.
+      expect((await client.createRequest(body)).request).toMatchObject({
+        duplicate: true,
+        requestId: first.requestId,
+      });
+      // Освободили место (терминал) — новая заявка принимается.
+      await client.cancelRequest(first.requestId);
+      expect((await client.createRequest(createBody())).request.state).toBe('uploading');
     });
 
     it('404 request_not_found: чужой или несуществующий request_id', async () => {
       const { client } = setup();
       for (const call of [
-        () => client.getStatus('dex_несуществующая'),
-        () => client.getResult('dex_несуществующая'),
-        () => client.completeRequest('dex_несуществующая'),
-        () => client.cancelRequest('dex_несуществующая'),
+        () => client.getStatus('dococr_несуществующая'),
+        () => client.getResult('dococr_несуществующая'),
+        () => client.completeRequest('dococr_несуществующая'),
+        () => client.cancelRequest('dococr_несуществующая'),
       ]) {
         expect(await rejection(call())).toMatchObject({
           httpStatus: 404,
@@ -1087,6 +1465,7 @@ describe('RD-клиент: таблица отказов контракта v2',
     const { client } = setup();
     const err = await rejection(client.getStatus(''));
     expect(err.code).toBe('request_invalid');
+    expect(classifyRdError(err)).toEqual({ kind: 'local', retrySame: false });
     expect(fake.log).toHaveLength(0);
   });
 
@@ -1149,7 +1528,9 @@ describe('RD-клиент: конфигурация и цель загрузки
     const { client, sleeps } = setup();
     const { request } = await client.createRequest(createBody());
     const err = await rejection(
-      client.uploadFile({ ...request.uploads[0]! } as unknown as RdUploadTarget, BYTES),
+      client.uploadFile({ ...request.upload! } as unknown as RdUploadTarget, BYTES, {
+        fileIndex: 0,
+      }),
     );
     expect(err).toMatchObject({
       op: 'upload',
@@ -1187,10 +1568,10 @@ describe('RD-клиент: сроки', () => {
     expect(await timeoutOf(() => client.getCapabilities())).toBe(15_000);
     const { request } = await client.createRequest(createBody());
     spy.mockClear();
-    expect(await timeoutOf(() => client.uploadFile(request.uploads[0]!, BYTES))).toBe(60_000);
+    expect(await timeoutOf(() => client.uploadFile(request.upload!, BYTES))).toBe(60_000);
     expect(await timeoutOf(() => client.completeRequest(request.requestId))).toBe(15_000);
     expect(await timeoutOf(() => client.getStatus(request.requestId))).toBe(15_000);
-    fake.advance(request.requestId, 7);
+    fake.advanceUntilTerminal(request.requestId);
     expect(await timeoutOf(() => client.getResult(request.requestId))).toBe(30_000);
     expect(await timeoutOf(() => client.cancelRequest(request.requestId))).toBe(15_000);
   });
@@ -1199,7 +1580,7 @@ describe('RD-клиент: сроки', () => {
     const prep = setup().client;
     const request = await prepare(prep);
     await prep.completeRequest(request.requestId);
-    fake.advance(request.requestId, 7);
+    fake.advanceUntilTerminal(request.requestId);
     // Короткий срок JSON-вызова — только у проверяемого клиента.
     const { client } = setup({ timeouts: { jsonMs: 100, resultMs: 3000 } });
     fake.inject({ op: 'result', delayMs: 600, times: Infinity });
@@ -1215,7 +1596,7 @@ describe('RD-клиент: сроки', () => {
     const { client } = setup({ timeouts: { uploadMs } });
     const { request } = await client.createRequest(createBody());
     fake.inject({ op: 'upload', delayMs: 400, times: Infinity });
-    const err = await rejection(client.uploadFile(request.uploads[0]!, BYTES));
+    const err = await rejection(client.uploadFile(request.upload!, BYTES));
     expect(err).toMatchObject({ code: 'timeout', op: 'upload' });
     expect(uploadMs).toHaveBeenCalledWith(BYTES.length);
   });
@@ -1280,7 +1661,7 @@ describe('RD-клиент: внешняя отмена и худший срок 
     for (const call of [
       () => client.getCapabilities({ signal }),
       () => client.createRequest(createBody(), { signal }),
-      () => client.uploadFile(request.uploads[0]!, BYTES, { signal }),
+      () => client.uploadFile(request.upload!, BYTES, { signal }),
       () => client.completeRequest(request.requestId, { signal }),
       () => client.getStatus(request.requestId, { signal }),
       () => client.getResult(request.requestId, { signal }),
@@ -1327,7 +1708,7 @@ describe('RD-клиент: внешняя отмена и худший срок 
     setTimeout(() => ac.abort(new Error('срок отправки вышел')), 100);
     const started = Date.now();
     const err = await rejection(
-      client.uploadFile(request.uploads[0]!, BYTES, { signal: ac.signal }),
+      client.uploadFile(request.upload!, BYTES, { signal: ac.signal, fileIndex: 0 }),
     );
     expect(err).toMatchObject({ op: 'upload', code: 'aborted', transient: false, fileIndex: 0 });
     expect(Date.now() - started).toBeLessThan(1000);
@@ -1373,7 +1754,7 @@ describe('RD-клиент: Retry-After и редирект', () => {
     const { client } = setup();
     const { request } = await client.createRequest(createBody());
     fake.inject({ op: 'upload', status: 307, times: Infinity });
-    const upload = await rejection(client.uploadFile(request.uploads[0]!, BYTES));
+    const upload = await rejection(client.uploadFile(request.upload!, BYTES));
     expect(upload.code).toBe('redirect_not_followed');
     expect(upload.message).toContain('хранилище RD');
     expect(upload.message).not.toContain('RD_BASE_URL');
@@ -1398,7 +1779,7 @@ describe('Подставной RD: проверки загрузки и удоб
   it('стенд отвергает chunked на PUT (411 MissingContentLength), как настоящий S3', async () => {
     const { client } = setup();
     const { request } = await client.createRequest(createBody());
-    const target = request.uploads[0]!;
+    const target = request.upload!;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new Uint8Array(BYTES));
@@ -1427,7 +1808,7 @@ describe('Подставной RD: проверки загрузки и удоб
   it('приём сверяет sha256 загруженных байтов: подмена → complete проходит, на приёме failed content_mismatch', async () => {
     const { client } = setup();
     const { request } = await client.createRequest(createBody({ sha256: sha('другие байты') }));
-    await client.uploadFile(request.uploads[0]!, BYTES);
+    await client.uploadFile(request.upload!, BYTES);
     expect((await client.completeRequest(request.requestId)).status!.state).toBe('uploaded');
     fake.advance(request.requestId);
     const { status } = await client.getStatus(request.requestId);
@@ -1448,21 +1829,6 @@ describe('Подставной RD: проверки загрузки и удоб
     expect((await client.getStatus(request.requestId)).status.state).toBe('uploading');
   });
 
-  it('cancel до запуска закрывает сразу, после запуска — флагом: canceled на следующем шаге', async () => {
-    const { client } = setup();
-    const before = await prepare(client);
-    await client.completeRequest(before.requestId);
-    expect((await client.cancelRequest(before.requestId)).status!.state).toBe('canceled');
-
-    const after = await prepare(client);
-    await client.completeRequest(after.requestId);
-    fake.advance(after.requestId, 4); // running
-    expect((await client.cancelRequest(after.requestId)).status!.state).toBe('running');
-    expect((await client.getStatus(after.requestId)).status.state).toBe('running');
-    fake.advance(after.requestId);
-    expect((await client.getStatus(after.requestId)).status.state).toBe('canceled');
-  });
-
   it('config() и env() направлены на стенд', () => {
     const env = fake.env();
     expect(env.RD_BASE_URL).toBe(fake.origin);
@@ -1476,41 +1842,43 @@ describe('Подставной RD: проверки загрузки и удоб
   });
 });
 
-describe('RD-клиент: ссылки загрузки читаются только пока заявка ждёт загрузки', () => {
-  const link = { file_index: 0, method: 'PUT', url: 'http://127.0.0.1:1/k', required_headers: {} };
+describe('RD-клиент: ссылка загрузки читается только пока заявка ждёт загрузки', () => {
+  const link = { method: 'PUT', url: 'http://127.0.0.1:1/k', required_headers: {} };
 
   it.each([
-    ['uploaded', { uploads: [{ file_index: 'один' }, { url: 5 }], upload: 'мусор' }],
-    ['uploaded', { uploads: [link], upload: link }],
-    ['running', { uploads: [{ method: 'GET', url: 'ftp://x/y' }] }],
+    ['uploaded', { upload: 'мусор' }],
+    ['uploaded', { upload: link }],
+    ['running', { upload: { method: 'GET', url: 'ftp://x/y' } }],
     ['canceled', {}],
-    ['expired', { uploads: [link, link] }],
+    ['canceled', { upload: null }],
+    ['expired', { upload: { url: 5 } }],
   ])(
-    'состояние %s: кривые, лишние и пустые ссылки — uploads: [] без ошибки',
+    'состояние %s: кривая, лишняя и пустая ссылка — upload: null без ошибки',
     async (state, extra) => {
       fake.inject({
         op: 'create',
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ request_id: 'dex_x', duplicate: true, state, ...extra }),
+        body: JSON.stringify({ request_id: 'dococr_x', duplicate: true, state, ...extra }),
       });
       const { request } = await setup().client.createRequest(createBody());
-      expect(request).toMatchObject({ requestId: 'dex_x', duplicate: true, state, uploads: [] });
+      expect(request).toMatchObject({
+        requestId: 'dococr_x',
+        duplicate: true,
+        state,
+        upload: null,
+      });
     },
   );
 
-  it('состояние uploading: тот же мусор — bad_response (ссылки читаются и проверяются)', async () => {
-    for (const extra of [
-      { uploads: [{ file_index: 'один', url: 'http://x/y' }] },
-      { uploads: [link, link] },
-      { uploads: [] },
-    ]) {
+  it('состояние uploading: тот же мусор — bad_response (ссылка читается и проверяется)', async () => {
+    for (const extra of [{ upload: { url: 5 } }, { upload: 'мусор' }, { upload: null }, {}]) {
       fake.inject({
         op: 'create',
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          request_id: 'dex_x',
+          request_id: 'dococr_x',
           duplicate: false,
           state: 'uploading',
           ...extra,
@@ -1527,10 +1895,10 @@ describe('RD-клиент: ссылка загрузки — только https 
   const httpsConfig = { baseUrl: 'https://rd.example.test', token: 'rdext_HTTPS_TEST_TOKEN' };
   const createJson = (url: string) =>
     JSON.stringify({
-      request_id: 'dex_x',
+      request_id: 'dococr_x',
       duplicate: false,
       state: 'uploading',
-      uploads: [{ file_index: 0, method: 'PUT', url, required_headers: {}, expires_in: 900 }],
+      upload: { method: 'PUT', url, required_headers: {}, expires_in: 900 },
     });
   const jsonResponse = (body: string) =>
     new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
@@ -1542,10 +1910,10 @@ describe('RD-клиент: ссылка загрузки — только https 
     const client = createRdClient(httpsConfig, { fetchImpl: fetchImpl as unknown as typeof fetch });
     // Заявка у RD уже создана: вызывающий обязан успеть записать request_id (иначе её нечем отменить).
     const { request } = await client.createRequest(createBody());
-    expect(request.requestId).toBe('dex_x');
+    expect(request.requestId).toBe('dococr_x');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    const err = await rejection(client.uploadFile(request.uploads[0]!, BYTES));
+    const err = await rejection(client.uploadFile(request.upload!, BYTES, { fileIndex: 0 }));
     expect(err).toMatchObject({
       op: 'upload',
       code: 'bad_response',
@@ -1564,7 +1932,7 @@ describe('RD-клиент: ссылка загрузки — только https 
     );
     const client = createRdClient(httpsConfig, { fetchImpl: fetchImpl as unknown as typeof fetch });
     const { request } = await client.createRequest(createBody());
-    expect(request.uploads[0]!.url).toBe('https://storage.example.test/k?sig=1');
+    expect(request.upload!.url).toBe('https://storage.example.test/k?sig=1');
   });
 
   it('uploadFile с http-целью при https-адресе — bad_response, PUT не уходит', async () => {
@@ -1572,7 +1940,7 @@ describe('RD-клиент: ссылка загрузки — только https 
     const { request } = await setup().client.createRequest(createBody());
     const fetchImpl = vi.fn();
     const client = createRdClient(httpsConfig, { fetchImpl: fetchImpl as unknown as typeof fetch });
-    const err = await rejection(client.uploadFile(request.uploads[0]!, BYTES));
+    const err = await rejection(client.uploadFile(request.upload!, BYTES, { fileIndex: 0 }));
     expect(err).toMatchObject({
       op: 'upload',
       code: 'bad_response',
@@ -1586,8 +1954,8 @@ describe('RD-клиент: ссылка загрузки — только https 
   it('при RD_BASE_URL на http (подставной RD) http-ссылка допустима', async () => {
     const { client } = setup();
     const { request } = await client.createRequest(createBody());
-    expect(request.uploads[0]!.url.startsWith('http://')).toBe(true);
-    await client.uploadFile(request.uploads[0]!, BYTES);
+    expect(request.upload!.url.startsWith('http://')).toBe(true);
+    await client.uploadFile(request.upload!, BYTES);
     expect(fake.uploaded(request.requestId)).toBeDefined();
   });
 });
@@ -1597,7 +1965,7 @@ describe('RD-клиент: потолок тела результата — 16 �
     fake.setResultFixture({ bytes });
     const request = await prepare(client);
     await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 7);
+    fake.advanceUntilTerminal(request.requestId);
     return request.requestId;
   }
 

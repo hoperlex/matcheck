@@ -1,9 +1,10 @@
 /**
- * Прогоны RD (Б3), часть 1 — права, список, черновик, замена и срок черновика,
- * отмена черновика, каскад удаления документа. Настоящий PostgreSQL + подставной
- * RD (`helpers/fake-rd.ts`) + подмена S3, через `app.inject`.
+ * Прогоны RD OCR v1, часть 1 — права, список, черновик (заявка на каждый файл), замена и
+ * срок черновика, отмена черновика, каскад удаления документа. Настоящий PostgreSQL +
+ * подставной RD v1 (`helpers/fake-rd.ts`) + подмена S3, через `app.inject`. Живых вызовов
+ * RD и OpenRouter нет.
  *
- * Запуск: нужен `TEST_DATABASE_URL` (база `matcheck_rdweb`); без него набор пропускается.
+ * Запуск: нужен `TEST_DATABASE_URL` (база с миграциями до 0168); без него набор пропускается.
  * Общий стенд — `rd-extraction.harness.ts`.
  */
 import { vi } from 'vitest';
@@ -55,6 +56,7 @@ vi.mock('../../src/domain/rd/client.js', async (importOriginal) => {
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { rdSlot } from '../../src/domain/rd/limiter.js';
+import { isValidRdExternalId } from '../../src/domain/rd/request-body.js';
 import { rdRunTuning } from '../../src/domain/rd/runs-errors.js';
 import * as fx from '../fixtures/rd/files.js';
 import { RdHarness, sha256 } from './rd-extraction.harness.js';
@@ -98,10 +100,13 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
   it('список: не настроен RD — причина без значений, прогоны без результатов, новые сверху', async () => {
     const { docId } = await h.seedSingle();
     const first = await h.mustDraft(docId);
-    // Первый прогон завершаем «руками», чтобы появился второй.
+    // Первый прогон завершаем «руками», чтобы появился второй: файл с результатом, прогон закрыт.
+    await h.sql`UPDATE rd_ocr_requests
+      SET phase = 'finished', rd_state = 'completed', finished_at = now(),
+          result_raw = '{"big":true}', result_etag = 'e'
+      WHERE run_id = ${first.id}`;
     await h.sql`UPDATE rd_extraction_requests
-      SET phase = 'finished', finished_at = now(), result_raw = '{"big":true}', result_etag = 'e'
-      WHERE id = ${first.id}`;
+      SET phase = 'finished', finished_at = now() WHERE id = ${first.id}`;
     const second = await h.mustDraft(docId);
 
     const ok = (await h.runs(docId)).json();
@@ -110,8 +115,9 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(ok.runs.map((r: { id: string }) => r.id)).toEqual([second.id, first.id]);
     expect(JSON.stringify(ok)).not.toContain('big');
     expect(ok.runs[0]).not.toHaveProperty('resultRaw');
-    // Признак результата — в списке (подпись прогона в выборе), тело — нет.
+    // Признак результата и сводное состояние — в списке (подпись прогона в выборе), тело — нет.
     expect(ok.runs.map((r: { hasResult: boolean }) => r.hasResult)).toEqual([false, true]);
+    expect(ok.runs.map((r: { rdState: string | null }) => r.rdState)).toEqual([null, 'completed']);
 
     await h.reset(null); // RD не настроен
     const { docId: d2 } = await h.seedSingle();
@@ -138,7 +144,7 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
 
   // ─── Черновик ─────────────────────────────────────────────────────────────
 
-  it('черновик: тело и превью совпадают, ключ заявки, в RD ничего не создано, S3-ключа в ответе нет', async () => {
+  it('черновик: тело файла и превью совпадают, ключ заявки файла, в RD ничего не создано, S3-ключа в ответе нет', async () => {
     const { docId, bytes, key, attId } = await h.seedSingle();
 
     const res = await h.draft(docId);
@@ -151,7 +157,16 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(run.sendBlockedReason).toBeNull();
     expect(run.sendInProgress).toBe(false);
     expect(run.draftExpired).toBe(false);
-    expect(run.promptHintChanged).toBe(false);
+    for (const f of [
+      'promptHint',
+      'promptHintChanged',
+      'requestBody',
+      'rdRequestId',
+      'lastStatus',
+      'lastXRequestId',
+    ]) {
+      expect(run, f).not.toHaveProperty(f);
+    }
     expect(run.rdHost).toBe(new URL(h.rd.origin).host);
     expect(run.files).toEqual([
       {
@@ -165,17 +180,43 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
         method: 'as_is',
       },
     ]);
-    expect(JSON.parse(run.requestBody)).toMatchObject({
-      external_request_id: run.externalRequestId,
+
+    // Заявка на файл: pending, ключ …:f0 подходит под шаблон RD, тело заморожено.
+    expect(run.ocrRequests).toHaveLength(1);
+    const ocr = run.ocrRequests[0];
+    expect(ocr).toMatchObject({
+      fileIndex: 0,
+      phase: 'pending',
+      externalRequestId: `${run.externalRequestId}:f0`,
+      rdRequestId: null,
+      rdState: null,
+      nextSendAt: null,
+      errorCode: null,
+      hasResult: false,
+    });
+    expect(isValidRdExternalId(ocr.externalRequestId)).toBe(true);
+    expect(JSON.parse(ocr.requestBody)).toEqual({
+      external_request_id: ocr.externalRequestId,
       external_project_id: 'matcheck',
       project_name: 'MatCheck',
-      document_type: 'tabular',
       file_name: 'скан.jpg',
+      display_name: 'скан.jpg',
       mime_type: 'image/jpeg',
       size_bytes: bytes.length,
       sha256: sha256(bytes),
-      include_ocr_text: true,
     });
+    // Устаревшего v2 в теле нет.
+    for (const f of ['document_type', 'prompt_hint', 'include_ocr_text', 'files']) {
+      expect(JSON.parse(ocr.requestBody)).not.toHaveProperty(f);
+    }
+    // В БД строка заявки — та же строка тела (то, что уйдёт в RD байт в байт).
+    expect((await h.ocr(run.id, 0)).request_body).toBe(ocr.requestBody);
+    expect((await h.row(run.id))?.request_body).toBe(''); // у прогона целиком тела нет
+
+    // Готовности OCR и попыток извлечения у черновика нет.
+    expect(run.ocrReady).toBe(false);
+    expect(run.extractions).toEqual([]);
+
     // Превью наружу без S3-ключей и без чего-либо секретного.
     expect(res.body).not.toContain(key);
     expect(res.body).not.toContain('s3_key');
@@ -189,36 +230,59 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(row?.files[0]).toMatchObject({ s3_key: key, derived: false, file_index: 0 });
   });
 
-  it('подсказка из «Настроек» уходит в тело; нет подсказки — нет поля; include_ocr_text — только по features', async () => {
-    const { docId } = await h.seedSingle();
-    await h.setHint('Номер договора ищи в шапке');
-    const withHint = await h.mustDraft(docId);
-    expect(JSON.parse(withHint.requestBody).prompt_hint).toBe('Номер договора ищи в шапке');
-    expect(withHint.promptHint).toBe('Номер договора ищи в шапке');
+  it('вердикт извлечения: УПД — доступно с моделью по умолчанию; ТН и >5 листов — причина; модель из настройки', async () => {
+    // УПД, один файл: доступно, модель — по умолчанию.
+    const a = await h.seedSingle();
+    const run = await h.mustDraft(a.docId);
+    expect(run.extraction).toEqual({
+      docKind: 'upd',
+      promptDocKind: 'upd',
+      available: true,
+      reason: null,
+      model: 'google/gemini-3-flash-preview',
+      pageCount: 1,
+      maxPages: 5,
+    });
 
-    await h.setHint(null);
-    await h.startFake({ features: ['execution', 'page_items'] }); // без include_ocr_text и files
-    const bare = await h.mustDraft(docId);
-    const body = JSON.parse(bare.requestBody);
-    expect(body).not.toHaveProperty('prompt_hint');
-    expect(body).not.toHaveProperty('include_ocr_text');
-    expect(bare.promptHint).toBeNull();
-  });
+    // Накладная ТН (не М-15): промта нет, OCR всё равно собирается и отправляется.
+    const w = await h.seedPhotos(2);
+    const waybill = await h.mustDraft(w.docId);
+    expect(waybill.extraction).toMatchObject({
+      docKind: 'transport_waybill',
+      promptDocKind: null,
+      available: false,
+      reason: 'no_prompt_for_kind',
+      pageCount: 2,
+    });
+    expect(waybill.canSend).toBe(true);
 
-  it('подсказку сменили после черновика — в превью остаётся прежняя, promptHintChanged: true', async () => {
-    const { docId } = await h.seedSingle();
-    await h.setHint('Подсказка 1');
-    const run = await h.mustDraft(docId);
-    expect(run.promptHintChanged).toBe(false);
+    // М-15 — накладная с parse_mode m15_vision: промт m15.
+    const m15 = await h.seedDoc('transport_waybill', 'm15_vision');
+    await h.seedAtt(m15, { filename: 'м15.jpg', bytes: fx.jpegBytes() });
+    expect((await h.mustDraft(m15)).extraction).toMatchObject({
+      docKind: 'm15',
+      promptDocKind: 'm15',
+      available: true,
+    });
 
-    await h.setHint('Подсказка 2');
-    const again = (await h.getRun(run.id)).json();
-    expect(again.promptHintChanged).toBe(true);
-    expect(JSON.parse(again.requestBody).prompt_hint).toBe('Подсказка 1');
-    expect(again.requestBody).toBe(run.requestBody);
+    // Листов больше предела: УПД — вырезка из 6 листов PDF.
+    const many = await h.seedCutSegment([1, 2, 3, 4, 5, 6], 7);
+    const six = await h.mustDraft(many.docId);
+    expect(six.extraction).toMatchObject({
+      available: false,
+      reason: 'too_many_pages',
+      pageCount: 6,
+    });
+    expect(six.canSend).toBe(true); // OCR отправить можно и без извлечения
 
-    await h.setHint(null); // подсказку сняли — тоже «изменилась»
-    expect((await h.getRun(run.id)).json().promptHintChanged).toBe(true);
+    // Модель — из настройки rd.or_model.
+    await h.sql`INSERT INTO settings (key, value) VALUES ('rd.or_model', '"vendor/model-x"'::jsonb)
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    try {
+      expect((await h.getRun(run.id)).json().extraction.model).toBe('vendor/model-x');
+    } finally {
+      await h.sql`DELETE FROM settings WHERE key = 'rd.or_model'`;
+    }
   });
 
   it('GET прогона-черновика в RD не ходит (окно опрашивает его раз в 5 с)', async () => {
@@ -229,13 +293,14 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(h.rd.log.length).toBe(before);
   });
 
-  it('xlsx — черновик с причиной: состав не собран, Отправить недоступна, /send — 409 без вызова RD', async () => {
+  it('xlsx — черновик с причиной: состав не собран, заявок файлов нет, Отправить недоступна, /send — 409 без вызова RD', async () => {
     const docId = await h.seedDoc('upd');
     await h.seedAtt(docId, { filename: 'смета.xlsx', bytes: fx.xlsxBytes() });
 
     const run = await h.mustDraft(docId);
     expect(run.files).toEqual([]);
-    expect(run.requestBody).toBe('');
+    expect(run).not.toHaveProperty('requestBody');
+    expect(run.ocrRequests).toEqual([]);
     expect(run.canSend).toBe(false);
     expect(run.sendBlockedReason).toMatch(/RD не принимает тип/);
 
@@ -246,23 +311,83 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect((await h.row(run.id))?.send_lease_until).toBeNull();
   });
 
-  it('несколько файлов без features.files — canSend: false; с features.files — files[]', async () => {
-    const { docId } = await h.seedPhotos(2);
-    await h.startFake({ features: ['execution', 'page_items'] });
-    const without = await h.mustDraft(docId);
-    expect(without.canSend).toBe(false);
-    expect(without.sendBlockedReason).toBe('RD пока принимает один файл; ждём выпуска files');
-    const refused = await h.send(without.id);
-    expect(refused.statusCode).toBe(409);
+  it('несколько файлов: заявка на каждый со своим ключом :f<i> и телом; canSend без features', async () => {
+    const { docId, bytes } = await h.seedPhotos(3);
+    const run = await h.mustDraft(docId);
+    expect(run.canSend).toBe(true);
+    expect(run.files.map((f: { fileIndex: number }) => f.fileIndex)).toEqual([0, 1, 2]);
+    expect(run.ocrRequests!.map((r: { fileIndex: number }) => r.fileIndex)).toEqual([0, 1, 2]);
+    for (let i = 0; i < 3; i += 1) {
+      const r = run.ocrRequests![i]!;
+      expect(r.externalRequestId).toBe(`matcheck:sd:${docId}:${run.id}:f${i}`);
+      expect(r.phase).toBe('pending');
+      const body = JSON.parse(r.requestBody);
+      // Один файл на заявку: свой размер и sha256, никакого files[].
+      expect(body).toMatchObject({
+        external_request_id: r.externalRequestId,
+        file_name: `лист${i + 1}.jpg`,
+        size_bytes: bytes[i]!.length,
+        sha256: sha256(bytes[i]!),
+      });
+      expect(body).not.toHaveProperty('files');
+    }
+    // Ключи в БД уникальны; ни одной заявки в RD.
+    const keys = (await h.ocrRows(run.id)).map((r) => r.external_request_id);
+    expect(new Set(keys).size).toBe(3);
     expect(h.rd.count('create')).toBe(0);
+  });
 
-    await h.startFake(); // features по умолчанию содержат files
-    const withFiles = await h.mustDraft(docId); // заменяет черновик
-    expect(withFiles.canSend).toBe(true);
-    const body = JSON.parse(withFiles.requestBody);
-    expect(body.files).toHaveLength(2);
-    expect(body).not.toHaveProperty('file_name');
-    expect(withFiles.files.map((f: { fileIndex: number }) => f.fileIndex)).toEqual([0, 1]);
+  it('лимиты RD — на каждый файл, а не на все вместе; файлов не больше 20', async () => {
+    const { docId } = await h.seedPhotos(3); // каждый файл ≈ 75 байт
+    // Все файлы вместе (≈ 225) больше лимита 100, но каждый — меньше: отправка разрешена.
+    h.rd.setCapabilities({ max_file_bytes: 100, max_pages: 1 });
+    const ok = await h.mustDraft(docId);
+    expect(ok.canSend).toBe(true);
+    expect(ok.checks.filter((c: { ok: boolean }) => !c.ok)).toEqual([]);
+
+    // Один файл больше лимита — блокировка с названием файла (другие файлы в порядке).
+    const mixed = await h.seedDoc('transport_waybill');
+    for (const [i, extra] of [0, 0, 120].entries()) {
+      await h.seedAtt(mixed, {
+        filename: `ф${i + 1}.jpg`,
+        bytes: Buffer.concat([fx.jpegBytes(), Buffer.alloc(extra, 0x41), Buffer.from(`-${i}`)]),
+        createdAt: `2026-11-01T10:0${i}:00Z`,
+      });
+    }
+    h.rd.setCapabilities({ max_file_bytes: 150, max_pages: 1 });
+    const big = await h.mustDraft(mixed);
+    expect(big.canSend).toBe(false);
+    // Вложение больше лимита RD отсекается ДО скачивания (предел чтения — меньшее из потолка
+    // окна и `max_file_bytes`): блокировка состава `attachment_too_big`, а не проверка файла.
+    expect(big.checks.find((c: { code: string }) => c.code === 'attachment_too_big')).toMatchObject(
+      {
+        ok: false,
+        severity: 'block',
+      },
+    );
+    expect(big.sendBlockedReason).toMatch(/ф3\.jpg/);
+    expect(big.sendBlockedReason).not.toMatch(/ф1\.jpg/);
+
+    // Листов в файле больше лимита (лимит 1, а в файле 2 листа).
+    h.rd.setCapabilities({ max_file_bytes: 1_000_000, max_pages: 1 });
+    const pdfDoc = await h.seedCutSegment([1, 2]); // вырезка из двух листов
+    const long = await h.mustDraft(pdfDoc.docId);
+    expect(long.checks.find((c: { code: string }) => c.code === 'file_pages')).toMatchObject({
+      ok: false,
+    });
+    expect(long.canSend).toBe(false);
+
+    // Потолок числа файлов прогона — 20.
+    h.rd.setCapabilities({ max_file_bytes: 67_108_864, max_pages: 50 });
+    const many = await h.seedPhotos(21);
+    const over = await h.mustDraft(many.docId);
+    expect(over.checks.find((c: { code: string }) => c.code === 'files_count')).toMatchObject({
+      ok: false,
+      severity: 'block',
+    });
+    expect(over.canSend).toBe(false);
+    const exactly = await h.seedPhotos(20);
+    expect((await h.mustDraft(exactly.docId)).canSend).toBe(true);
   });
 
   it('вырезка листов: байты черновика — в rd_extraction_files, в ответе метод cut', async () => {
@@ -280,6 +405,14 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(fx.pdfPageTexts(stored[0]!.bytes)).toEqual(['LIST-2', 'LIST-3']);
     const row = await h.row(run.id);
     expect(row?.files[0]).toMatchObject({ derived: true, s3_key: null });
+    // Заявка файла-вырезки: тело описывает именно вырезку (имя, размер, sha256).
+    const body = JSON.parse(run.ocrRequests![0]!.requestBody);
+    expect(body).toMatchObject({
+      file_name: 'scan (листы 2–3).pdf',
+      mime_type: 'application/pdf',
+      size_bytes: stored[0]!.bytes.length,
+      sha256: sha256(stored[0]!.bytes),
+    });
   });
 
   // ─── Один незавершённый прогон, замена, гонки ─────────────────────────────
@@ -292,6 +425,11 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(second.externalRequestId).not.toBe(first.externalRequestId);
     const rows = await h.rowsOf(docId);
     expect(rows.map((r) => r.id)).toEqual([second.id]);
+    // Заявки заменённого черновика ушли вместе с ним, у нового — свои, с другими ключами.
+    expect(await h.ocrRows(first.id)).toEqual([]);
+    const fresh = await h.ocrRows(second.id);
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]!.external_request_id).toBe(`${second.externalRequestId}:f0`);
   });
 
   it('две /draft параллельно — одна строка, вторая 409 (порядок задан занятым слотом, без гонки по времени)', async () => {
@@ -345,7 +483,7 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
 
     const rows = await h.rowsOf(docId);
     expect(rows.map((r) => r.id)).toEqual([run.id]);
-    expect(rows[0]!.request_body).toBe(run.requestBody);
+    expect((await h.ocrRows(run.id))[0]!.request_body).toBe(run.ocrRequests![0]!.requestBody);
     const bytesAfter = await h.sql<{ sha: string }[]>`
       SELECT encode(sha256(bytes), 'hex') AS sha FROM rd_extraction_requests r
       JOIN rd_extraction_files f ON f.request_id = r.id WHERE r.id = ${run.id}`;
@@ -365,15 +503,12 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect((await h.rowsOf(docId)).map((r) => r.id)).toEqual([next.id]);
   });
 
-  it('удалённый черновик с заявкой в RD — best-effort cancel', async () => {
+  it('замена черновика ничего не отменяет в RD: заявок у черновика нет', async () => {
     const { docId } = await h.seedSingle();
-    const run = await h.mustDraft(docId);
-    await h.sql`UPDATE rd_extraction_requests SET rd_request_id = 'dex_replaced'
-      WHERE id = ${run.id}`;
     await h.mustDraft(docId);
-    const cancels = h.rd.calls('cancel');
-    expect(cancels).toHaveLength(1);
-    expect(cancels[0]!.path).toMatch(/\/requests\/dex_replaced\/cancel$/);
+    await h.mustDraft(docId);
+    expect(h.rd.count('cancel')).toBe(0);
+    expect(h.rd.count('create')).toBe(0);
   });
 
   it('черновик старше 24 часов: draftExpired, /send — 409, новый черновик чужого документа его убирает', async () => {
@@ -519,21 +654,19 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
 
   // ─── Отмена черновика, каскад ─────────────────────────────────────────────
 
-  it('отмена черновика удаляет строку и байты, ответ {deleted: true}; заявка в RD — best-effort cancel', async () => {
+  it('отмена черновика удаляет строку, заявки файлов и байты, ответ {deleted: true}; в RD ничего не уходит', async () => {
     const { docId } = await h.seedCutSegment([1, 2]);
     const run = await h.mustDraft(docId);
     expect(await h.fileRows(run.id)).toHaveLength(1);
-    await h.sql`UPDATE rd_extraction_requests SET rd_request_id = 'dex_draft_cancel'
-      WHERE id = ${run.id}`;
+    expect(await h.ocrRows(run.id)).toHaveLength(1);
 
     const res = await h.cancel(run.id);
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ deleted: true });
     expect(await h.row(run.id)).toBeNull();
     expect(await h.fileRows(run.id)).toEqual([]);
-    expect(h.rd.calls('cancel').map((c) => c.path)).toEqual([
-      expect.stringMatching(/\/requests\/dex_draft_cancel\/cancel$/),
-    ]);
+    expect(await h.ocrRows(run.id)).toEqual([]);
+    expect(h.rd.count('cancel')).toBe(0);
   });
 
   it('отмена черновика при живой аренде — 409, черновик на месте', async () => {
@@ -548,15 +681,17 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     expect(h.rd.count('cancel')).toBe(0);
   });
 
-  it('удаление документа удаляет прогоны и строки rd_extraction_files', async () => {
+  it('удаление документа удаляет прогоны, заявки файлов и строки rd_extraction_files', async () => {
     const { docId } = await h.seedCutSegment([1, 2]);
     const run = await h.mustDraft(docId);
     expect(await h.fileRows(run.id)).toHaveLength(1);
+    expect(await h.ocrRows(run.id)).toHaveLength(1);
 
     await h.sql`DELETE FROM source_documents WHERE id = ${docId}`;
     expect(await h.rowsOf(docId)).toEqual([]);
     expect(await h.row(run.id)).toBeNull();
     expect(await h.fileRows(run.id)).toEqual([]);
+    expect(await h.ocrRows(run.id)).toEqual([]);
   });
 
   it('один незавершённый прогон на документ — индекс не даёт вставить второй', async () => {
@@ -569,11 +704,11 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
     ).rejects.toThrow(/rd_extraction_requests_open_doc_uq/);
   });
 
-  it('сумма вложений больше лимита RD — черновик с причиной без чтения из S3', async () => {
+  it('вложение больше предела чтения — черновик с причиной без чтения из S3', async () => {
     const docId = await h.seedDoc('upd');
     await h.seedAtt(docId, { filename: 'huge.pdf', size: 70 * 1024 * 1024 });
     const run = await h.mustDraft(docId);
     expect(run.canSend).toBe(false);
-    expect(run.sendBlockedReason).toMatch(/больше лимита RD/);
+    expect(run.sendBlockedReason).toMatch(/больше предела чтения/);
   });
 });

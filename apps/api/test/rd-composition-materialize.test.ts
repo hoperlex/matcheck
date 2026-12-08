@@ -29,8 +29,12 @@ vi.mock('../src/domain/rd/pdf-cut.js', async (importOriginal) => {
   };
 });
 
-const { materializeComposition, RD_CUT_MAX_BYTES } =
-  await import('../src/domain/rd/materialize.js');
+const {
+  materializeComposition,
+  RD_ATTACHMENT_READ_MAX_BYTES,
+  RD_CUT_MAX_BYTES,
+  RD_CUTS_RETAINED_MAX_BYTES,
+} = await import('../src/domain/rd/materialize.js');
 const { cutPdfPages, pdfPageCount, PdfToolError, RdAbortedError } =
   await import('../src/domain/rd/pdf-cut.js');
 const fx = await import('./fixtures/rd/files.js');
@@ -107,7 +111,7 @@ describe('materializeComposition', () => {
     put('a.pdf', pdf);
 
     const res = await materializeComposition([composed({ s3Key: 'a.pdf' })], {
-      maxTotalBytes: LIMIT,
+      maxFileBytes: LIMIT,
     });
 
     expect(res.blockers).toEqual([]);
@@ -131,7 +135,7 @@ describe('materializeComposition', () => {
 
     const res = await materializeComposition(
       [composed({ s3Key: 'a.pdf', method: 'cut', pages: [2, 3], name: 'x (листы 2–3).pdf' })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.blockers).toEqual([]);
@@ -154,7 +158,7 @@ describe('materializeComposition', () => {
 
     const res = await materializeComposition(
       [composed({ s3Key: 'a.pdf', method: 'cut', pages: [1, 2, 3], name: 'doc (листы 1–3).pdf' })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.blockers).toEqual([]);
@@ -172,7 +176,7 @@ describe('materializeComposition', () => {
     put('a.pdf', fx.pdfWithMarkers(2));
     const res = await materializeComposition(
       [composed({ s3Key: 'a.pdf', method: 'cut', pages: [2, 1] })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
     expect(res.files[0]!.method).toBe('cut');
     expect(fx.pdfPageTexts(res.files[0]!.bytes!)).toEqual(['LIST-2', 'LIST-1']);
@@ -194,7 +198,7 @@ describe('materializeComposition', () => {
           pages: [1],
         }),
       ],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.blockers).toEqual([]);
@@ -215,7 +219,7 @@ describe('materializeComposition', () => {
         composed({ s3Key: 'p.bin', fileIndex: 0, attachmentName: 'photo.jpg', pages: [1] }),
         composed({ s3Key: 't.tif', fileIndex: 1, attachmentName: 'scan.tif', pages: [] }),
       ],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.blockers).toEqual([]);
@@ -234,7 +238,7 @@ describe('materializeComposition', () => {
         composed({ s3Key: 'i.heic', fileIndex: 1, attachmentName: 'IMG_1.heic' }),
         composed({ s3Key: 'ok.pdf', fileIndex: 2 }),
       ],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.blockers).toHaveLength(2);
@@ -246,30 +250,81 @@ describe('materializeComposition', () => {
     expect(res.files.map((f) => f.fileIndex)).toEqual([2]);
   });
 
-  it('сумма размеров больше лимита — блокировка без единого чтения из S3', async () => {
+  it('предел чтения вложения — 64 МиБ: константа фиксирована, не зависит от лимита RD', () => {
+    expect(RD_ATTACHMENT_READ_MAX_BYTES).toBe(64 * MB);
+    expect(RD_CUTS_RETAINED_MAX_BYTES).toBe(128 * MB);
+  });
+
+  it('одно вложение больше предела — attachment_too_big по размеру из БД, без чтения из S3', async () => {
     put('a.pdf', fx.pdfWithMarkers(1));
-    put('b.pdf', fx.pdfWithMarkers(1));
 
     const res = await materializeComposition(
-      [
-        composed({ s3Key: 'a.pdf', fileIndex: 0, sizeBytes: 40 * MB }),
-        composed({ s3Key: 'b.pdf', fileIndex: 1, sizeBytes: 30 * MB }),
-      ],
-      { maxTotalBytes: 64 * MB },
+      [composed({ s3Key: 'a.pdf', sizeBytes: 65 * MB, attachmentName: 'скан.pdf' })],
+      { maxFileBytes: 1024 * MB }, // лимит RD выше — работает потолок окна 64 МиБ
     );
 
     expect(res.files).toEqual([]);
-    expect(res.blockers).toHaveLength(1);
-    expect(res.blockers[0]!.code).toBe('total_too_big');
-    expect(res.blockers[0]!.message).toMatch(/70,0 МБ.*64,0 МБ/);
+    expect(res.blockers.map((b) => b.code)).toEqual(['attachment_too_big']);
+    expect(res.blockers[0]!.message).toMatch(/«скан\.pdf».*65,0 МБ.*64,0 МБ/);
     expect(s3.getObject).not.toHaveBeenCalled();
+  });
+
+  it('предел чтения — меньшее из потолка окна и max_file_bytes RD: 11 МБ при лимите RD 10 МБ — блокировка, ровно 10 МБ — проходит', async () => {
+    put('a.pdf', fx.pdfWithMarkers(1));
+    put('b.pdf', fx.pdfWithMarkers(1));
+
+    const over = await materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: 11 * MB })], {
+      maxFileBytes: 10 * MB,
+    });
+    expect(over.blockers.map((b) => b.code)).toEqual(['attachment_too_big']);
+    expect(s3.getObject).not.toHaveBeenCalled();
+
+    const exact = await materializeComposition([composed({ s3Key: 'b.pdf', sizeBytes: 10 * MB })], {
+      maxFileBytes: 10 * MB,
+    });
+    expect(exact.blockers).toEqual([]);
+    expect(exact.files).toHaveLength(1);
+  });
+
+  it('сумма вложений не ограничивается: 20 файлов по ~9 МБ проходят (в RD v1 заявка — на каждый файл)', async () => {
+    const composedFiles: RdComposedFile[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      put(`f${i}.pdf`, fx.pdfWithMarkers(1));
+      // Размер по БД ~9 МБ (сумма 180 МБ); байты в S3 настоящие и маленькие — читаются по одному.
+      composedFiles.push(
+        composed({ s3Key: `f${i}.pdf`, fileIndex: i, sizeBytes: 9 * MB + i, name: `f${i}.pdf` }),
+      );
+    }
+
+    const res = await materializeComposition(composedFiles, { maxFileBytes: LIMIT });
+
+    expect(res.blockers).toEqual([]);
+    expect(res.files).toHaveLength(20);
+    expect(s3.getObject).toHaveBeenCalledTimes(20);
+  });
+
+  it('сумма вырезок, удерживаемых в памяти, не больше 128 МиБ: девятая вырезка по 16 МиБ — cuts_too_big', async () => {
+    const composedFiles: RdComposedFile[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      put(`c${i}.pdf`, fx.pdfWithMarkers(3));
+      composedFiles.push(
+        composed({ s3Key: `c${i}.pdf`, fileIndex: i, method: 'cut', pages: [1, 2] }),
+      );
+    }
+    cutSwitch.forced = Buffer.alloc(RD_CUT_MAX_BYTES, 1); // каждая вырезка ровно 16 МиБ — под потолком одной
+
+    const res = await materializeComposition(composedFiles, { maxFileBytes: LIMIT });
+
+    expect(res.blockers.map((b) => b.code)).toEqual(['cuts_too_big']);
+    expect(res.blockers[0]!.message).toMatch(/144,0 МБ.*128,0 МБ/);
+    expect(res.files).toHaveLength(8); // 8 × 16 МиБ = 128 МиБ — ровно предел, проходит
   });
 
   it('размер вложения в БД неизвестен — блокировка без чтения из S3', async () => {
     put('a.pdf', fx.pdfWithMarkers(1));
 
     const res = await materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: null })], {
-      maxTotalBytes: LIMIT,
+      maxFileBytes: LIMIT,
     });
 
     expect(res.files).toEqual([]);
@@ -278,7 +333,7 @@ describe('materializeComposition', () => {
     expect(s3.getObject).not.toHaveBeenCalled();
   });
 
-  it('предпроверка суммы — по уникальным вложениям: один PDF в двух файлах считается один раз', async () => {
+  it('один PDF в двух файлах читается один раз (кэш последнего вложения) и размер не суммируется', async () => {
     put('a.pdf', fx.pdfWithMarkers(4));
 
     const res = await materializeComposition(
@@ -286,7 +341,7 @@ describe('materializeComposition', () => {
         composed({ s3Key: 'a.pdf', fileIndex: 0, sizeBytes: 40 * MB, method: 'cut', pages: [1] }),
         composed({ s3Key: 'a.pdf', fileIndex: 1, sizeBytes: 40 * MB, method: 'cut', pages: [3] }),
       ],
-      { maxTotalBytes: 64 * MB },
+      { maxFileBytes: 64 * MB },
     );
 
     expect(res.blockers).toEqual([]);
@@ -308,7 +363,7 @@ describe('materializeComposition', () => {
           pages: [2],
         }),
       ],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.files).toEqual([]);
@@ -322,7 +377,7 @@ describe('materializeComposition', () => {
 
     const res = await materializeComposition(
       [composed({ s3Key: 'a.pdf', method: 'cut', pages: [1, 2] })],
-      { maxTotalBytes: 1024 * MB },
+      { maxFileBytes: 1024 * MB },
     );
 
     expect(res.files).toEqual([]);
@@ -334,7 +389,7 @@ describe('materializeComposition', () => {
     const before = leftovers();
 
     const res = await materializeComposition([composed({ s3Key: 'a.pdf' })], {
-      maxTotalBytes: LIMIT,
+      maxFileBytes: LIMIT,
     });
 
     expect(res.files).toEqual([]);
@@ -350,7 +405,7 @@ describe('materializeComposition', () => {
         composed({ s3Key: 'нет.pdf', fileIndex: 0, attachmentName: 'пропал.pdf', sizeBytes: 10 }),
         composed({ s3Key: 'ok.pdf', fileIndex: 1 }),
       ],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.blockers.map((b) => b.code)).toEqual(['attachment_missing']);
@@ -365,7 +420,7 @@ describe('materializeComposition', () => {
     );
     const byStatus = await materializeComposition(
       [composed({ s3Key: 'a.pdf', attachmentName: 'a.pdf', sizeBytes: 10 })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
     expect(byStatus.blockers.map((b) => b.code)).toEqual(['attachment_missing']);
 
@@ -374,7 +429,7 @@ describe('materializeComposition', () => {
     );
     const byStatusCode = await materializeComposition(
       [composed({ s3Key: 'a.pdf', attachmentName: 'a.pdf', sizeBytes: 10 })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
     expect(byStatusCode.blockers.map((b) => b.code)).toEqual(['attachment_missing']);
 
@@ -382,7 +437,7 @@ describe('materializeComposition', () => {
     s3.getObject.mockRejectedValueOnce(new Error('S3 GET k failed: HTTP 404 NoSuchKey'));
     const byText = await materializeComposition(
       [composed({ s3Key: 'a.pdf', attachmentName: 'a.pdf', sizeBytes: 10 })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
     expect(byText.blockers.map((b) => b.code)).toEqual(['attachment_missing']);
 
@@ -392,7 +447,7 @@ describe('materializeComposition', () => {
     );
     await expect(
       materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: 10 })], {
-        maxTotalBytes: LIMIT,
+        maxFileBytes: LIMIT,
       }),
     ).rejects.toThrow(/HTTP 404/);
 
@@ -400,7 +455,7 @@ describe('materializeComposition', () => {
     s3.getObject.mockRejectedValueOnce(Object.assign(new Error('сбой'), { status: 503 }));
     await expect(
       materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: 10 })], {
-        maxTotalBytes: LIMIT,
+        maxFileBytes: LIMIT,
       }),
     ).rejects.toThrow(/сбой/);
   });
@@ -409,7 +464,7 @@ describe('materializeComposition', () => {
     s3.getObject.mockRejectedValueOnce(new Error('S3 GET k failed: HTTP 500 boom'));
     await expect(
       materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: 10 })], {
-        maxTotalBytes: LIMIT,
+        maxFileBytes: LIMIT,
       }),
     ).rejects.toThrow(/HTTP 500/);
   });
@@ -419,7 +474,7 @@ describe('materializeComposition', () => {
 
     const res = await materializeComposition(
       [composed({ s3Key: 'a.pdf', attachmentName: 'акт.pdf' })],
-      { maxTotalBytes: LIMIT },
+      { maxFileBytes: LIMIT },
     );
 
     expect(res.files).toEqual([]);
@@ -439,7 +494,7 @@ describe('materializeComposition', () => {
 
       await expect(
         materializeComposition([composed({ s3Key: 'a.pdf' })], {
-          maxTotalBytes: LIMIT,
+          maxFileBytes: LIMIT,
           signal: ctl.signal,
         }),
       ).rejects.toBeInstanceOf(RdAbortedError);
@@ -451,7 +506,7 @@ describe('materializeComposition', () => {
       const ctl = new AbortController();
 
       await materializeComposition([composed({ s3Key: 'a.pdf' })], {
-        maxTotalBytes: LIMIT,
+        maxFileBytes: LIMIT,
         signal: ctl.signal,
       });
 
@@ -466,7 +521,7 @@ describe('materializeComposition', () => {
 
       await expect(
         materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: 10 })], {
-          maxTotalBytes: LIMIT,
+          maxFileBytes: LIMIT,
           signal: ctl.signal,
         }),
       ).rejects.toThrow(/Сборка превью прервана/);
@@ -491,7 +546,7 @@ describe('materializeComposition', () => {
 
         await expect(
           materializeComposition([composed({ s3Key: 'a.pdf', sizeBytes: 10 })], {
-            maxTotalBytes: LIMIT,
+            maxFileBytes: LIMIT,
             signal: ctl.signal,
           }),
         ).rejects.toBeInstanceOf(RdAbortedError);
@@ -519,7 +574,7 @@ describe('materializeComposition', () => {
           [1, 2, 3, 4, 5, 6].map((p) =>
             composed({ s3Key: 'a.pdf', fileIndex: p - 1, method: 'cut', pages: [p, p + 1] }),
           ),
-          { maxTotalBytes: LIMIT, signal: ctl.signal },
+          { maxFileBytes: LIMIT, signal: ctl.signal },
         ),
       ).rejects.toBeInstanceOf(RdAbortedError);
 

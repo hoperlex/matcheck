@@ -1986,6 +1986,106 @@ export const rdExtractionFiles = pgTable(
   (t) => [primaryKey({ columns: [t.requestId, t.fileIndex] })],
 );
 
+// ─── Окно RD по контракту OCR v1 (0168) ────────────────────────────────────
+
+/**
+ * Заявка OCR на каждый файл прогона (RD v1 принимает ровно один файл на заявку).
+ * Строки создаёт отправка прогона; уникальны по (run_id, file_index) и по
+ * external_request_id (matcheck:sd:<документ>:<прогон>:f<i>). Ответ RD с адресом
+ * загрузки не хранится.
+ */
+export const rdOcrRequests = pgTable(
+  'rd_ocr_requests',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    runId: uuid('run_id')
+      .notNull()
+      .references(() => rdExtractionRequests.id, { onDelete: 'cascade' }),
+    fileIndex: integer('file_index').notNull(),
+    externalRequestId: text('external_request_id').notNull(),
+    /** Замороженное тело POST файла — уходит в RD байт в байт, без секретов. */
+    requestBody: text('request_body').notNull(),
+    /** pending — не отправлен; submitted — заявка в RD; finished — результат получен или файл закрыт. */
+    phase: text('phase').$type<'pending' | 'submitted' | 'finished'>().notNull().default('pending'),
+    /** Аренда отправки файла: пока в будущем, файл занят. */
+    sendLeaseUntil: timestamp('send_lease_until', { withTimezone: true }),
+    /** Пауза после 429 client_backlog_full / rate_limited (Retry-After): раньше не досылаем. */
+    nextSendAt: timestamp('next_send_at', { withTimezone: true }),
+    rdRequestId: text('rd_request_id'),
+    /** Состояние RD строкой как пришло — без своего enum: незнакомое значение не прячем. */
+    rdState: text('rd_state'),
+    /** Сырое тело последнего статуса RD. */
+    lastStatus: jsonb('last_status').$type<unknown>(),
+    nextPollAt: timestamp('next_poll_at', { withTimezone: true }),
+    lastXRequestId: text('last_x_request_id'),
+    /** Тело результата OCR файла текстом как пришло (с ПДн, как llm_calls.response_raw). */
+    resultRaw: text('result_raw'),
+    resultEtag: text('result_etag'),
+    /** Подряд неудачных попыток забрать готовый результат (потолок — в коде). */
+    resultFetchAttempts: integer('result_fetch_attempts').notNull().default(0),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    cancelRequestedAt: timestamp('cancel_requested_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('rd_ocr_requests_external_request_id_uq').on(t.externalRequestId),
+    unique('rd_ocr_requests_run_file_uq').on(t.runId, t.fileIndex),
+    check('rd_ocr_requests_phase_check', sql`${t.phase} IN ('pending', 'submitted', 'finished')`),
+  ],
+);
+
+/**
+ * Попытка извлечения полей документа вызовом OpenRouter (строка на попытку).
+ * Не более одной незавершённой попытки на прогон — частичный уникальный индекс;
+ * захват — условной вставкой с арендой lease_until. result_json — ответ модели
+ * как есть (форма UpdPdfParsed), без правок. Картинки листов в БД не пишутся:
+ * pages — только метка (какие листы ушли, размеры, ступень сжатия).
+ */
+export const rdOrExtractions = pgTable(
+  'rd_or_extractions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    runId: uuid('run_id')
+      .notNull()
+      .references(() => rdExtractionRequests.id, { onDelete: 'cascade' }),
+    attemptNo: integer('attempt_no').notNull(),
+    /** running — вызов идёт (аренда lease_until); finished — итог записан (result_json или error_code). */
+    phase: text('phase').$type<'running' | 'finished'>().notNull(),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    model: text('model'),
+    promptId: uuid('prompt_id').references(() => prompts.id, { onDelete: 'set null' }),
+    /** upd | m15 — какой промт из `prompts` взят. */
+    promptDocKind: text('prompt_doc_kind'),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    latencyMs: integer('latency_ms'),
+    promptTokens: integer('prompt_tokens'),
+    completionTokens: integer('completion_tokens'),
+    reasoningTokens: integer('reasoning_tokens'),
+    /** usage.cost OpenRouter, USD; numeric приходит строкой (в DTO — числом). */
+    costUsd: numeric('cost_usd'),
+    finishReason: text('finish_reason'),
+    llmCallId: uuid('llm_call_id').references(() => llmCalls.id, { onDelete: 'set null' }),
+    resultJson: jsonb('result_json').$type<unknown>(),
+    errorCode: text('error_code'),
+    errorMessage: text('error_message'),
+    /** Какие листы ушли в модель: размеры, DPI, ступень сжатия — без картинок. */
+    pages: jsonb('pages').$type<unknown>(),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('rd_or_extractions_run_attempt_uq').on(t.runId, t.attemptNo),
+    check('rd_or_extractions_phase_check', sql`${t.phase} IN ('running', 'finished')`),
+    uniqueIndex('rd_or_extractions_open_run_uq')
+      .on(t.runId)
+      .where(sql`${t.phase} <> 'finished'`),
+  ],
+);
+
 /**
  * Справочник категорий сортировки — два уровня (parent_id NULL — категория,
  * иначе подкатегория). Глубину и родителя проверяет код под advisory-замком

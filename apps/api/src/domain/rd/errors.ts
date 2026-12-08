@@ -41,10 +41,25 @@ export const RD_LOCAL_CODES = {
   aborted: 'aborted',
   /** Токен или адрес потеряны (например, конфиг скопирован spread'ом). */
   configInvalid: 'config_invalid',
+  /** Результат RD другой версии схемы: разобрать нечем (`parseOcrResult`). */
+  schemaUnsupported: 'result_schema_unsupported',
 } as const;
 
-/** `409` — результат ещё не готов: не ошибка заявки, опрос продолжается. */
+/** `409` у `/result` — запрос ещё не терминален: не ошибка заявки, опрос продолжается. */
 export const RD_CODE_RESULT_NOT_READY = 'result_not_ready';
+/**
+ * `409` у `/result` — запрос терминален, а распознавания не было (отказ приёма, отмена
+ * до запуска, `expired`): результата не будет, повтор ничего не изменит.
+ */
+export const RD_CODE_RESULT_UNAVAILABLE = 'result_unavailable';
+
+/**
+ * Предел ожидания ЗАЯВКИ ФАЙЛА от её отправки (`submitted_at`), минуты. У RD OCR v1 нет
+ * срока обработки (раньше он был двухчасовой, отсюда прежние 150 минут), поэтому порог —
+ * наш: 6 ч, пока RD не назовёт свой. Прогон закрывает «брошенную» заявку локально и
+ * пытается отменить её в RD. Использует Э2б (`runs*.ts`); здесь только значение.
+ */
+export const RD_OCR_ABANDON_AFTER_MINUTES = 360;
 
 export const RD_MESSAGE_MAX = 300;
 
@@ -169,6 +184,168 @@ Object.defineProperty(RdError.prototype, 'name', { value: 'RdError' });
 
 export function isRdError(value: unknown): value is RdError {
   return value instanceof RdError;
+}
+
+// ---------------------------------------------------------------- коды отказа RD OCR v1
+
+/**
+ * Поможет ли повтор для терминального отказа заявки (контракт OCR v1, §6):
+ * - `no` — нет: файл или документ не годятся, повторная постановка вернёт то же;
+ * - `new_key` — перепоставить под новым ключом (`<id>:r2`, `:r3`…): сбой был у RD или
+ *   байты не дошли целыми;
+ * - `new_key_later` — то же, но не сразу: RD сейчас не смог распознать.
+ */
+export type RdFailureRetry = 'no' | 'new_key' | 'new_key_later';
+
+export type RdFailureInfo = {
+  retry: RdFailureRetry;
+  /** Коротко по-русски, для `error_message` прогона. Без данных документа. */
+  text: string;
+};
+
+/**
+ * `error.code` терминального запроса (`failed`, а также `expired` — `upload_expired`),
+ * таблица §6 контракта один в один.
+ */
+export const RD_OCR_FAILURE_CODES = {
+  too_many_pages: { retry: 'no', text: 'в файле больше страниц, чем принимает RD' },
+  pdf_encrypted: { retry: 'no', text: 'PDF защищён паролем' },
+  empty_document: { retry: 'no', text: 'в документе нет страниц' },
+  corrupt_file: { retry: 'no', text: 'файл повреждён' },
+  image_too_large: { retry: 'no', text: 'изображение больше допустимого числа пикселей' },
+  image_too_small: { retry: 'no', text: 'сторона изображения меньше допустимой' },
+  content_mismatch: { retry: 'new_key', text: 'загруженные байты не совпали с заявленными' },
+  unsupported_content: { retry: 'no', text: 'формат файла RD не поддерживает' },
+  source_missing: { retry: 'new_key', text: 'файл пропал в RD до обработки' },
+  intake_failed: { retry: 'new_key', text: 'приём файла не удался (сбой RD)' },
+  // «Обычно нет»: страницы не отрисовались, у того же файла повторится то же.
+  document_render_failed: { retry: 'no', text: 'RD не смог отрисовать страницы' },
+  no_recognizable_pages: { retry: 'no', text: 'распознавать нечего' },
+  recognition_failed: { retry: 'new_key_later', text: 'RD не распознал ни одной страницы' },
+  job_canceled: { retry: 'new_key', text: 'распознавание отменено в RD оператором' },
+  job_missing: { retry: 'new_key', text: 'запуск распознавания удалён в RD до завершения' },
+  upload_expired: { retry: 'new_key', text: 'загрузка не подтверждена за отведённый срок' },
+} as const satisfies Record<string, RdFailureInfo>;
+
+export type RdFailureCode = keyof typeof RD_OCR_FAILURE_CODES;
+
+export type RdFailureClass =
+  | ({ known: true; code: RdFailureCode } & RdFailureInfo)
+  | { known: false; code: string | null; retry: 'unknown'; text: string };
+
+/** Классификация `error.code` терминальной заявки; незнакомый код — `retry: 'unknown'`. */
+export function classifyRdFailureCode(code: string | null | undefined): RdFailureClass {
+  if (code && Object.prototype.hasOwnProperty.call(RD_OCR_FAILURE_CODES, code)) {
+    const key = code as RdFailureCode;
+    return { known: true, code: key, ...RD_OCR_FAILURE_CODES[key] };
+  }
+  return {
+    known: false,
+    code: code ?? null,
+    retry: 'unknown',
+    text: 'RD закрыл заявку с неизвестным кодом',
+  };
+}
+
+// ---------------------------------------------------------------- отказы вызовов RD
+
+/**
+ * Что значит отказ вызова клиента (таблицы `POST /requests`, `complete`, `result` контракта
+ * OCR v1 и транспорт). Решать по `kind`, а не по тексту.
+ * - `backlog` — `429` (`client_backlog_full`, `rate_limited`): RD занят, ждать `retryAfterSec`
+ *   и повторить ТЕМ ЖЕ запросом; попытку не тратить;
+ * - `unavailable` — сеть, таймаут, `5xx`, в том числе `503 storage_unavailable` /
+ *   `database_unavailable`, и `etag_mismatch`: временный сбой, повтор позже;
+ * - `disabled` — `404 document_ocr_disabled` / `recognition_mode_disabled`: контур или режим
+ *   выключены в RD; отложить заявку тем же телом, попыток не тратить;
+ * - `access` — `401` / `403` (токен, права `dococr:*`, внешний проект): настройка на стороне RD;
+ * - `rejected` — RD отверг тело или файл (`409 request_conflict`, `413 file_too_large`, `422
+ *   invalid_request` / `unsupported_media_type` / `recognition_mode_not_allowed` /
+ *   `content_mismatch` / `unsupported_content`): тем же телом повтор даст то же;
+ * - `upload_pending` — `complete` до того, как объект появился (`409 upload_missing`): повторить
+ *   `complete` через несколько секунд;
+ * - `reupload` — `complete`: пустой или не того размера объект (`422 upload_empty` /
+ *   `size_mismatch`): перезалить байты (свежая ссылка — повторный `POST`) и снова `complete`;
+ * - `not_found` — `404 request_not_found`: заявки нет или она не наша;
+ * - `invalid_state` — `409 invalid_state`: запрос уже `canceled` или `expired`;
+ * - `result_not_ready` — `409` у `/result`: запрос ещё не терминален, опрос продолжается;
+ * - `result_unavailable` — `409` у `/result`: терминален, распознавания не было, результата
+ *   не будет;
+ * - `local` — наши коды (`aborted`, `config_invalid`, `bad_response`, `response_too_large`,
+ *   `request_invalid`, редирект): к RD повтор не относится;
+ * - `unknown` — остальное: повтор по `err.transient`.
+ */
+export type RdCallErrorKind =
+  | 'backlog'
+  | 'unavailable'
+  | 'disabled'
+  | 'access'
+  | 'rejected'
+  | 'upload_pending'
+  | 'reupload'
+  | 'not_found'
+  | 'invalid_state'
+  | 'result_not_ready'
+  | 'result_unavailable'
+  | 'local'
+  | 'unknown';
+
+export type RdCallErrorClass = {
+  kind: RdCallErrorKind;
+  /**
+   * Тот же вызов, повторённый позже (после `retryAfterSec` или обычной паузы), может
+   * пройти. `false` — повтор тем же запросом бессмыслен (нужны правка, перезаливка или
+   * новый ключ).
+   */
+  retrySame: boolean;
+};
+
+const LOCAL_CALL_CODES: ReadonlySet<string> = new Set([
+  RD_LOCAL_CODES.aborted,
+  RD_LOCAL_CODES.configInvalid,
+  RD_LOCAL_CODES.badResponse,
+  RD_LOCAL_CODES.tooLarge,
+  RD_LOCAL_CODES.requestInvalid,
+  RD_LOCAL_CODES.redirect,
+  RD_LOCAL_CODES.schemaUnsupported,
+]);
+
+export function classifyRdError(err: RdError): RdCallErrorClass {
+  const { httpStatus: status, code } = err;
+  if (LOCAL_CALL_CODES.has(code)) return { kind: 'local', retrySame: false };
+  if (status === 429) return { kind: 'backlog', retrySame: true };
+  if (
+    code === RD_LOCAL_CODES.network ||
+    code === RD_LOCAL_CODES.timeout ||
+    code === RD_LOCAL_CODES.etagMismatch ||
+    (status !== null && status >= 500)
+  ) {
+    return { kind: 'unavailable', retrySame: true };
+  }
+  if (status === 401 || status === 403) return { kind: 'access', retrySame: false };
+  if (code === 'document_ocr_disabled' || code === 'recognition_mode_disabled') {
+    return { kind: 'disabled', retrySame: true };
+  }
+  if (code === RD_CODE_RESULT_NOT_READY) return { kind: 'result_not_ready', retrySame: true };
+  if (code === RD_CODE_RESULT_UNAVAILABLE) return { kind: 'result_unavailable', retrySame: false };
+  if (code === 'request_not_found') return { kind: 'not_found', retrySame: false };
+  if (code === 'invalid_state') return { kind: 'invalid_state', retrySame: false };
+  if (code === 'upload_missing') return { kind: 'upload_pending', retrySame: true };
+  if (code === 'upload_empty' || code === 'size_mismatch') {
+    return { kind: 'reupload', retrySame: false };
+  }
+  if (
+    code === 'request_conflict' ||
+    code === 'file_too_large' ||
+    code === 'invalid_request' ||
+    code === 'unsupported_media_type' ||
+    code === 'recognition_mode_not_allowed' ||
+    code === 'content_mismatch' ||
+    code === 'unsupported_content'
+  ) {
+    return { kind: 'rejected', retrySame: false };
+  }
+  return { kind: 'unknown', retrySame: err.transient };
 }
 
 const NETWORK_TEXT: Record<string, string> = {

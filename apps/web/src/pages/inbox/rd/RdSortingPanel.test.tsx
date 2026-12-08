@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
- * Панель «На сортировку»: превью запроса из выбранных строк и действующих
- * листьев справочника, «Отправить» → 501 «Сортировщик не подключён», «Назад».
- * Подмена — `services/api`: сервер в тестах не нужен.
+ * Панель «На сортировку»: превью запроса из выбранных позиций результата OpenRouter
+ * (наименование и единица) и действующих листьев справочника, «Отправить» → 501
+ * «Сортировщик не подключён», «Назад». Подмена — `services/api`: сервер в тестах не нужен.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -13,8 +13,8 @@ import {
   type AppSettings,
   type SortCategory,
 } from '@matcheck/contracts';
-import type { RdSelectedRow } from './rdResultParse';
-import { RESULT_V2, doneRun } from './rdTestFixtures';
+import { itemsToSelectedRows, parseDocumentResult, type RdSelectedRow } from './rdResultParse';
+import { DOC_RESULT, attempt, doneRun, resultResponse } from './rdTestFixtures';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -40,7 +40,8 @@ const { ApiError } = await import('../../../services/api');
 const SETTINGS: AppSettings = {
   updParseMode: 'llm',
   externalService: 'openrouter',
-  rdPromptHint: null,
+  rdOrModel: null,
+  rdOrModelDefault: 'google/gemini-3-flash-preview',
 };
 
 let n = 0;
@@ -72,22 +73,12 @@ const WOOD = category({ code: 'wood', name: 'Древесина', sortOrder: 5 }
 const DISABLED = category({ code: 'old', name: 'Старая', isActive: false, sortOrder: 9 });
 const CATALOGUE = [METAL, REBAR, WOOD, DISABLED];
 
-const ROWS: RdSelectedRow[] = [
-  {
-    tableIndex: 0,
-    rowIndex: 1,
-    table: { name: null, pageIndex: 0 },
-    columns: ['№', 'Наименование', 'Наименование', ''],
-    row: ['2', 'Песок', 'Мешок', '', 'лишняя ячейка'],
-  },
-  {
-    tableIndex: 1,
-    rowIndex: 0,
-    table: { name: 'Итого', pageIndex: 1 },
-    columns: ['Всего'],
-    row: ['100'],
-  },
-];
+/** Две позиции из ответа модели: наименование и единица, номера строк — как в ответе. */
+const ROWS: RdSelectedRow[] = itemsToSelectedRows(
+  parseDocumentResult(DOC_RESULT)!.items!,
+  [0, 1],
+  1,
+);
 
 interface World {
   settings: AppSettings | Error;
@@ -130,11 +121,11 @@ function renderPanel(rows: RdSelectedRow[] = ROWS, onBack: () => void = () => {}
 const send = () => screen.getByRole('button', { name: 'Отправить' }) as HTMLButtonElement;
 
 describe('панель «На сортировку» — превью', () => {
-  it('сервис из настроек, категории — действующие листья деревом, строки — таблицей', async () => {
+  it('сервис из настроек, категории — действующие листья деревом, строки — позиции OpenRouter', async () => {
     renderPanel();
 
     expect(await screen.findByText('OpenRouter')).toBeTruthy();
-    expect(screen.getByText('Выбрано строк: 2.')).toBeTruthy();
+    expect(screen.getByText('Выбрано позиций: 2.')).toBeTruthy();
 
     // категории — из тела запроса: подкатегория под своей категорией (код, название, описание из `parent`);
     // родитель с активной подкатегорией отдельным листом не идёт, выключенная категория — тоже
@@ -149,21 +140,22 @@ describe('панель «На сортировку» — превью', () => {
     expect(screen.queryByText('old')).toBeNull();
     expect(screen.getByText('Категории (2)')).toBeTruthy();
 
-    // строки: таблица, лист, ячейки по порядку (пустая шапка и лишняя ячейка — «(без шапки) №k»)
+    // позиции: откуда (попытка), номер позиции, ячейки «Наименование» и «Единица» как вернула модель
     const body = document.querySelector('.ant-table-tbody') as HTMLElement;
-    const trs = body.querySelectorAll('tr');
+    // `scroll.x` кладёт в tbody скрытую строку замера колонок — считаем только строки данных
+    const trs = body.querySelectorAll('tr.ant-table-row');
     expect(trs).toHaveLength(2);
-    expect(within(trs[0]! as HTMLElement).getByText('Таблица 1: без названия')).toBeTruthy();
-    expect(within(trs[0]! as HTMLElement).getByText('строка 2')).toBeTruthy();
-    expect(trs[0]!.textContent).toContain('Песок');
-    expect(trs[0]!.textContent).toContain('(без шапки) №4: —');
-    expect(trs[0]!.textContent).toContain('(без шапки) №5: лишняя ячейка');
-    expect(within(trs[1]! as HTMLElement).getByText('Таблица 2: Итого')).toBeTruthy();
+    expect(within(trs[0]! as HTMLElement).getByText('Позиции документа, попытка 1')).toBeTruthy();
+    expect(within(trs[0]! as HTMLElement).getByText('позиция 1')).toBeTruthy();
+    expect(trs[0]!.textContent).toContain('Наименование: Цемент М500');
+    expect(trs[0]!.textContent).toContain('Единица: меш');
+    expect(within(trs[1]! as HTMLElement).getByText('позиция 2')).toBeTruthy();
+    expect(trs[1]!.textContent).toContain('Наименование: Песок');
+    expect(trs[1]!.textContent).toContain('Единица: шт');
     const head = Array.from(document.querySelectorAll('.ant-table-thead th')).map(
       (th) => th.textContent,
     );
-    expect(head).toEqual(['Таблица', 'Лист', 'Ячейки']);
-    expect(trs[1]!.textContent).toContain('Всего: 100');
+    expect(head).toEqual(['Откуда', 'Ячейки']);
 
     await waitFor(() => expect(send().disabled).toBe(false));
   });
@@ -197,7 +189,7 @@ describe('панель «На сортировку» — превью', () => {
     expect(await screen.findByText('Не удалось загрузить справочник категорий')).toBeTruthy();
     expect(send().disabled).toBe(true);
     // строки от справочника не зависят
-    expect(screen.getByText('Строки (2)')).toBeTruthy();
+    expect(screen.getByText('Позиции (2)')).toBeTruthy();
     expect(document.querySelectorAll('tr.ant-table-row')).toHaveLength(2);
   });
 
@@ -208,14 +200,14 @@ describe('панель «На сортировку» — превью', () => {
     await screen.findByText('rebar');
     expect(send().disabled).toBe(true);
     // строки от настроек не зависят
-    expect(screen.getByText('Строки (2)')).toBeTruthy();
+    expect(screen.getByText('Позиции (2)')).toBeTruthy();
     expect(document.querySelectorAll('tr.ant-table-row')).toHaveLength(2);
   });
 
   it('строки видны, пока настройки и справочник ещё грузятся', async () => {
     apiGet.mockImplementation(() => new Promise(() => {}));
     renderPanel();
-    expect(screen.getByText('Строки (2)')).toBeTruthy();
+    expect(screen.getByText('Позиции (2)')).toBeTruthy();
     expect(document.querySelectorAll('tr.ant-table-row')).toHaveLength(2);
     expect(send().disabled).toBe(true);
   });
@@ -239,7 +231,13 @@ describe('панель «На сортировку» — «Отправить»'
       buildSortingRequest({ service: 'openrouter', categories: CATALOGUE, selection: ROWS }),
     );
     expect(SortingRequestSchema.safeParse(body).success).toBe(true);
-    expect(body.rows.map((r: { rowKey: string }) => r.rowKey)).toEqual(['0:1', '1:0']);
+    // таблица одна (0), строка — номер позиции в ответе модели
+    expect(body.rows.map((r: { rowKey: string }) => r.rowKey)).toEqual(['0:0', '0:1']);
+    expect(body.rows[0].cells).toEqual([
+      { index: 0, column: 'Наименование', value: 'Цемент М500' },
+      { index: 1, column: 'Единица', value: 'меш' },
+    ]);
+    expect(body.rows[0].table).toEqual({ name: 'Позиции документа, попытка 1', pageIndex: null });
     expect(body.categories.map((c: { code: string }) => c.code)).toEqual(['rebar', 'wood']);
     // контекст родителя уходит в теле, а не только в превью
     expect(body.categories[0].parent).toEqual({
@@ -264,39 +262,43 @@ describe('панель «На сортировку» — «Отправить»'
 });
 
 describe('панель в окне результата RD', () => {
-  it('«На сортировку (N)» → панель с выбранными строками → «Назад» → таблицы с сохранённым выбором', async () => {
+  it('«На сортировку (N)» → панель с выбранными позициями → «Назад» → позиции с сохранённым выбором', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const run = doneRun({ extractions: [attempt(1)] });
     render(
       <QueryClientProvider client={client}>
-        <RdResultTabs run={doneRun()} resultRaw={JSON.stringify(RESULT_V2)} />
+        <RdResultTabs
+          run={run}
+          result={resultResponse([], [{ attemptNo: 1, responseRaw: JSON.stringify(DOC_RESULT) }])}
+        />
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole('tab', { name: 'Таблицы' }));
-    await screen.findByText(/Таблица 1: без названия/);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
+    await screen.findByText('Цемент М500');
 
     const sort = () => screen.getByRole('button', { name: /На сортировку/ }) as HTMLButtonElement;
-    const panel = document.querySelector<HTMLElement>('.ant-tabs-tabpane-active')!;
-    const tables = panel.querySelectorAll<HTMLElement>('.ant-table-wrapper');
-    fireEvent.click(tables[0]!.querySelector<HTMLInputElement>('.ant-table-thead input')!);
-    fireEvent.click(tables[1]!.querySelector<HTMLInputElement>('.ant-table-tbody input')!);
-    expect(sort().textContent).toBe('На сортировку (3)');
+    const tab = document.querySelector<HTMLElement>('.ant-tabs-tabpane-active')!;
+    // отметили только вторую позицию; строки данных — `tr[data-row-key]`: в tbody есть ещё
+    // скрытая строка замера колонок (scroll.x), и в ней тоже есть чекбокс
+    const rowChecks = tab.querySelectorAll<HTMLInputElement>(
+      'tr[data-row-key] input[type=checkbox]',
+    );
+    fireEvent.click(rowChecks[1]!);
+    expect(sort().textContent).toBe('На сортировку (1)');
 
     fireEvent.click(sort());
-    expect(await screen.findByText('Выбрано строк: 3.')).toBeTruthy();
+    expect(await screen.findByText('Выбрано позиций: 1.')).toBeTruthy();
     expect(await screen.findByText('rebar')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /На сортировку/ })).toBeNull();
-    // три выбранные строки — в превью, с номерами таблицы и строки
+    // в превью — только выбранная позиция, под номером из ответа модели
     const active = document.querySelector<HTMLElement>('.ant-tabs-tabpane-active')!;
     const previewRows = Array.from(active.querySelectorAll('tr.ant-table-row'));
-    expect(previewRows).toHaveLength(3);
-    expect(previewRows.map((tr) => tr.querySelector('td')?.textContent)).toEqual([
-      'Таблица 1: без названиястрока 1',
-      'Таблица 1: без названиястрока 2',
-      'Таблица 2: Итогострока 1',
-    ]);
+    expect(previewRows).toHaveLength(1);
+    expect(previewRows[0]!.textContent).toContain('позиция 2');
+    expect(previewRows[0]!.textContent).toContain('Наименование: Песок');
 
     fireEvent.click(screen.getByRole('button', { name: 'Назад' }));
-    expect(await screen.findByText(/Таблица 1: без названия/)).toBeTruthy();
-    expect(sort().textContent).toBe('На сортировку (3)');
+    expect(await screen.findByText('Цемент М500')).toBeTruthy();
+    expect(sort().textContent).toBe('На сортировку (1)');
   });
 });

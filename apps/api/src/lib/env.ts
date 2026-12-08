@@ -837,9 +837,12 @@ const envSchema = z.object({
   // в токене уронили бы все три процесса. Формат проверяет domain/rd/config.ts
   // и выключает только окно («RD не настроен: <причина>»). Токен в лог и в ответы
   // API не попадает.
+  // Токен — `rdext_…` с правами `dococr:submit` и `dococr:read` (контракт OCR v1,
+  // `/api/document-ocr/v1`); прежний `RD_EXTRACTION_TOKEN` (права `docextract:*`, контракт v2) снят.
   RD_BASE_URL: z.string().optional(),
-  RD_EXTRACTION_TOKEN: z.string().optional(),
-  // Идентификатор проекта у RD и название — как их выдал RD (matcheck / MatCheck).
+  RD_OCR_TOKEN: z.string().optional(),
+  // Идентификатор проекта у RD — `matcheck-docs` (инструкция RD от 07.12.2026; иначе 403
+  // `project_forbidden` на каждую заявку); название — как скажет RD.
   RD_EXTERNAL_PROJECT_ID: z.string().optional(),
   RD_PROJECT_NAME: z.string().optional(),
 

@@ -19,9 +19,12 @@ import { SORT_CATEGORIES_KEY, fetchSortCategories } from '../../../services/sort
 import type { RdSelectedRow } from './rdResultParse';
 
 export interface RdSortingPanelProps {
-  /** Выбранные строки таблиц результата — в порядке таблиц и строк, как их собирает окно; панель порядок не меняет. */
+  /**
+   * Выбранные позиции результата OpenRouter (наименование и единица как вернула модель) — в
+   * порядке ответа, как их собирает окно; панель порядок не меняет.
+   */
   rows: RdSelectedRow[];
-  /** Вернуться к таблицам (выбор строк сохраняется). */
+  /** Вернуться к позициям (выбор сохраняется). */
   onBack: () => void;
 }
 
@@ -31,7 +34,7 @@ const SERVICE_LABEL: Record<ExternalService, string> = { openrouter: 'OpenRouter
 const SETTINGS_KEY = ['admin-settings'] as const;
 
 /**
- * Панель «На сортировку»: открывается вместо содержимого вкладки «Таблицы».
+ * Панель «На сортировку»: открывается вместо содержимого вкладки «Документ».
  * Показывает превью запроса к будущему сортировщику — сервис из настроек,
  * действующие листья справочника категорий и выбранные строки, — и кнопку
  * «Отправить». Тело собирает общая функция `buildSortingRequest` из
@@ -91,7 +94,7 @@ export function RdSortingPanel({ rows, onBack }: RdSortingPanelProps) {
       <Typography.Title level={5} style={{ margin: 0 }}>
         Превью запроса на сортировку
       </Typography.Title>
-      <Typography.Text>{`Выбрано строк: ${rows.length}.`}</Typography.Text>
+      <Typography.Text>{`Выбрано позиций: ${rows.length}.`}</Typography.Text>
 
       <Section title="Сервис">
         {settingsQ.isPending ? (
@@ -120,7 +123,7 @@ export function RdSortingPanel({ rows, onBack }: RdSortingPanelProps) {
         )}
       </Section>
 
-      <Section title={`Строки (${previewRows.length})`}>
+      <Section title={`Позиции (${previewRows.length})`}>
         <RowsPreview rows={previewRows} />
       </Section>
     </Space>
@@ -229,26 +232,21 @@ function CategoryLine({ c }: { c: SortingCategoryParent }) {
 function RowsPreview({ rows }: { rows: readonly SortingRow[] }) {
   const columns: ColumnsType<SortingRow> = [
     {
-      title: 'Таблица',
+      title: 'Откуда',
       key: 'table',
-      width: 240,
+      width: 260,
       render: (_: unknown, r) => {
-        // `rowKey` — «<номер таблицы>:<номер строки>» с 0 (схема проверяет вид).
-        const [tableIndex = 0, rowIndex = 0] = r.rowKey.split(':').map(Number);
+        // `rowKey` — «<номер таблицы>:<номер строки>» с 0 (схема проверяет вид); у позиций
+        // результата OpenRouter таблица одна (0), строка — номер позиции в ответе модели.
+        const [, rowIndex = 0] = r.rowKey.split(':').map(Number);
         const name = r.table.name && r.table.name.trim() !== '' ? r.table.name : 'без названия';
         return (
           <div>
-            <div>{`Таблица ${tableIndex + 1}: ${name}`}</div>
-            <Typography.Text type="secondary">{`строка ${rowIndex + 1}`}</Typography.Text>
+            <div>{name}</div>
+            <Typography.Text type="secondary">{`позиция ${rowIndex + 1}`}</Typography.Text>
           </div>
         );
       },
-    },
-    {
-      title: 'Лист',
-      key: 'page',
-      width: 70,
-      render: (_: unknown, r) => (r.table.pageIndex === null ? '—' : r.table.pageIndex + 1),
     },
     {
       title: 'Ячейки',
@@ -276,6 +274,8 @@ function RowsPreview({ rows }: { rows: readonly SortingRow[] }) {
       columns={columns}
       dataSource={[...rows]}
       pagination={{ pageSize: 20, hideOnSinglePage: true, showSizeChanger: false }}
+      // Узкий экран: колонки держат натуральную ширину, таблица прокручивается (а не рвёт слова).
+      scroll={{ x: 'max-content' }}
     />
   );
 }

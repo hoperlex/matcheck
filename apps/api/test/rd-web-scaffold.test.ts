@@ -3,7 +3,10 @@
  * Права проверяет sort-categories-permissions.test.ts, реестр прав —
  * permissions-registry.test.ts; здесь — только то, что ломается молча:
  *  - сериализатор ответа выбрасывает незнакомые поля, поэтому сырой статус RD
- *    обязан идти через z.unknown();
+ *    (у заявки каждого файла) обязан идти через z.unknown();
+ *  - деталь прогона OCR v1 проходит схему целиком: заявки файлов, вердикт извлечения, попытки,
+ *    ocrReady — все обязательны; полей v2 (promptHint, requestBody, lastStatus прогона…) в схеме нет;
+ *  - ответ /result: файлы и сырые ответы OpenRouter обязательны, resultRaw прогона нет;
  *  - union ответа отмены отдаёт оба вида тела;
  *  - PATCH категории принимает `code` (ответит 422 обработчик), но не чужие поля;
  *  - формат `code` при создании схема НЕ проверяет (это 422 обработчика);
@@ -16,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   RdCancelResponseSchema,
   RdRunDetailSchema,
+  RdRunResultResponseSchema,
   SortCategoryCreateSchema,
   SortCategoryPatchSchema,
   SortingRequestSchema,
@@ -37,8 +41,6 @@ const DETAIL: RdRunDetail = {
   finishedAt: null,
   errorCode: null,
   sourceDocumentId: ID,
-  requestBody: '{"document_type":"tabular"}',
-  promptHint: null,
   files: [
     {
       fileIndex: 0,
@@ -55,17 +57,48 @@ const DETAIL: RdRunDetail = {
   canSend: false,
   sendBlockedReason: 'Уже отправлено',
   sendInProgress: false,
-  promptHintChanged: false,
   draftExpired: false,
-  rdRequestId: 'rd-1',
-  // Поля, которых нет ни в одной нашей схеме: RD добавит их сам.
-  lastStatus: { state: 'running', execution: { total_seconds: 1.5, stages: [{ name: 'ocr' }] } },
   nextPollAt: null,
   cancelRequestedAt: null,
   errorMessage: null,
-  lastXRequestId: null,
   hasResult: false,
   rdHost: 'rd.example',
+  ocrRequests: [
+    {
+      fileIndex: 0,
+      phase: 'submitted',
+      externalRequestId: `matcheck:sd:${ID}:${ID}:f0`,
+      requestBody: '{"external_request_id":"x"}',
+      rdRequestId: 'dococr_1',
+      rdState: 'running',
+      // Незнакомые поля статуса RD v1 (layout, pages, свои поля «из будущего») не режутся.
+      lastStatus: {
+        state: 'running',
+        pages: { total: 3, recognized: 1, failed: 0 },
+        x_future: { note: 'не из контракта' },
+      },
+      nextSendAt: null,
+      nextPollAt: '2026-11-30T10:02:00.000Z',
+      lastXRequestId: 'fake-1',
+      errorCode: null,
+      errorMessage: null,
+      hasResult: false,
+      submittedAt: '2026-11-30T10:01:00.000Z',
+      finishedAt: null,
+      cancelRequestedAt: null,
+    },
+  ],
+  extraction: {
+    docKind: 'upd',
+    promptDocKind: 'upd',
+    available: true,
+    reason: null,
+    model: 'google/gemini-3-flash-preview',
+    pageCount: 2,
+    maxPages: 5,
+  },
+  extractions: [],
+  ocrReady: false,
 };
 
 let app: FastifyInstance;
@@ -102,10 +135,61 @@ afterEach(async () => {
 });
 
 describe('схемы ответа RD', () => {
-  it('сырой статус RD доходит до ответа без потерь', async () => {
+  it('сырой статус файла RD доходит до ответа без потерь', async () => {
     const res = await app.inject({ method: 'GET', url: '/__detail' });
     expect(res.statusCode).toBe(200);
-    expect(res.json().lastStatus).toEqual(DETAIL.lastStatus);
+    expect(res.json().ocrRequests[0].lastStatus).toEqual(DETAIL.ocrRequests[0]!.lastStatus);
+  });
+
+  it('деталь OCR v1: вердикт извлечения, попытки и ocrReady доходят до ответа; полей v2 нет', async () => {
+    const res = await app.inject({ method: 'GET', url: '/__detail' });
+    const body = res.json();
+    expect(body.extraction).toEqual(DETAIL.extraction);
+    expect(body.extractions).toEqual([]);
+    expect(body.ocrReady).toBe(false);
+    for (const f of [
+      'promptHint',
+      'promptHintChanged',
+      'requestBody',
+      'rdRequestId',
+      'lastStatus',
+      'lastXRequestId',
+    ]) {
+      expect(body, f).not.toHaveProperty(f);
+    }
+  });
+
+  it('деталь: заявки, вердикт, попытки и ocrReady обязательны', () => {
+    expect(RdRunDetailSchema.safeParse(DETAIL).success).toBe(true);
+    for (const f of ['ocrRequests', 'extraction', 'extractions', 'ocrReady']) {
+      const { [f as keyof RdRunDetail]: _dropped, ...rest } = DETAIL;
+      expect(RdRunDetailSchema.safeParse(rest).success, f).toBe(false);
+    }
+  });
+
+  it('ответ /result: файлы по fileIndex и сырые ответы OpenRouter обязательны; resultRaw прогона нет', () => {
+    const ok = RdRunResultResponseSchema.safeParse({
+      files: [
+        { fileIndex: 0, resultRaw: '{"a":1}\n', resultEtag: 'e' },
+        { fileIndex: 1, resultRaw: null },
+      ],
+      extractionRaws: [{ attemptNo: 1, responseRaw: null }],
+    });
+    expect(ok.success).toBe(true);
+    expect(
+      RdRunResultResponseSchema.safeParse({
+        files: [{ fileIndex: -1, resultRaw: null }],
+        extractionRaws: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      RdRunResultResponseSchema.safeParse({ files: [{ fileIndex: 0, resultRaw: null }] }).success,
+    ).toBe(false);
+    expect(RdRunResultResponseSchema.safeParse({ extractionRaws: [] }).success).toBe(false);
+    // Устаревший resultRaw прогона схема не знает: сериализатор его выбросит.
+    expect(
+      RdRunResultResponseSchema.parse({ files: [], extractionRaws: [], resultRaw: 'x' }),
+    ).not.toHaveProperty('resultRaw');
   });
 
   it('отмена: оба вида тела проходят union ответа', async () => {
@@ -113,7 +197,7 @@ describe('схемы ответа RD', () => {
     expect(deleted.json()).toEqual({ deleted: true });
     const detail = await app.inject({ method: 'GET', url: '/__cancel-detail' });
     expect(detail.json()).toMatchObject({ id: ID, phase: 'submitted' });
-    expect(detail.json().lastStatus).toEqual(DETAIL.lastStatus);
+    expect(detail.json().ocrRequests[0].lastStatus).toEqual(DETAIL.ocrRequests[0]!.lastStatus);
   });
 });
 

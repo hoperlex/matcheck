@@ -14,7 +14,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { createRdClient, type RdClient, type RdClientOptions } from '../src/domain/rd/client.js';
 import { readRdConfig } from '../src/domain/rd/config.js';
 import { RdError } from '../src/domain/rd/errors.js';
-import type { RdCreateResponse } from '../src/domain/rd/parse.js';
+import { parseOcrResult, type RdCreateResponse } from '../src/domain/rd/parse.js';
 import { logger } from '../src/lib/logger.js';
 import { FakeRd, type FakeRdFailure, type FakeRdOp } from './helpers/fake-rd.js';
 
@@ -27,7 +27,7 @@ const FORBIDDEN = [
   'MARKERSIG',
   'X-Amz-Signature',
   'X-Amz-Expires',
-  '/upload/dex_',
+  '/upload/dococr_',
   'Bearer rdext',
   'StringToSign',
   'SignatureProvided',
@@ -39,13 +39,14 @@ let seq = 0;
 function createBody(): string {
   seq += 1;
   return JSON.stringify({
-    external_request_id: `matcheck:sd:secrets:${seq}`,
+    external_request_id: `matcheck:sd:secrets:${seq}:f0`,
     external_project_id: 'matcheck',
     project_name: 'MatCheck',
-    document_type: 'tabular',
     file_name: 'a.pdf',
+    display_name: 'Секреты',
     mime_type: 'application/pdf',
     size_bytes: FILE.length,
+    sha256: null,
   });
 }
 
@@ -85,7 +86,7 @@ function setup(options: RdClientOptions = {}, token = TOKEN): RdClient {
 
 async function prepare(client: RdClient): Promise<RdCreateResponse> {
   const { request } = await client.createRequest(createBody());
-  await client.uploadFile(request.uploads[0]!, FILE);
+  await client.uploadFile(request.upload!, FILE);
   return request;
 }
 
@@ -93,7 +94,7 @@ async function prepare(client: RdClient): Promise<RdCreateResponse> {
 function leaky(): string {
   return (
     `токен ${TOKEN}; Authorization: Bearer ${TOKEN}; ` +
-    `ссылка http://127.0.0.1:1/upload/dex_abc/0?X-Amz-Signature=${SIG}abc&X-Amz-Expires=900; ` +
+    `ссылка http://127.0.0.1:1/upload/dococr_abc?X-Amz-Signature=${SIG}abc&X-Amz-Expires=900; ` +
     `подпись X-Amz-Signature=${SIG}zzz`
   );
 }
@@ -153,9 +154,12 @@ function scenarios(): Scenario[] {
     [401, 'invalid_principal'],
     [403, 'scope_forbidden'],
     [404, 'request_not_found'],
+    [404, 'document_ocr_disabled'],
     [409, 'result_not_ready'],
-    [410, 'result_missing'],
+    [409, 'result_unavailable'],
     [422, 'size_mismatch'],
+    [429, 'client_backlog_full'],
+    [503, 'storage_unavailable'],
   ];
   for (const op of jsonOps) {
     for (const [status, code] of statuses) {
@@ -169,7 +173,6 @@ function scenarios(): Scenario[] {
             code,
             message: leaky(),
             envelope,
-            fileIndex: 0,
             retryAfter: status === 429 ? 60 : undefined,
             times: Infinity,
           },
@@ -263,7 +266,7 @@ async function invoke(op: FakeRdOp, client: RdClient, request: RdCreateResponse)
     case 'create':
       return client.createRequest(createBody());
     case 'upload':
-      return client.uploadFile(request.uploads[0]!, FILE);
+      return client.uploadFile(request.upload!, FILE);
     case 'complete':
       return client.completeRequest(request.requestId);
     case 'status':
@@ -278,7 +281,7 @@ async function invoke(op: FakeRdOp, client: RdClient, request: RdCreateResponse)
 describe('RD: секреты не попадают в ошибки и логи', () => {
   it('контроль: подставной RD действительно присылает маркеры (проверка не вхолостую)', async () => {
     fake.inject({ op: 'capabilities', status: 403, code: 'x', message: leaky() });
-    const res = await fetch(`${fake.origin}/api/document-extraction/v1/capabilities`, {
+    const res = await fetch(`${fake.origin}/api/document-ocr/v1/capabilities`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
     const text = await res.text();
@@ -288,9 +291,9 @@ describe('RD: секреты не попадают в ошибки и логи',
     const client = setup();
     const request = await prepare(client);
     fake.inject({ op: 'upload', status: 403, s3Code: 'SignatureDoesNotMatch' });
-    const xml = await fetch(request.uploads[0]!.url, {
+    const xml = await fetch(request.upload!.url, {
       method: 'PUT',
-      headers: { ...request.uploads[0]!.requiredHeaders },
+      headers: { ...request.upload!.requiredHeaders },
       body: FILE,
     }).then((r) => r.text());
     expect(xml).toContain('<StringToSign>');
@@ -310,16 +313,16 @@ describe('RD: секреты не попадают в ошибки и логи',
     const client = setup();
     const { request } = await client.createRequest(createBody());
     fake.expireLinks(request.requestId);
-    expectClean(await reject(client.uploadFile(request.uploads[0]!, FILE)), 'ExpiredToken');
+    expectClean(await reject(client.uploadFile(request.upload!, FILE)), 'ExpiredToken');
   });
 
   it('result: испорченный ETag при теле с маркерами — etag_mismatch без маркеров', async () => {
-    fake.setResultFixture({ text: JSON.stringify({ x: leaky(), schema_version: 'v2' }) });
+    fake.setResultFixture({ text: JSON.stringify({ x: leaky(), schema_version: 'v1' }) });
     fake.setEtagMode('corrupt');
     const client = setup();
     const request = await prepare(client);
     await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 7);
+    fake.advanceUntilTerminal(request.requestId);
     const err = await reject(client.getResult(request.requestId));
     expect(err).toMatchObject({ code: 'etag_mismatch' });
     expectClean(err, 'etag_mismatch');
@@ -334,7 +337,7 @@ describe('RD: секреты не попадают в ошибки и логи',
     const client = setup();
     const request = await prepare(client);
     await client.completeRequest(request.requestId);
-    fake.advance(request.requestId, 7);
+    fake.advanceUntilTerminal(request.requestId);
     fake.setResultFixture({
       bytes: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(leaky())]),
     });
@@ -349,37 +352,29 @@ describe('RD: секреты не попадают в ошибки и логи',
       [
         'create',
         {
-          request_id: 'dex_x',
+          request_id: 'dococr_x',
           state: 'uploading',
-          uploads: [
-            {
-              file_index: 0,
-              method: 'PUT',
-              url: `http://127.0.0.1/${SIG}`,
-              required_headers: { 'x-amz-meta-created-by': 5, secret: TOKEN },
-            },
-          ],
+          upload: {
+            method: 'PUT',
+            url: `http://127.0.0.1/${SIG}`,
+            required_headers: { 'x-amz-meta-created-by': 5, secret: TOKEN },
+          },
         },
       ],
       [
         'create',
         {
-          request_id: 'dex_x',
+          request_id: 'dococr_x',
           state: 'uploading',
-          uploads: [
-            { file_index: 0, method: 'POST', url: `http://127.0.0.1/${SIG}`, required_headers: {} },
-          ],
+          upload: { method: 'POST', url: `http://127.0.0.1/${SIG}`, required_headers: {} },
         },
       ],
       [
         'create',
         {
-          request_id: 'dex_x',
+          request_id: 'dococr_x',
           state: 'uploading',
-          uploads: [
-            { file_index: 0, method: 'PUT', url: `http://127.0.0.1/a?X-Amz-Signature=${SIG}1` },
-            { file_index: 0, method: 'PUT', url: `http://127.0.0.1/b?X-Amz-Signature=${SIG}2` },
-          ],
+          upload: { method: 'PUT', url: 5, required_headers: { note: `${SIG}${TOKEN}` } },
         },
       ],
       ['status', { note: leaky() }],
@@ -414,22 +409,22 @@ describe('RD: секреты не попадают в ошибки и логи',
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          request_id: 'dex_x',
+          request_id: 'dococr_x',
           duplicate: false,
           state: 'uploading',
-          uploads: [{ file_index: 0, method: 'PUT', url, required_headers: {} }],
+          upload: { method: 'PUT', url, required_headers: {} },
         }),
       });
       const { request } = await client.createRequest(createBody());
       expectClean(
-        await reject(client.uploadFile(request.uploads[0]!, FILE)),
+        await reject(client.uploadFile(request.upload!, FILE)),
         `ссылка ${url.slice(0, 6)}`,
       );
     }
     // https-адрес RD + http-ссылка с подписью: отказ без значения ссылки.
     const https = createRdClient({ baseUrl: 'https://rd.example.test', token: TOKEN });
     const { request } = await client.createRequest(createBody());
-    const err = await reject(https.uploadFile(request.uploads[0]!, FILE));
+    const err = await reject(https.uploadFile(request.upload!, FILE));
     expect(err).toMatchObject({ code: 'bad_response' });
     expectClean(err, 'http-ссылка при https-адресе');
   });
@@ -440,11 +435,11 @@ describe('RD: секреты не попадают в ошибки и логи',
     const ac = new AbortController();
     ac.abort(new Error(leaky()));
     expectClean(
-      await reject(client.uploadFile(request.uploads[0]!, FILE, { signal: ac.signal })),
+      await reject(client.uploadFile(request.upload!, FILE, { signal: ac.signal })),
       'aborted',
     );
     expectClean(
-      await reject(client.uploadFile({ ...request.uploads[0]! } as never, FILE)),
+      await reject(client.uploadFile({ ...request.upload! } as never, FILE)),
       'потерянная ссылка',
     );
     let lost: unknown;
@@ -468,22 +463,58 @@ describe('RD: секреты не попадают в ошибки и логи',
     const { request } = await client.createRequest(createBody());
     const config = readRdConfig({
       RD_BASE_URL: fake.origin,
-      RD_EXTRACTION_TOKEN: TOKEN,
+      RD_OCR_TOKEN: TOKEN,
       RD_EXTERNAL_PROJECT_ID: 'matcheck',
       RD_PROJECT_NAME: 'MatCheck',
     });
     expect(config.configured).toBe(true);
     logLines.length = 0;
     logger.info({ request });
-    logger.info({ uploads: request.uploads });
+    logger.info({ upload: request.upload });
     logger.info({ config });
     logger.info(JSON.stringify({ request, config }));
     const out = logLines.join('\n');
     expect(logLines).toHaveLength(4);
     for (const marker of FORBIDDEN) expect(out).not.toContain(marker);
     // Но явное чтение работает: загрузка использует ссылку и токен.
-    expect(request.uploads[0]!.url).toContain(SIG);
+    expect(request.upload!.url).toContain(SIG);
     expect(config.token).toBe(TOKEN);
+  });
+
+  it('parseOcrResult: чужая версия схемы и кривая структура — без значений полей и без маркеров', async () => {
+    const bad: unknown[] = [
+      { schema_version: leaky() },
+      {
+        schema_version: 'rdweb.document_ocr.result.v1',
+        pages: [{ page_index: leaky(), status: 5 }],
+      },
+      {
+        schema_version: 'rdweb.document_ocr.result.v1',
+        pages: [
+          { page_index: 0, status: 'recognized', markdown: leaky() },
+          { page_index: 0, status: 'recognized', markdown: leaky() },
+        ],
+      },
+      { schema_version: 'rdweb.document_ocr.result.v1', pages: leaky() },
+    ];
+    for (const body of bad) {
+      const err = await reject(Promise.resolve().then(() => parseOcrResult(JSON.stringify(body))));
+      expect(err).toBeInstanceOf(RdError);
+      expectClean(err, 'parseOcrResult');
+    }
+    // Не JSON вовсе — тело (с данными документа) в ошибку не попадает.
+    const notJson = await reject(
+      Promise.resolve().then(() => parseOcrResult(`<html>${leaky()}</html>`)),
+    );
+    expectClean(notJson, 'parseOcrResult: не JSON');
+    // Хороший результат с маркерами в тексте листа разбирается, текст остаётся данными.
+    const ok = parseOcrResult(
+      JSON.stringify({
+        schema_version: 'rdweb.document_ocr.result.v1',
+        pages: [{ page_index: 0, status: 'recognized', markdown: leaky() }],
+      }),
+    );
+    expect(ok.pages[0]!.markdown).toContain('MARKER_TOKEN');
   });
 
   it('токен уходит только в Authorization вызовов к RD и никогда на загрузку', async () => {

@@ -1,380 +1,429 @@
 /**
- * Терпимый разбор результата и статуса RD: что не разобралось — предупреждение,
- * остальное показываем; колонки таблиц — по индексу; сверка sha256 по файлам.
+ * Терпимый разбор данных окна RD (OCR v1 + извлечение OpenRouter): результат OCR файла,
+ * статус заявки, метка листов попытки, ответ модели, строки для сортировки.
  */
 import { describe, expect, it } from 'vitest';
+import { UpdPdfItemSchema } from '@matcheck/contracts';
 import {
-  buildRdFileRows,
-  buildRdTable,
-  parseRdResult,
+  RD_ITEM_SNAKE_KEYS,
+  RD_SCHEMA_OCR_V1,
+  itemsToSelectedRows,
+  parseAttemptPages,
+  parseDocumentResult,
+  parseOcrFile,
   parseRdStatus,
-  rdServiceTransitionsSec,
+  parseRunResult,
+  prettyJson,
+  sequencePages,
 } from './rdResultParse';
-import { EXECUTION, RESULT_V2, SHA_A, SHA_B, SHA_C, detail, doneRun } from './rdTestFixtures';
-import { fmtPages, fmtSec, rdErrorLabel, rdErrorName } from './rdLabels';
+import {
+  ATTEMPT_PAGES,
+  DOC_RESULT,
+  ocrResult,
+  ocrResultPhoto,
+  resultResponse,
+} from './rdTestFixtures';
 
-describe('parseRdResult', () => {
-  it('v2 с незнакомым полем разбирается целиком, без предупреждений', () => {
-    const r = parseRdResult(JSON.stringify(RESULT_V2));
-    expect(r.isV2).toBe(true);
-    expect(r.title).toBe('УПД № 123 от 01.11.2026');
-    expect(r.fields).toHaveLength(2);
-    expect(r.tables).toHaveLength(2);
-    expect(r.execution?.total_sec).toBe(95);
-    expect(r.pages?.items).toHaveLength(2);
-    expect(r.pages?.failed).toEqual([1]);
-    expect(r.files).toHaveLength(1);
-    expect(r.warnings).toEqual({ service: [], document: [], tables: [] });
+const raw = (v: unknown) => JSON.stringify(v);
+
+describe('parseOcrFile — результат OCR файла (v1)', () => {
+  it('листы, пустой лист, разметка не разбирается, исполнители, recognition', () => {
+    const f = parseOcrFile(0, raw(ocrResult()), 'etag-0');
+    expect(f.isV1).toBe(true);
+    expect(f.schemaVersion).toBe(RD_SCHEMA_OCR_V1);
+    expect(f.state).toBe('completed');
+    expect(f.pageCount).toBe(2);
+    expect(f.pages).toHaveLength(2);
+    const [p0, p1] = f.pages!;
+    expect(p0!.pageIndex).toBe(0);
+    expect(p0!.status).toBe('recognized');
+    expect(p0!.markdown).toContain('# УПД № 123');
+    expect(p0!.blank).toBe(false);
+    expect(p0!.hasLayout).toBe(true);
+    expect(p0!.executors).toEqual([{ phase: 'ocr', endpointId: 'ep-1', kind: 'chandra' }]);
+    // пустой лист: markdown пустой строкой — это не «нет текста», а blank
+    expect(p1!.markdown).toBe('');
+    expect(p1!.blank).toBe(true);
+    expect(p1!.hasLayout).toBe(false);
+    expect(f.recognition).toEqual({
+      jobId: 'job_1',
+      modelId: 'chandra-ocr-2',
+      promptProfileId: 'text.document',
+      refinement: false,
+    });
+    expect(f.etag).toBe('etag-0');
+    expect(f.warnings).toEqual([]);
+    // сам layout в модель листа не попадает: разметку не рисуем
+    expect(JSON.stringify(f.pages)).not.toContain('LAYOUT_MARKER');
   });
 
-  it('не v2 — разбор по частям не делается, JSON остаётся с отступами', () => {
-    const r = parseRdResult(
-      JSON.stringify({ schema_version: 'rdweb.document_extraction.v3', a: 1 }),
+  it('листы сортируются по page_index; page_index строкой принимается; нет page_index — по порядку, с предупреждением', () => {
+    const f = parseOcrFile(
+      0,
+      raw(
+        ocrResult({
+          page_count: 3,
+          pages: [
+            { page_index: '2', status: 'recognized', markdown: 'три' },
+            { status: 'failed', markdown: null, reason: 'output_truncated' },
+            { page_index: 0, status: 'missing', reason: 'page_render_failed' },
+          ],
+        }),
+      ),
     );
-    expect(r.isV2).toBe(false);
-    expect(r.schemaVersion).toBe('rdweb.document_extraction.v3');
-    expect(r.tables).toBeNull();
-    expect(r.pretty).toContain('\n  "a": 1');
+    expect(f.pages!.map((p) => p.pageIndex)).toEqual([0, 1, 2]);
+    expect(f.pages!.map((p) => p.status)).toEqual(['missing', 'failed', 'recognized']);
+    expect(f.pages![1]!.reason).toBe('output_truncated');
+    expect(f.warnings).toEqual(['У листа №2 нет page_index — номер взят по порядку в списке.']);
   });
 
-  it('не JSON — текст как пришёл', () => {
-    const r = parseRdResult('<html>502</html>');
-    expect(r.jsonOk).toBe(false);
-    expect(r.isV2).toBe(false);
-    expect(r.pretty).toBe('<html>502</html>');
-  });
-
-  it('кривая таблица не прячет остальные, а у вкладки появляется предупреждение', () => {
-    const r = parseRdResult(
-      JSON.stringify({
-        ...RESULT_V2,
-        tables: [{ name: 'ok', page_index: 0, columns: ['a'], rows: [['1']] }, 'мусор'],
-      }),
+  it('значения не нормализуются: markdown как есть, статусы и причины — строки, как пришли', () => {
+    const md = '  # Заголовок\r\n\r\n| а | б |  \n';
+    const f = parseOcrFile(
+      0,
+      raw(
+        ocrResult({ pages: [{ page_index: 0, status: 'brand_new', markdown: md, reason: 'x_y' }] }),
+      ),
     );
-    expect(r.tables).toHaveLength(1);
-    expect(r.warnings.tables).toHaveLength(1);
-    // остальные вкладки не пострадали
-    expect(r.fields).toHaveLength(2);
-    expect(r.warnings.document).toEqual([]);
+    expect(f.pages![0]!.markdown).toBe(md);
+    expect(f.pages![0]!.status).toBe('brand_new');
+    expect(f.pages![0]!.reason).toBe('x_y');
   });
 
-  it('execution неверной формы — предупреждение у «Служебного», документ и таблицы целы', () => {
-    const r = parseRdResult(JSON.stringify({ ...RESULT_V2, execution: { total_sec: 'много' } }));
-    expect(r.execution).toBeNull();
-    expect(r.warnings.service.join(' ')).toContain('Выполнение');
-    expect(r.tables).toHaveLength(2);
-  });
-
-  it('pages.items: ocr_text null отличается от отсутствующего ключа', () => {
-    const r = parseRdResult(JSON.stringify(RESULT_V2));
-    const [first, second] = r.pages!.items!;
-    expect(first && 'ocr_text' in first).toBe(true);
-    expect(second && 'ocr_text' in second).toBe(true);
-    expect(second!.ocr_text).toBeNull();
-
-    const noFlag = parseRdResult(
-      JSON.stringify({
-        ...RESULT_V2,
-        pages: { total: 1, failed: [], items: [{ page_index: 0, status: 'ok' }] },
-      }),
+  it('кривой лист пропускается с предупреждением, остальные на месте', () => {
+    const f = parseOcrFile(
+      0,
+      raw(
+        ocrResult({
+          pages: [
+            { page_index: 0, status: 'recognized', markdown: 'ок' },
+            'мусор',
+            { page_index: 1, status: 'recognized', markdown: 'ещё', blank: 'не булево' },
+          ],
+        }),
+      ),
     );
-    expect('ocr_text' in noFlag.pages!.items![0]!).toBe(false);
+    expect(f.pages!.map((p) => p.markdown)).toEqual(['ок']);
+    expect(f.warnings).toContain('Не разобрано листов: 2 — они есть на вкладке JSON.');
   });
 
-  it('нет блока у RD — нет и в модели (null), а не нулевой блок', () => {
-    const { execution: _e, pages: _p, files: _f, ...rest } = RESULT_V2;
-    const r = parseRdResult(JSON.stringify(rest));
-    expect(r.execution).toBeNull();
-    expect(r.pages).toBeNull();
-    expect(r.files).toBeNull();
+  it('pages не списком — пустой список листов и предупреждение; recognition кривой — предупреждение', () => {
+    const f = parseOcrFile(0, raw(ocrResult({ pages: { a: 1 }, recognition: 'chandra' })));
+    expect(f.pages).toEqual([]);
+    expect(f.warnings.join('|')).toContain('Блок recognition не разобран');
+    expect(f.warnings.join('|')).toContain('Поле pages пришло не списком');
+  });
+
+  it('другая версия схемы — листы не разбираются, JSON доступен', () => {
+    const f = parseOcrFile(1, raw({ schema_version: 'rdweb.document_ocr.result.v2', pages: [{}] }));
+    expect(f.isV1).toBe(false);
+    expect(f.schemaVersion).toBe('rdweb.document_ocr.result.v2');
+    expect(f.pages).toBeNull();
+    expect(f.jsonOk).toBe(true);
+    expect(f.pretty).toContain('result.v2');
+  });
+
+  it('не JSON — как пришло; нет результата — raw null и пустой pretty', () => {
+    const bad = parseOcrFile(0, 'не json {');
+    expect(bad.jsonOk).toBe(false);
+    expect(bad.pretty).toBe('не json {');
+    expect(bad.pages).toBeNull();
+    const none = parseOcrFile(0, null);
+    expect(none.raw).toBeNull();
+    expect(none.pretty).toBe('');
+    expect(none.pages).toBeNull();
+    // JSON, но не объект
+    expect(parseOcrFile(0, '[1,2]').isV1).toBe(false);
   });
 });
 
-describe('buildRdTable: колонки по индексу', () => {
-  it('число колонок = max(шапка, самая длинная строка); пустая шапка — «(без шапки) №k»', () => {
-    const t = buildRdTable(
-      {
-        name: null,
-        page_index: 0,
-        columns: ['№', 'Наименование', 'Наименование', ''],
-        rows: [['1', 'a', 'b', '', 'x'], ['2']],
-      },
-      3,
-    );
-    expect(t.tableIndex).toBe(3);
-    expect(t.headers).toEqual([
-      '№',
-      'Наименование',
-      'Наименование',
-      '(без шапки) №4',
-      '(без шапки) №5',
+describe('parseRunResult и сквозная нумерация листов', () => {
+  it('файлы по fileIndex, сырые ответы OpenRouter по номеру попытки', () => {
+    const res = parseRunResult({
+      files: [
+        { fileIndex: 1, resultRaw: raw(ocrResultPhoto()), resultEtag: 'e1' },
+        { fileIndex: 0, resultRaw: raw(ocrResult()), resultEtag: 'e0' },
+      ],
+      extractionRaws: [
+        { attemptNo: 1, responseRaw: '{"a":1}' },
+        { attemptNo: 2, responseRaw: null },
+      ],
+    });
+    expect(res.files.map((f) => f.fileIndex)).toEqual([0, 1]);
+    expect(res.extractionRaws.get(1)).toBe('{"a":1}');
+    expect(res.extractionRaws.get(2)).toBeNull();
+    expect(res.extractionRaws.has(3)).toBe(false);
+  });
+
+  it('сквозной номер: смещение — число листов предыдущих файлов', () => {
+    const res = parseRunResult(resultResponse([ocrResult(), ocrResultPhoto()]));
+    const seq = sequencePages(res.files);
+    expect(seq.pages.map((p) => [p.seqNo, p.fileIndex, p.page.pageIndex])).toEqual([
+      [1, 0, 0],
+      [2, 0, 1],
+      [3, 1, 0],
     ]);
-    // шапка как пришла — для панели сортировки
-    expect(t.columns).toEqual(['№', 'Наименование', 'Наименование', '']);
+    expect(seq.offsets.get(1)).toBe(2);
   });
 
-  it('шапка длиннее строк и пустая таблица', () => {
-    expect(buildRdTable({ columns: ['a', 'b', 'c'], rows: [['1']] }, 0).headers).toHaveLength(3);
-    expect(buildRdTable({ columns: [], rows: [] }, 0).headers).toEqual([]);
-    expect(buildRdTable({}, 0).headers).toEqual([]);
-  });
-
-  it('пробельный заголовок считается пустым', () => {
-    expect(buildRdTable({ columns: ['  '], rows: [] }, 0).headers).toEqual(['(без шапки) №1']);
+  it('у файла без результата смещение берётся из состава', () => {
+    const res = parseRunResult(resultResponse([null, ocrResultPhoto()]));
+    const seq = sequencePages(res.files, new Map([[0, 4]]));
+    expect(seq.pages.map((p) => p.seqNo)).toEqual([5]);
   });
 });
 
-describe('parseRdStatus', () => {
-  it('терпим к незнакомым полям и частям неверной формы', () => {
+describe('parseRdStatus — статус заявки RD v1', () => {
+  it('листы, ожидание, отмена, ошибка, файл у RD', () => {
     const s = parseRdStatus({
       state: 'running',
-      progress: { run_kind: 'extract', new_field: 1 },
+      terminal: false,
+      result_available: false,
+      pages: { total: 3, recognized: 1, failed: 0, extra: 1 },
       waiting_reason: 'inflight_limit',
-      deadline_at: '2026-11-30T12:00:00+00:00',
-      execution: 'не объект',
-      unknown_top: true,
+      poll_after_sec: '20',
+      cancel_requested: true,
+      error: { code: 'recognition_failed', message: 'нет' },
+      file: { file_name: 'a.pdf', sha256: 'abc', size_bytes: 10 },
+      x_future: 1,
     });
     expect(s.state).toBe('running');
-    expect(s.runKind).toBe('extract');
+    expect(s.terminal).toBe(false);
+    expect(s.pages).toEqual({ total: 3, recognized: 1, failed: 0 });
     expect(s.waitingReason).toBe('inflight_limit');
-    expect(s.execution).toBeNull();
-    expect(s.warnings.join(' ')).toContain('Выполнение');
+    expect(s.pollAfterSec).toBe(20);
+    expect(s.cancelRequested).toBe(true);
+    expect(s.error).toEqual({ code: 'recognition_failed', message: 'нет' });
+    expect(s.file?.sha256).toBe('abc');
+    expect(s.warnings).toEqual([]);
   });
 
-  it('не объект — пустой статус', () => {
+  it('не объект и пусто — пустой разбор; кривые блоки — предупреждения, остальное на месте', () => {
     expect(parseRdStatus(null).state).toBeNull();
-    expect(parseRdStatus('x').files).toEqual([]);
-  });
-});
-
-describe('buildRdFileRows: сверка sha256', () => {
-  it('совпало / не совпало / RD не сообщил (null) — это три разных исхода', () => {
-    const run = detail({
-      files: [
-        { ...detail().files[0]!, fileIndex: 0, sha256: SHA_A, name: 'a.jpg' },
-        { ...detail().files[0]!, fileIndex: 1, sha256: SHA_B, name: 'b.jpg' },
-        { ...detail().files[0]!, fileIndex: 2, sha256: SHA_C, name: 'c.jpg' },
-      ],
-    });
-    const result = parseRdResult(
-      JSON.stringify({
-        ...RESULT_V2,
-        content_sha256: null,
-        files: [
-          { file_index: 0, file_name: 'a.jpg', content_sha256: SHA_A, page_count: 1 },
-          { file_index: 1, file_name: 'b.jpg', content_sha256: SHA_C, page_count: 1 },
-          { file_index: 2, file_name: 'c.jpg', content_sha256: null, page_count: null },
-        ],
-      }),
-    );
-    const rows = buildRdFileRows(run, parseRdStatus(null), result);
-    expect(rows.map((r) => r.match)).toEqual(['match', 'mismatch', 'unknown']);
-    expect(rows[2]!.rdSha256).toBeNull();
-    expect(rows[2]!.pageCount).toBeNull();
-  });
-
-  it('один файл: sha256 берётся из content_sha256 верхнего уровня результата и из file статуса', () => {
-    const run = detail();
-    const { files: _files, ...noFiles } = RESULT_V2;
-    const fromTop = buildRdFileRows(
-      run,
-      parseRdStatus(null),
-      parseRdResult(JSON.stringify(noFiles)),
-    );
-    expect(fromTop[0]!.match).toBe('match');
-    expect(fromTop[0]!.pageCount).toBe(2);
-
-    const fromStatus = buildRdFileRows(run, parseRdStatus(doneRun().lastStatus), null);
-    expect(fromStatus[0]!.match).toBe('match');
-    expect(fromStatus[0]!.rdMime).toBe('application/pdf');
-  });
-
-  it('регистр sha256 не важен', () => {
-    const run = detail();
-    const result = parseRdResult(
-      JSON.stringify({ ...RESULT_V2, files: undefined, content_sha256: SHA_A.toUpperCase() }),
-    );
-    expect(buildRdFileRows(run, parseRdStatus(null), result)[0]!.match).toBe('match');
-  });
-});
-
-describe('форматы', () => {
-  it('служебные переходы RD = total − pool − Σ этапов', () => {
-    expect(rdServiceTransitionsSec(EXECUTION)).toBe(19);
-    expect(fmtSec(19)).toBe('19,0 с');
-  });
-
-  it('нет слагаемого — не считаем, а не подставляем ноль', () => {
-    expect(rdServiceTransitionsSec({ ...EXECUTION, total_sec: null })).toBeNull();
-    expect(rdServiceTransitionsSec({ ...EXECUTION, stages: [] })).toBeNull();
-    expect(
-      rdServiceTransitionsSec({ ...EXECUTION, stages: [{ name: 'ocr', sec: null }] }),
-    ).toBeNull();
-    expect(fmtSec(null)).toBe('—');
-    expect(fmtSec(undefined)).toBe('—');
-  });
-
-  it('секунды — с одним знаком, ноль остаётся нулём', () => {
-    expect(fmtSec(0)).toBe('0,0 с');
-    expect(fmtSec(9)).toBe('9,0 с');
-    expect(fmtSec(2.25)).toMatch(/^2,[23] с$/);
-  });
-
-  it('листы сворачиваются в диапазоны', () => {
-    expect(fmtPages([1, 2, 3, 5])).toBe('1–3, 5');
-    expect(fmtPages([4])).toBe('4');
-    expect(fmtPages([])).toBe('—');
-  });
-});
-
-describe('терпимость по элементам: кривой элемент пропускается, остальное показывается', () => {
-  const v2 = (patch: Record<string, unknown>) =>
-    parseRdResult(JSON.stringify({ ...RESULT_V2, ...patch }));
-
-  it('поле с числом в content не выпадает, мусорный элемент пропускается с предупреждением', () => {
-    const r = v2({
-      fields: [
-        { name: 'Сумма', content: 12500, page_index: 0 },
-        { name: 'Пусто', content: null, page_index: '1' },
-        'мусор',
-      ],
-    });
-    expect(r.fields).toEqual([
-      { name: 'Сумма', content: '12500', pageIndex: 0 },
-      { name: 'Пусто', content: null, pageIndex: 1 },
+    expect(parseRdStatus('x').pages).toBeNull();
+    const s = parseRdStatus({ state: 'queued', pages: 'много', error: 5, file: [] });
+    expect(s.state).toBe('queued');
+    expect(s.pages).toBeNull();
+    expect(s.warnings).toEqual([
+      'Блок pages не разобран.',
+      'Блок error не разобран.',
+      'Блок file не разобран.',
     ]);
-    expect(r.warnings.document).toHaveLength(1);
-  });
-
-  it('таблица со строкой-не-списком: строка пропущена, остальные остаются на своих номерах', () => {
-    const r = v2({
-      tables: [{ name: 't', page_index: '2', columns: ['a'], rows: [['1'], null, ['3']] }],
-    });
-    const t = r.tables![0]!;
-    expect(t.rows).toEqual([['1'], ['3']]);
-    expect(t.rowIndexes).toEqual([0, 2]);
-    expect(t.pageIndex).toBe(2);
-    expect(r.warnings.tables.join(' ')).toContain('пропущено строк');
-  });
-
-  it('этап без имени остаётся (с секундами), «служебные переходы» считаются по всем этапам', () => {
-    const r = v2({
-      execution: { total_sec: 10, pool_wait_sec: 0, stages: [{ sec: 1 }, { name: 'ocr', sec: 2 }] },
-    });
-    expect(r.execution?.stages).toHaveLength(2);
-    expect(r.warnings.service).toEqual([]);
-    expect(rdServiceTransitionsSec(r.execution!)).toBe(7);
-  });
-
-  it('этап, отброшенный разбором, не превращается в «служебные переходы»: считаем не знаем — «—»', () => {
-    const r = v2({
-      execution: {
-        total_sec: 10,
-        pool_wait_sec: 0,
-        stages: ['мусор', { name: 'ocr', sec: 2 }],
-      },
-    });
-    // остальные этапы и сам блок «Выполнение» на месте
-    expect(r.execution?.total_sec).toBe(10);
-    expect(r.execution?.stages).toEqual([{ name: 'ocr', sec: 2 }]);
-    expect(r.execution?.stagesSkipped).toBe(1);
-    expect(r.warnings.service.join(' ')).toContain('execution.stages');
-    // 10 − 0 − 2 = 8 было бы неверно: секунды выброшенного этапа неизвестны
-    expect(rdServiceTransitionsSec(r.execution!)).toBeNull();
-  });
-
-  it('у этапа нет числа sec — переходы не считаются', () => {
-    const r = v2({
-      execution: {
-        total_sec: 10,
-        pool_wait_sec: 0,
-        stages: [{ name: 'render' }, { name: 'ocr', sec: 2 }],
-      },
-    });
-    expect(rdServiceTransitionsSec(r.execution!)).toBeNull();
-  });
-
-  it('строка в pages.failed не роняет «Листы»: items целы, числа остаются', () => {
-    const r = v2({ pages: { ...RESULT_V2.pages, failed: [1, 'x', '0'] } });
-    expect(r.pages?.items).toHaveLength(2);
-    expect(r.pages?.failed).toEqual([1, 0]);
-    expect(r.warnings.service.join(' ')).toContain('pages.failed');
-  });
-
-  it('page_index и file_index строкой принимаются как числа', () => {
-    const r = v2({
-      pages: {
-        total: '2',
-        failed: [],
-        items: [{ page_index: '0', file_index: '0', status: 'ok' }],
-      },
-    });
-    expect(r.pages?.total).toBe(2);
-    expect(r.pages?.items?.[0]?.page_index).toBe(0);
-    expect(r.warnings.service).toEqual([]);
-  });
-
-  it('шапка не списком — таблица остаётся, предупреждение у вкладки', () => {
-    const r = v2({ tables: [{ name: 't', columns: 'a,b', rows: [['1', '2']] }] });
-    expect(r.tables![0]!.headers).toEqual(['(без шапки) №1', '(без шапки) №2']);
-    expect(r.warnings.tables.join(' ')).toContain('шапка пришла не списком');
   });
 });
 
-describe('подписи кодов ошибок', () => {
-  it('известные коды — по-русски с кодом в скобках, незнакомый — голым кодом', () => {
-    // коды, которые сервер (Б3) кладёт в error_code прогона и в `error` ответов окна
-    for (const code of [
-      'rd_access_denied',
-      'send_timeout',
-      'result_fetch_failed',
-      'rd_failed',
-      'rd_rejected',
-      'rd_send_failed',
-      'rd_busy',
-      'draft_race',
-      'file_changed',
-      'storage_failed',
-      'draft_bytes_missing',
-      'send_internal_error',
-      'poll_internal_error',
-      'rd_internal_error',
-      'abandoned_local',
-      'result_unavailable',
-      'request_not_found',
-      // прочие коды `runs-errors.ts` и клиента RD
-      'draft_timeout',
-      'draft_expired',
-      'send_in_progress',
-      'send_blocked',
-      'already_sent',
-      'run_finished',
-      'open_run_exists',
-      'rd_not_configured',
-      'rd_unavailable',
-      'rd_cancel_failed',
-      'network_error',
-      'timeout',
-      'etag_mismatch',
-      'redirect_not_followed',
-      'request_invalid',
-      'upload_failed',
-      'config_invalid',
-      'upload_empty',
-      'size_mismatch',
-      'bad_response',
-      'response_too_large',
-      'aborted',
-    ]) {
-      const label = rdErrorLabel(code);
-      expect(label).not.toBe(code);
-      expect(label).toContain(`(${code})`);
-    }
-    expect(rdErrorLabel('brand_new_error')).toBe('brand_new_error');
+describe('parseAttemptPages — метка листов попытки', () => {
+  it('v1: файлы, листы, сжатие, расхождения, попытки модели', () => {
+    const r = parseAttemptPages(ATTEMPT_PAGES);
+    expect(r.kind).toBe('ok');
+    if (r.kind !== 'ok') return;
+    const v = r.value;
+    expect(v.files[0]).toMatchObject({
+      fileIndex: 0,
+      name: 'upd.pdf',
+      composedPages: 2,
+      ocrPages: 1,
+    });
+    expect(v.pages.map((p) => [p.no, p.ocr, p.ocrReason])).toEqual([
+      [1, 'recognized', null],
+      [2, 'missing', 'not_in_result'],
+    ]);
+    expect(v.payloadFit).toEqual({ quality: 80, scale: 0.8 });
+    expect(v.bodyBytes).toBe(900_000);
+    expect(v.ocrMismatch).toEqual([{ fileIndex: 0, rendered: 2, ocr: 1 }]);
+    expect(v.attempts[0]).toMatchObject({ attemptNo: 1, finishReason: 'stop', costUsd: 0.0041 });
+    expect(v.warnings).toEqual([]);
   });
 
-  it('короткая подпись без кода — для выбора прогона', () => {
-    expect(rdErrorName('result_fetch_failed')).toBe('не удалось забрать результат у RD');
-    expect(rdErrorName('brand_new_error')).toBe('brand_new_error');
+  it('нет метки — none; другая версия или не объект — unsupported (показать JSON)', () => {
+    expect(parseAttemptPages(null)).toEqual({ kind: 'none' });
+    expect(parseAttemptPages(undefined)).toEqual({ kind: 'none' });
+    expect(parseAttemptPages({ ...ATTEMPT_PAGES, v: 2 })).toEqual({
+      kind: 'unsupported',
+      version: '2',
+    });
+    expect(parseAttemptPages({ pages: [] })).toEqual({ kind: 'unsupported', version: null });
+    expect(parseAttemptPages('x')).toEqual({ kind: 'unsupported', version: null });
+  });
+
+  it('кривые части — предупреждения, остальное разобрано; payloadFit null — без сжатия', () => {
+    const r = parseAttemptPages({
+      v: 1,
+      files: 'нет',
+      pages: [{ no: 1, ocr: 'recognized' }, 7],
+      payloadFit: null,
+      ocrMismatch: [],
+      attempts: [],
+    });
+    expect(r.kind).toBe('ok');
+    if (r.kind !== 'ok') return;
+    expect(r.value.files).toEqual([]);
+    expect(r.value.pages).toHaveLength(1);
+    expect(r.value.payloadFit).toBeNull();
+    expect(r.value.warnings).toEqual([
+      'Файлы попытки пришли не списком.',
+      'Листы попытки: не разобрано элементов: 1.',
+    ]);
+  });
+});
+
+describe('parseDocumentResult — ответ модели как есть', () => {
+  it('шапка и позиции: значения строками без форматирования, порядок ответа', () => {
+    const d = parseDocumentResult(DOC_RESULT)!;
+    expect(d.docNumber).toBe('123');
+    expect(d.docDate).toBe('2026-11-01');
+    // числа не форматируются и не округляются
+    expect(d.totalSum).toBe('12000.5');
+    expect(d.vatSum).toBe('2000.08');
+    expect(d.confidence).toBe('0.93');
+    expect(d.itemsCount).toBe('2');
+    expect(d.supplier).toEqual({ name: 'ООО «Акме»', inn: '7701234567', kpp: '770101001' });
+    expect(d.recipient).toEqual({ name: 'ООО «СУ-10»', inn: '7702345678', kpp: null });
+    expect(d.consignee).toBeNull();
+    expect(d.consigneeRaw).toBe('он же');
+    expect(d.items!.map((i) => i.name)).toEqual(['Цемент М500', 'Песок']);
+    // ноль — «0», а не пусто; null — null
+    expect(d.items![1]).toMatchObject({ rowNo: '2', qty: null, price: null, sum: '0', unit: 'шт' });
+    expect(d.warnings).toEqual([]);
+  });
+
+  it('не объект — null (у неудачной попытки результата нет)', () => {
+    expect(parseDocumentResult(null)).toBeNull();
+    expect(parseDocumentResult('текст')).toBeNull();
+    expect(parseDocumentResult([1])).toBeNull();
+  });
+
+  it('items не список и не объекты в items — предупреждения, остальное показывается', () => {
+    const notList = parseDocumentResult({ docNumber: '1', items: 'много' })!;
+    expect(notList.items).toBeNull();
+    expect(notList.warnings).toEqual(['Поле items пришло не списком — смотрите вкладку JSON.']);
+    const bad = parseDocumentResult({
+      supplier: 'ООО',
+      items: [{ nameRaw: 'А' }, 5, { nameRaw: 'Б' }],
+    })!;
+    expect(bad.supplier).toBeNull();
+    expect(bad.items!.map((i) => [i.index, i.name])).toEqual([
+      [0, 'А'],
+      [2, 'Б'],
+    ]);
+    expect(bad.warnings).toEqual([
+      'Пропущено позиций, пришедших не объектом: 1.',
+      'Поставщик (supplier) пришёл не объектом — смотрите вкладку JSON.',
+    ]);
+  });
+
+  it('значение не скаляр — его JSON, без потери', () => {
+    const d = parseDocumentResult({ docNumber: { a: 1 }, totalSum: '1 000,50' })!;
+    expect(d.docNumber).toBe('{"a":1}');
+    expect(d.totalSum).toBe('1 000,50');
+  });
+});
+
+describe('parseDocumentResult — ответ модели ДО схемы УПД (сервер хранит его без преобразований)', () => {
+  /** Ответ, который схема УПД переписала бы: `unit: null`, мусор в `pricing`/`itemsCount`, snake-ключи. */
+  const RAW = {
+    docNumber: '5',
+    pricing: 'yes',
+    itemsCount: '12 наименований',
+    consigneeRaw: '  ООО   Б,  г. Москва  ',
+    extraNote: 'лишний ключ',
+    confidence: 0.8,
+    items: [
+      { nameRaw: 'Кабель', rowNo: '1а', unit: null, qty: 3, price: 10, sum: 30 },
+      { name_raw: 'Труба', row_no: 2, unit: '', vat_rate: 20, vat_sum: 5, qty: 1 },
+    ],
+  };
+
+  it('значения как вернула модель: пустая единица, «12 наименований», «yes», пробелы не схлопываются', () => {
+    const d = parseDocumentResult(RAW)!;
+    expect(d.pricing).toBe('yes');
+    expect(d.itemsCount).toBe('12 наименований');
+    expect(d.consigneeRaw).toBe('  ООО   Б,  г. Москва  ');
+    expect(d.items![0]).toMatchObject({ name: 'Кабель', rowNo: '1а', unit: null });
+    expect(d.warnings).toEqual([]);
+  });
+
+  it('позиция в snake_case: name_raw, vat_rate, vat_sum читаются запасными ключами; пустая единица остаётся пустой', () => {
+    const second = parseDocumentResult(RAW)!.items![1]!;
+    expect(second.name).toBe('Труба');
+    expect(second.vatRate).toBe('20');
+    expect(second.vatSum).toBe('5');
+    // «шт» подставляет схема, а не окно
+    expect(second.unit).toBe('');
+    // row_no схема УПД не подхватывает — окно тоже не гадает
+    expect(second.rowNo).toBeNull();
+  });
+
+  it('camelCase главнее snake_case; null в camelCase уступает snake_case — как в схеме', () => {
+    const d = parseDocumentResult({
+      items: [
+        { nameRaw: 'Основное', name_raw: 'Запасное' },
+        { nameRaw: null, name_raw: 'Запасное' },
+      ],
+    })!;
+    expect(d.items!.map((i) => i.name)).toEqual(['Основное', 'Запасное']);
+  });
+
+  it('список запасных ключей окна совпадает со схемой УПД: схема подхватывает ровно эти snake-ключи полей позиции', () => {
+    // Поля, которые показывает окно; схема переносит snake→camel по своему `SNAKE_TO_CAMEL_ITEM`
+    // (в контрактах он не экспортируется — дрейф ловим пробой схемы).
+    const SHOWN = ['rowNo', 'nameRaw', 'qty', 'unit', 'price', 'sum', 'vatRate', 'vatSum'];
+    const snake = (k: string) => k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+    const probe = (k: string): unknown => (k === 'nameRaw' || k === 'unit' ? 'проба' : 7);
+    const mapped = SHOWN.filter((k) => {
+      const parsed = UpdPdfItemSchema.safeParse({
+        ...(k === 'nameRaw' ? {} : { nameRaw: 'Позиция' }),
+        [snake(k)]: probe(k),
+      });
+      return (
+        parsed.success && (parsed.data as Record<string, unknown>)[k] === probe(k) && snake(k) !== k
+      );
+    });
+    expect(mapped.sort()).toEqual(Object.keys(RD_ITEM_SNAKE_KEYS).sort());
+    for (const [camel, snakeKey] of Object.entries(RD_ITEM_SNAKE_KEYS)) {
+      expect(snakeKey).toBe(snake(camel));
+    }
+  });
+});
+
+describe('itemsToSelectedRows — позиции OpenRouter на сортировку', () => {
+  it('наименование и единица, в порядке ответа; выбор не по порядку не путает строки', () => {
+    const items = parseDocumentResult(DOC_RESULT)!.items!;
+    const rows = itemsToSelectedRows(items, [1, 0], 3);
+    expect(rows.map((r) => r.rowIndex)).toEqual([0, 1]);
+    expect(rows[0]).toEqual({
+      tableIndex: 0,
+      rowIndex: 0,
+      table: { name: 'Позиции документа, попытка 3', pageIndex: null },
+      columns: ['Наименование', 'Единица'],
+      row: ['Цемент М500', 'меш'],
+    });
+    expect(rows[1]!.row).toEqual(['Песок', 'шт']);
+  });
+
+  it('единица null или пустая (ответ модели без схемы) — пустая ячейка, строка уходит как есть', () => {
+    const items = parseDocumentResult({
+      items: [
+        { nameRaw: 'Кабель', unit: null },
+        { name_raw: 'Труба', unit: '' },
+      ],
+    })!.items!;
+    const rows = itemsToSelectedRows(items, [0, 1], 2);
+    expect(rows.map((r) => r.row)).toEqual([
+      ['Кабель', ''],
+      ['Труба', ''],
+    ]);
+  });
+
+  it('нет наименования или единицы — пустая строка, не «null»', () => {
+    const items = parseDocumentResult({ items: [{ qty: 1 }] })!.items!;
+    expect(itemsToSelectedRows(items, [0], 1)[0]!.row).toEqual(['', '']);
+  });
+});
+
+describe('prettyJson', () => {
+  it('JSON — с отступами, не JSON — как есть', () => {
+    expect(prettyJson('{"a":1}')).toBe('{\n  "a": 1\n}');
+    expect(prettyJson('не json')).toBe('не json');
   });
 });

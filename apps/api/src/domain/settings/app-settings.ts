@@ -6,7 +6,13 @@ import type { ExternalService, UpdParseMode } from '@matcheck/contracts';
 
 export const UPD_PARSE_MODE_KEY = 'upd.parse_mode';
 export const EXTERNAL_SERVICE_KEY = 'external_service';
-export const RD_PROMPT_HINT_KEY = 'rd.prompt_hint';
+export const RD_OR_MODEL_KEY = 'rd.or_model';
+/**
+ * Модель OpenRouter для извлечения в окне RD, пока настройка `rd.or_model` пуста.
+ * Сейчас — боевая модель vision-пути; после замера (план RD OCR v1, этап Э1) её меняют
+ * либо этой константой, либо настройкой в «Настройках».
+ */
+export const RD_OR_DEFAULT_MODEL = 'google/gemini-3-flash-preview';
 
 export async function getSetting<T>(key: string, fallback: T): Promise<T> {
   const [row] = await db
@@ -57,22 +63,28 @@ export async function setExternalService(service: ExternalService): Promise<void
 }
 
 /**
- * Подсказка для RD (`prompt_hint`, ключ `rd.prompt_hint`): уточнение к промту RD,
- * без данных документов. Не задана / пустая / из одних пробелов → null.
+ * Модель OpenRouter, сохранённая в настройках (ключ `rd.or_model`). Не задана / пустая /
+ * из одних пробелов / не строка → null. Пробелы по краям срезаются (id модели с пробелом
+ * OpenRouter не примет), остальное не правится.
  */
-export async function getRdPromptHint(): Promise<string | null> {
-  const raw = await getSetting<unknown>(RD_PROMPT_HINT_KEY, null);
+export async function getRdOrModelStored(): Promise<string | null> {
+  const raw = await getSetting<unknown>(RD_OR_MODEL_KEY, null);
   if (typeof raw !== 'string' || raw.trim() === '') return null;
-  return raw;
+  return raw.trim();
 }
 
-/** null, пустая строка или одни пробелы — подсказка снята (строка ключа удаляется). */
-export async function setRdPromptHint(hint: string | null): Promise<void> {
-  if (hint === null || hint.trim() === '') {
-    await deleteSetting(RD_PROMPT_HINT_KEY);
+/** Модель для извлечения в окне RD: сохранённая или `RD_OR_DEFAULT_MODEL`. */
+export async function getRdOrModel(): Promise<string> {
+  return (await getRdOrModelStored()) ?? RD_OR_DEFAULT_MODEL;
+}
+
+/** null, пустая строка или одни пробелы — настройка снята (строка ключа удаляется). */
+export async function setRdOrModel(model: string | null): Promise<void> {
+  if (model === null || model.trim() === '') {
+    await deleteSetting(RD_OR_MODEL_KEY);
     return;
   }
-  await setSetting<string>(RD_PROMPT_HINT_KEY, hint);
+  await setSetting<string>(RD_OR_MODEL_KEY, model);
 }
 
 /**

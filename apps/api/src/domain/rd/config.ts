@@ -15,7 +15,7 @@ export const RD_EXTERNAL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,127}$/;
 
 export type RdEnv = {
   RD_BASE_URL?: string | undefined;
-  RD_EXTRACTION_TOKEN?: string | undefined;
+  RD_OCR_TOKEN?: string | undefined;
   RD_EXTERNAL_PROJECT_ID?: string | undefined;
   RD_PROJECT_NAME?: string | undefined;
 };
@@ -23,7 +23,7 @@ export type RdEnv = {
 export type RdConfigured = {
   configured: true;
   error: null;
-  /** Адрес RD без хвостового `/`; к нему клиент добавляет `/api/document-extraction/v1`. */
+  /** Адрес RD без хвостового `/`; к нему клиент добавляет `/api/document-ocr/v1`. */
   baseUrl: string;
   /** Хост (с портом, если он есть) — единственное, что можно показывать в интерфейсе. */
   host: string;
@@ -75,13 +75,13 @@ export type RdConfigOptions = {
 /** Разбор настроек из переданного env (чистая функция, для тестов). */
 export function readRdConfig(env: RdEnv, opts: RdConfigOptions = {}): RdConfig {
   const rawUrl = env.RD_BASE_URL?.trim() ?? '';
-  const token = env.RD_EXTRACTION_TOKEN?.trim() ?? '';
+  const token = env.RD_OCR_TOKEN?.trim() ?? '';
   const externalProjectId = env.RD_EXTERNAL_PROJECT_ID?.trim() ?? '';
   const projectName = env.RD_PROJECT_NAME?.trim() ?? '';
 
   const missing: string[] = [];
   if (!rawUrl) missing.push('RD_BASE_URL');
-  if (!token) missing.push('RD_EXTRACTION_TOKEN');
+  if (!token) missing.push('RD_OCR_TOKEN');
   if (!externalProjectId) missing.push('RD_EXTERNAL_PROJECT_ID');
   if (!projectName) missing.push('RD_PROJECT_NAME');
   if (missing.length > 0) return notConfigured(`не заданы ${missing.join(', ')}`);
@@ -110,7 +110,7 @@ export function readRdConfig(env: RdEnv, opts: RdConfigOptions = {}): RdConfig {
   // Внутренние пробелы, переводы строк и не-ASCII — признак испорченной вставки,
   // а не токена; такой токен всё равно нельзя положить в заголовок.
   if (!/^[\x21-\x7e]+$/.test(token)) {
-    return notConfigured('RD_EXTRACTION_TOKEN содержит пробелы или недопустимые символы');
+    return notConfigured('RD_OCR_TOKEN содержит пробелы или недопустимые символы');
   }
   if (!RD_EXTERNAL_ID_PATTERN.test(externalProjectId)) {
     return notConfigured('RD_EXTERNAL_PROJECT_ID не подходит под шаблон RD');

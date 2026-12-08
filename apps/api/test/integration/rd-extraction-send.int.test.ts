@@ -1,10 +1,11 @@
 /**
- * Прогоны RD (Б3), часть 2 — отправка черновика: аренда, одна заявка в RD при
- * двойной отправке, повтор тем же ключом, ветки отказов (план, п. 1.5), сверка
- * файлов, несколько файлов по `file_index`, утечки секретов. Настоящий
- * PostgreSQL + подставной RD (`helpers/fake-rd.ts`) + подмена S3, `app.inject`.
+ * Прогоны RD OCR v1, часть 2 — отправка: заявка на каждый файл, аренда прогона и файла,
+ * «превью = отправленному», 429 `client_backlog_full` → пауза и досылка, повтор после
+ * обрыва тем же телом и ключом, ветки отказов, сверка файлов, секреты. Настоящий PostgreSQL +
+ * подставной RD v1 (`helpers/fake-rd.ts`) + подмена S3, `app.inject`. Живых вызовов RD и
+ * OpenRouter нет.
  *
- * Запуск: нужен `TEST_DATABASE_URL` (база `matcheck_rdweb`); без него набор пропускается.
+ * Запуск: нужен `TEST_DATABASE_URL` (база с миграциями до 0168); без него набор пропускается.
  */
 import { vi } from 'vitest';
 import type * as RdClientModule from '../../src/domain/rd/client.js';
@@ -16,14 +17,18 @@ const hold = vi.hoisted(() => {
     objects: new Map<string, Buffer>(),
     s3Fail: new Set<string>(),
     clientTimeouts: undefined as { jsonMs?: number; resultMs?: number } | undefined,
-    /** RD выдаёт ссылки в обратном порядке: сопоставлять по позиции нельзя, только по file_index. */
-    reverseUploads: false,
+    /** Чтений ключа с начала теста и подмена содержимого на N-м чтении. */
+    reads: new Map<string, number>(),
+    swap: null as { key: string; onRead: number; bytes: Buffer } | null,
   };
 });
 
 vi.mock('../../src/domain/storage/s3.signer.js', () => ({
   getObject: async (key: string) => {
     if (hold.s3Fail.has(key)) throw new Error(`S3 GET ${key} failed: HTTP 503 SlowDown`);
+    const n = (hold.reads.get(key) ?? 0) + 1;
+    hold.reads.set(key, n);
+    if (hold.swap && hold.swap.key === key && hold.swap.onRead === n) return hold.swap.bytes;
     const b = hold.objects.get(key);
     if (!b) throw new Error(`S3 GET ${key} failed: HTTP 404`);
     return b;
@@ -37,29 +42,16 @@ vi.mock('../../src/domain/rd/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof RdClientModule>();
   return {
     ...actual,
-    createRdClient: (cfg: never, opts: object = {}) => {
-      const client = actual.createRdClient(cfg, {
+    createRdClient: (cfg: never, opts: object = {}) =>
+      actual.createRdClient(cfg, {
         sleep: async () => undefined,
         ...(hold.clientTimeouts ? { timeouts: hold.clientTimeouts } : {}),
         ...opts,
-      });
-      if (!hold.reverseUploads) return client;
-      return {
-        ...client,
-        createRequest: async (...args: Parameters<typeof client.createRequest>) => {
-          const res = await client.createRequest(...args);
-          return {
-            ...res,
-            request: { ...res.request, uploads: [...res.request.uploads].reverse() },
-          };
-        },
-      };
-    },
+      }),
   };
 });
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createRdClient } from '../../src/domain/rd/client.js';
 import { rdSlot } from '../../src/domain/rd/limiter.js';
 import { rdRunTuning } from '../../src/domain/rd/runs-errors.js';
 import * as fx from '../fixtures/rd/files.js';
@@ -74,7 +66,7 @@ const FORBIDDEN = [
   'MARKERSIG',
   'X-Amz-Signature',
   'X-Amz-Expires',
-  '/upload/dex_',
+  '/upload/dococr_',
   'Bearer rdext',
   'StringToSign',
   'SignatureProvided',
@@ -83,9 +75,20 @@ const FORBIDDEN = [
 /** Текст RD, в котором лежит всё, что нельзя показывать. */
 const leaky = () =>
   `токен ${TOKEN}; Authorization: Bearer ${TOKEN}; ` +
-  `ссылка http://127.0.0.1:1/upload/dex_abc/0?X-Amz-Signature=${SIG}abc&X-Amz-Expires=900`;
+  `ссылка http://127.0.0.1:1/upload/dococr_abc?X-Amz-Signature=${SIG}abc&X-Amz-Expires=900`;
 
-suite('прогоны RD: отправка (реальный PostgreSQL)', () => {
+type Ocr = {
+  fileIndex: number;
+  phase: string;
+  rdState: string | null;
+  rdRequestId: string | null;
+  nextSendAt: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  requestBody: string;
+};
+
+suite('прогоны RD OCR v1: отправка (реальный PostgreSQL)', () => {
   const h = new RdHarness(hold);
   const tuningSaved = { ...rdRunTuning };
 
@@ -93,35 +96,46 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
   afterAll(() => h.destroy());
   beforeEach(async () => {
     Object.assign(rdRunTuning, tuningSaved);
-    hold.reverseUploads = false;
+    hold.reads.clear();
+    hold.swap = null;
     await h.reset();
   });
 
   // ─── Успех ────────────────────────────────────────────────────────────────
 
-  it('отправка: sha256(байты PUT) == sha256 в теле == превью, заголовки PUT ровно required_headers', async () => {
+  it('отправка: sha256(байты PUT) == sha256 в теле == превью, заголовки PUT ровно required_headers, тело POST == request_body', async () => {
     const { docId, bytes } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     const previewSha = run.files[0]!.sha256;
+    const previewBody = run.ocrRequests![0]!.requestBody;
 
     const sent = await h.mustSend(run.id);
 
     expect(sent.phase).toBe('submitted');
-    expect(sent.rdState).toBe('uploaded');
     expect(sent.errorMessage).toBeNull();
     expect(sent.errorCode).toBeNull();
     expect(sent.canSend).toBe(false);
     expect(sent.sendInProgress).toBe(false);
     expect(sent.hasResult).toBe(false);
-    expect(sent.rdRequestId).toBe(h.rd.lastRequest()!.id);
+    expect(sent.ocrReady).toBe(false);
+    expect(sent.ocrRequests).toHaveLength(1);
+    expect(sent.ocrRequests![0]).toMatchObject({
+      fileIndex: 0,
+      phase: 'submitted',
+      rdState: 'uploaded',
+      rdRequestId: h.rd.lastRequest()!.id,
+      errorCode: null,
+      nextSendAt: null,
+    });
 
     expect(h.rd.count('create')).toBe(1);
     expect(h.rd.count('upload')).toBe(1);
     expect(h.rd.count('complete')).toBe(1);
     const req = h.rd.lastRequest()!;
-    // Тело POST ушло в RD байт в байт.
-    expect(req.rawBody).toBe(run.requestBody);
-    const up = h.rd.uploaded(req.id, 0)!;
+    // Тело POST ушло в RD байт в байт: то же, что в превью и в строке заявки файла.
+    expect(req.rawBody).toBe(previewBody);
+    expect(req.rawBody).toBe((await h.ocr(run.id, 0)).request_body);
+    const up = h.rd.uploaded(req.id)!;
     expect(sha256(up.bytes)).toBe(previewSha);
     expect(sha256(up.bytes)).toBe(JSON.parse(req.rawBody).sha256);
     expect(sha256(up.bytes)).toBe(sha256(bytes));
@@ -136,14 +150,18 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
 
     const row = (await h.row(run.id))!;
     expect(row.phase).toBe('submitted');
-    expect(row.rd_request_id).toBe(req.id);
     expect(row.send_lease_until).toBeNull();
     expect(row.submitted_at).not.toBeNull();
-    expect(Date.parse(row.next_poll_at!)).toBeLessThanOrEqual(Date.now() + 2000);
-    expect(row.last_status).toMatchObject({ state: 'uploaded' });
+    const ocr = await h.ocr(run.id, 0);
+    expect(ocr.phase).toBe('submitted');
+    expect(ocr.rd_request_id).toBe(req.id);
+    expect(ocr.send_lease_until).toBeNull();
+    expect(ocr.submitted_at).not.toBeNull();
+    expect(Date.parse(ocr.next_poll_at!)).toBeLessThanOrEqual(Date.now() + 2000);
+    expect(ocr.last_status).toMatchObject({ state: 'uploaded' });
   });
 
-  it('вырезка: уходят именно сохранённые байты, после отправки строки rd_extraction_files удалены', async () => {
+  it('вырезка: уходят именно сохранённые байты; строки rd_extraction_files остаются (нужны извлечению)', async () => {
     const { docId } = await h.seedCutSegment([2, 3]);
     const run = await h.mustDraft(docId);
     const stored = await h.sql<{ bytes: Buffer }[]>`
@@ -151,64 +169,42 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
 
     await h.mustSend(run.id);
 
-    const up = h.rd.uploaded(h.rd.lastRequest()!.id, 0)!;
+    const up = h.rd.uploaded(h.rd.lastRequest()!.id)!;
     expect(up.bytes.equals(stored[0]!.bytes)).toBe(true);
     expect(sha256(up.bytes)).toBe(run.files[0]!.sha256);
     expect(fx.pdfPageTexts(up.bytes)).toEqual(['LIST-2', 'LIST-3']);
-    expect(await h.fileRows(run.id)).toEqual([]);
+    // OCR v1: модель извлечения читает те же байты, что ушли в RD, — вырезка не удаляется.
+    expect(await h.fileRows(run.id)).toEqual([{ file_index: 0, len: stored[0]!.bytes.length }]);
   });
 
-  it('несколько файлов с features.files: уходит files[], загружаются все файлы по file_index', async () => {
+  it('накладная из 3 фото: три заявки по порядку, у каждой своё тело, свой request_id и свои байты', async () => {
     const { docId, bytes } = await h.seedPhotos(3);
     const run = await h.mustDraft(docId);
     expect(run.canSend).toBe(true);
 
-    await h.mustSend(run.id);
+    const sent = await h.mustSend(run.id);
 
-    const req = h.rd.lastRequest()!;
-    const body = JSON.parse(req.rawBody);
-    expect(body.files).toHaveLength(3);
-    expect(body).not.toHaveProperty('file_name');
+    expect(h.rd.count('create')).toBe(3);
     expect(h.rd.count('upload')).toBe(3);
-    expect(h.rd.count('complete')).toBe(1);
+    expect(h.rd.count('complete')).toBe(3);
+    const ocr = sent.ocrRequests as Ocr[];
+    expect(ocr.map((r) => r.phase)).toEqual(['submitted', 'submitted', 'submitted']);
+    expect(new Set(ocr.map((r) => r.rdRequestId)).size).toBe(3);
+    // По порядку файлов: ключи …:f0, :f1, :f2 в порядке вызовов `POST`.
+    const creates = h.rd.calls('create').map((c) => JSON.parse(c.bodyText!).external_request_id);
+    expect(creates).toEqual([0, 1, 2].map((i) => `${run.externalRequestId}:f${i}`));
     for (let i = 0; i < 3; i += 1) {
-      expect(sha256(h.rd.uploaded(req.id, i)!.bytes)).toBe(sha256(bytes[i]!));
-      expect(body.files[i].sha256).toBe(sha256(bytes[i]!));
+      const req = h.rd.request(ocr[i]!.rdRequestId!)!;
+      expect(req.rawBody, `тело файла ${i}`).toBe(run.ocrRequests![i]!.requestBody);
+      expect(sha256(h.rd.uploaded(req.id)!.bytes), `байты файла ${i}`).toBe(sha256(bytes[i]!));
     }
-    expect(h.rd.calls('upload').map((c) => c.path.split('/').pop())).toEqual(['0', '1', '2']);
-  });
-
-  it('ссылки загрузки сопоставляются с файлами по file_index, а не по позиции (RD выдал их в обратном порядке)', async () => {
-    const { docId, bytes } = await h.seedPhotos(3);
-    const run = await h.mustDraft(docId);
-    hold.reverseUploads = true;
-
-    await h.mustSend(run.id);
-
-    const req = h.rd.lastRequest()!;
-    for (let i = 0; i < 3; i += 1) {
-      expect(sha256(h.rd.uploaded(req.id, i)!.bytes), `файл ${i}`).toBe(sha256(bytes[i]!));
-    }
-  });
-
-  it('подсказку сменили после черновика — в RD уходит подсказка черновика', async () => {
-    const { docId } = await h.seedSingle();
-    await h.setHint('Подсказка 1');
-    const run = await h.mustDraft(docId);
-    await h.setHint('Подсказка 2');
-    expect((await h.getRun(run.id)).json().promptHintChanged).toBe(true);
-
-    await h.mustSend(run.id);
-
-    const req = h.rd.lastRequest()!;
-    expect(req.promptHint).toBe('Подсказка 1');
-    expect(req.rawBody).toBe(run.requestBody);
-    expect(req.rawBody).not.toContain('Подсказка 2');
+    // Прогон один и ждёт RD.
+    expect((await h.row(run.id))!.phase).toBe('submitted');
   });
 
   // ─── Аренда и двойная отправка ────────────────────────────────────────────
 
-  it('двойная отправка — один POST в RD: вторая получает 409', async () => {
+  it('двойная отправка — один POST на файл: вторая получает 409', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     const [a, b] = await Promise.all([h.send(run.id), h.send(run.id)]);
@@ -229,7 +225,7 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     expect(h.rd.count('create')).toBe(1);
   });
 
-  it('живая аренда — 409 без вызова RD; истёкшая — отправка идёт', async () => {
+  it('живая аренда прогона — 409 без вызова RD; истёкшая — отправка идёт', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     await h.sql`UPDATE rd_extraction_requests
@@ -288,302 +284,455 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     const overDraft = await h.draft(docs[3]!.docId);
     expect(overDraft.statusCode).toBe(503);
     expect((await h.row(runs[2]!.id))!.send_lease_until).toBeNull();
+    expect((await h.row(runs[2]!.id))!.phase).toBe('draft');
 
     release();
     await occupied;
     expect((await Promise.all(queued)).map((r) => r.statusCode)).toEqual([200, 200]);
   });
 
-  it('ошибка, записанная посреди отправки, при переходе в submitted обнуляется (окно хода не покажет старую)', async () => {
-    const { docId } = await h.seedSingle();
-    const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'complete', delayMs: 500 });
-    const pending = h.send(run.id);
-    await vi.waitFor(() => expect(h.rd.count('complete')).toBe(1));
-    await h.sql`UPDATE rd_extraction_requests
-      SET error_code = 'old_error', error_message = 'прошлая отправка не удалась' WHERE id = ${run.id}`;
-    const res = await pending;
-    expect(res.statusCode).toBe(200);
-    expect(res.json().errorCode).toBeNull();
-    expect(res.json().errorMessage).toBeNull();
-    const row = (await h.row(run.id))!;
-    expect(row.error_code).toBeNull();
-    expect(row.error_message).toBeNull();
-  });
-
-  it('во время отправки аренда занята: DTO sendInProgress, canSend: false, снимается по итогу', async () => {
+  it('во время отправки файл под арендой: DTO sendInProgress, canSend: false; по итогу аренда снята', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'upload', delayMs: 600 });
     const pending = h.send(run.id);
     await vi.waitFor(() => expect(h.rd.count('upload')).toBe(1));
     const mid = (await h.getRun(run.id)).json();
+    expect(mid.phase).toBe('submitted');
     expect(mid.sendInProgress).toBe(true);
     expect(mid.canSend).toBe(false);
-    expect(Date.parse((await h.row(run.id))!.send_lease_until!)).toBeGreaterThan(Date.now());
+    expect(mid.ocrRequests[0].phase).toBe('pending');
+    expect(Date.parse((await h.ocr(run.id, 0)).send_lease_until!)).toBeGreaterThan(Date.now());
     expect((await pending).statusCode).toBe(200);
-    expect((await h.row(run.id))!.send_lease_until).toBeNull();
+    expect((await h.ocr(run.id, 0)).send_lease_until).toBeNull();
+    expect((await h.getRun(run.id)).json().sendInProgress).toBe(false);
   });
 
-  // ─── Сбои и повтор ────────────────────────────────────────────────────────
+  it('файл под живой арендой не отправляется второй раз: остальные файлы уходят, этот ждёт', async () => {
+    const { docId } = await h.seedPhotos(3);
+    const run = await h.mustDraft(docId);
+    // Чужой отправитель держит файл 1 (аренда в будущем).
+    await h.sql`UPDATE rd_ocr_requests SET send_lease_until = now() + interval '5 minutes'
+      WHERE run_id = ${run.id} AND file_index = 1`;
 
-  it('сбой после POST: строка draft, аренда снята, rd_request_id записан; повтор — тем же телом и ключом', async () => {
+    const sent = await h.mustSend(run.id);
+
+    expect((sent.ocrRequests as Ocr[]).map((r) => r.phase)).toEqual([
+      'submitted',
+      'pending',
+      'submitted',
+    ]);
+    expect(h.rd.count('create')).toBe(2);
+    expect(sent.sendInProgress).toBe(true); // файл 1 отправляет кто-то другой
+  });
+
+  // ─── 429 client_backlog_full: пауза и досылка ─────────────────────────────
+
+  it('429 client_backlog_full на втором файле: он и третий ждут next_send_at = now + Retry-After, прогон submitted, третий даже не пробуется', async () => {
+    h.rd.setMaxOpenRequests(1, 30);
+    const { docId } = await h.seedPhotos(3);
+    const run = await h.mustDraft(docId);
+
+    const res = await h.send(run.id);
+    expect(res.statusCode).toBe(200);
+    const sent = res.json();
+    expect(sent.phase).toBe('submitted');
+    const ocr = sent.ocrRequests as Ocr[];
+    expect(ocr.map((r) => r.phase)).toEqual(['submitted', 'pending', 'pending']);
+    // Первый ушёл; второй упёрся в потолок; третий не пробовался (RD не молотим).
+    expect(h.rd.count('create')).toBe(2);
+    expect(ocr[1]!.errorCode).toBe('client_backlog_full');
+    expect(ocr[1]!.errorMessage).toMatch(/через 30 с/);
+    const wait1 = Date.parse(ocr[1]!.nextSendAt!) - Date.now();
+    expect(wait1).toBeGreaterThan(20_000);
+    expect(wait1).toBeLessThan(35_000);
+    expect(Date.parse(ocr[2]!.nextSendAt!)).toBeGreaterThanOrEqual(
+      Date.parse(ocr[1]!.nextSendAt!) - 1000,
+    );
+    expect(ocr[2]!.errorCode).toBeNull(); // ждёт молча, ошибка — только у файла, получившего 429
+    expect(sent.canSend).toBe(false);
+
+    // Пока пауза не вышла, опрос не досылает.
+    await h.getRun(run.id);
+    expect(h.rd.count('create')).toBe(2);
+  });
+
+  it('потолок maxOpenRequests = 1: накладная из 3 фото доходит до конца, досылка идёт по мере освобождения места', async () => {
+    h.rd.setMaxOpenRequests(1, 30);
+    const { docId, bytes } = await h.seedPhotos(3);
+    const run = await h.mustDraft(docId);
+    await h.mustSend(run.id);
+
+    let detail = (await h.getRun(run.id)).json();
+    for (let round = 0; round < 8 && detail.phase !== 'finished'; round += 1) {
+      await h.finishAtRd(run.id); // RD закончил то, что у него открыто
+      detail = (await h.pollRun(run.id)).json(); // срок опроса и паузы вышли
+    }
+
+    expect(detail.phase).toBe('finished');
+    expect(detail.errorCode).toBeNull();
+    expect(detail.ocrReady).toBe(true);
+    expect(detail.rdState).toBe('completed');
+    const ocr = detail.ocrRequests as Ocr[];
+    expect(ocr.map((r) => r.phase)).toEqual(['finished', 'finished', 'finished']);
+    expect(ocr.map((r) => r.rdState)).toEqual(['completed', 'completed', 'completed']);
+    for (let i = 0; i < 3; i += 1) {
+      const req = h.rd.requestByExternalId(`${run.externalRequestId}:f${i}`)!;
+      // Каждая заявка заведена один раз; тело — то же, что в превью; байты — свои.
+      expect(req.rawBody).toBe(run.ocrRequests![i]!.requestBody);
+      expect(sha256(h.rd.uploaded(req.id)!.bytes)).toBe(sha256(bytes[i]!));
+    }
+    expect(h.rd.requests.size).toBe(3);
+  });
+
+  it('429 rate_limited — то же ожидание по Retry-After, попытка не тратится', async () => {
+    const { docId } = await h.seedSingle();
+    const run = await h.mustDraft(docId);
+    h.rd.inject({ op: 'create', status: 429, code: 'rate_limited', retryAfter: 40 });
+
+    const sent = await h.mustSend(run.id);
+    const ocr = sent.ocrRequests as Ocr[];
+    expect(sent.phase).toBe('submitted');
+    expect(ocr[0]).toMatchObject({ phase: 'pending', errorCode: 'rate_limited' });
+    const wait = Date.parse(ocr[0]!.nextSendAt!) - Date.now();
+    expect(wait).toBeGreaterThan(30_000);
+    expect(wait).toBeLessThan(45_000);
+
+    // Пауза вышла — досылка тем же телом, ошибка обнуляется.
+    h.rd.clearFailures();
+    await h.makeSendDue(run.id);
+    const after = (await h.getRun(run.id)).json();
+    expect(after.ocrRequests[0]).toMatchObject({ phase: 'submitted', errorCode: null });
+    expect(h.rd.count('create')).toBe(2);
+    expect(h.rd.calls('create')[1]!.bodyText).toBe(run.ocrRequests![0]!.requestBody);
+  });
+
+  it('429 с большим Retry-After на complete (заявка в RD уже заведена): пауза не больше 300 с; на create (заявки ещё нет) потолок прежний — час', async () => {
+    const { docId } = await h.seedSingle();
+    const run = await h.mustDraft(docId);
+    h.rd.inject({ op: 'complete', status: 429, code: 'rate_limited', retryAfter: 3000 });
+    const sent = await h.mustSend(run.id);
+    const ocr = sent.ocrRequests as Ocr[];
+    expect(ocr[0]).toMatchObject({ phase: 'pending', errorCode: 'rate_limited' });
+    expect((await h.ocr(run.id, 0)).rd_request_id).not.toBeNull();
+    const wait = Date.parse(ocr[0]!.nextSendAt!) - Date.now();
+    expect(wait).toBeGreaterThan(250_000);
+    expect(wait).toBeLessThanOrEqual(302_000);
+
+    const other = await h.seedSingle();
+    const run2 = await h.mustDraft(other.docId);
+    h.rd.inject({ op: 'create', status: 429, code: 'rate_limited', retryAfter: 3000 });
+    const sent2 = await h.mustSend(run2.id);
+    const wait2 = Date.parse((sent2.ocrRequests as Ocr[])[0]!.nextSendAt!) - Date.now();
+    expect(wait2).toBeGreaterThan(2_900_000);
+  });
+
+  // ─── Сбои, обрыв и повтор ─────────────────────────────────────────────────
+
+  it('сбой загрузки (S3 5xx): файл pending с паузой, rd_request_id записан; досылка — тем же телом и request_id', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'upload', status: 400, s3Code: 'EntityTooSmall' });
 
     const failed = await h.send(run.id);
-    expect(failed.statusCode).toBe(409);
-    expect(failed.json().error).toBe('rd_send_failed');
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('draft');
-    expect(row.send_lease_until).toBeNull();
-    expect(row.rd_request_id).toBe(h.rd.lastRequest()!.id);
-    expect(row.error_code).toBe('EntityTooSmall');
-    expect(row.error_message).toMatch(/EntityTooSmall/);
-    // Причина видна в DTO, отправить снова можно.
-    const dto = (await h.getRun(run.id)).json();
-    expect(dto.errorMessage).toBe(row.error_message);
-    expect(dto.canSend).toBe(true);
+    expect(failed.statusCode).toBe(200); // прогон принят; ход файла — в ocrRequests
+    const ocr = (await h.ocr(run.id, 0))!;
+    expect(ocr.phase).toBe('pending');
+    expect(ocr.send_lease_until).toBeNull();
+    expect(ocr.rd_request_id).toBe(h.rd.lastRequest()!.id);
+    expect(ocr.error_code).toBe('EntityTooSmall');
+    expect(ocr.error_message).toMatch(/EntityTooSmall/);
+    expect(Date.parse(ocr.next_send_at!)).toBeGreaterThan(Date.now());
+    expect((await h.row(run.id))!.phase).toBe('submitted');
 
-    const ok = await h.send(run.id);
-    expect(ok.statusCode).toBe(200);
-    // Заявка в RD одна (duplicate), тело обоих POST одно и то же.
+    // Пока пауза не вышла — ничего не уходит; вышла — досылка.
+    await h.getRun(run.id);
+    expect(h.rd.count('create')).toBe(1);
+    await h.makeSendDue(run.id);
+    const ok = (await h.getRun(run.id)).json();
+    expect(ok.ocrRequests[0]).toMatchObject({ phase: 'submitted', errorCode: null });
+    // Заявка в RD одна (duplicate), тело обоих POST одно и то же, байты загружены повторно.
     expect(h.rd.requests.size).toBe(1);
     const creates = h.rd.calls('create');
     expect(creates).toHaveLength(2);
-    expect(creates[0]!.bodyText).toBe(run.requestBody);
-    expect(creates[1]!.bodyText).toBe(run.requestBody);
-    // Успех обнуляет ошибку прошлой отправки (окно хода не должно её показывать).
-    const done = (await h.row(run.id))!;
-    expect(done.phase).toBe('submitted');
-    expect(done.error_code).toBeNull();
-    expect(done.error_message).toBeNull();
-    expect(ok.json().errorMessage).toBeNull();
+    expect(creates[0]!.bodyText).toBe(run.ocrRequests![0]!.requestBody);
+    expect(creates[1]!.bodyText).toBe(run.ocrRequests![0]!.requestBody);
+    expect((await h.ocr(run.id, 0)).rd_request_id).toBe(ocr.rd_request_id);
+  });
+
+  it('обрыв посреди отправки (аренда файла осталась и истекла): повтор тем же телом, тот же request_id, свежая ссылка', async () => {
+    const { docId, bytes } = await h.seedSingle();
+    const run = await h.mustDraft(docId);
+    // «Процесс умер» после POST и до PUT: заявка у RD заведена, у файла — живая аренда.
+    h.rd.inject({ op: 'upload', drop: true, times: 10 });
+    await h.mustSend(run.id);
+    h.rd.clearFailures();
+    const first = await h.ocr(run.id, 0);
+    expect(first.phase).toBe('pending');
+    const rdId = first.rd_request_id!;
+    expect(h.rd.request(rdId)!.state).toBe('uploading');
+    await h.sql`UPDATE rd_ocr_requests
+      SET send_lease_until = now() + interval '5 minutes', next_send_at = NULL
+      WHERE run_id = ${run.id}`;
+    const createsBefore = h.rd.count('create');
+
+    // Пока аренда жива, файл никто не трогает.
+    await h.getRun(run.id);
+    expect(h.rd.count('create')).toBe(createsBefore);
+
+    // Аренда истекла (рестарт API): опрос досылает тем же телом.
+    await h.sql`UPDATE rd_ocr_requests SET send_lease_until = now() - interval '1 second'
+      WHERE run_id = ${run.id}`;
+    const res = (await h.getRun(run.id)).json();
+    expect(res.ocrRequests[0]).toMatchObject({ phase: 'submitted', rdRequestId: rdId });
+    expect(h.rd.count('create')).toBe(createsBefore + 1);
+    expect(h.rd.calls('create').at(-1)!.bodyText).toBe(run.ocrRequests![0]!.requestBody);
+    expect(h.rd.requests.size).toBe(1); // тот же request_id, не вторая заявка
+    expect(sha256(h.rd.uploaded(rdId)!.bytes)).toBe(sha256(bytes));
   });
 
   it('прошлый complete прошёл, ответ потерялся: повторный POST вернул «после uploading» — сразу submitted без загрузки', async () => {
     const { docId, bytes } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'upload', status: 400, s3Code: 'EntityTooSmall' });
-    expect((await h.send(run.id)).statusCode).toBe(409);
+    await h.mustSend(run.id);
+    const rdId = (await h.ocr(run.id, 0)).rd_request_id!;
 
     // «Прошлая попытка» дошла до конца у RD, а мы об этом не узнали.
+    const { createRdClient } = await import('../../src/domain/rd/client.js');
     const client = createRdClient(h.rd.clientConfig());
-    const again = await client.createRequest(run.requestBody);
-    await client.uploadFile(again.request.uploads[0]!, bytes);
+    const again = await client.createRequest(run.ocrRequests![0]!.requestBody);
+    await client.uploadFile(again.request.upload!, bytes);
     await client.completeRequest(again.request.requestId);
-    expect(h.rd.count('upload')).toBe(1 + 1); // неудачная + ручная
     const uploadsBefore = h.rd.count('upload');
     const completesBefore = h.rd.count('complete');
 
-    const ok = await h.mustSend(run.id);
-    expect(ok.phase).toBe('submitted');
-    expect(ok.rdState).toBe('uploaded');
+    await h.makeSendDue(run.id);
+    const ok = (await h.getRun(run.id)).json();
+    expect(ok.ocrRequests[0]).toMatchObject({ phase: 'submitted', rdRequestId: rdId });
     expect(h.rd.count('upload')).toBe(uploadsBefore);
     expect(h.rd.count('complete')).toBe(completesBefore);
   });
 
-  it('повторный POST вернул терминальное (expired) — прогон завершён с ошибкой, 422', async () => {
+  it('повторный POST вернул expired — файл закрыт с upload_expired, прогон завершён, документ свободен', async () => {
     const { docId } = await h.seedCutSegment([1, 2]);
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'upload', status: 400, s3Code: 'EntityTooSmall' });
-    expect((await h.send(run.id)).statusCode).toBe(409);
+    await h.mustSend(run.id);
     h.rd.setState(h.rd.lastRequest()!.id, 'expired');
 
-    const res = await h.send(run.id);
-    expect(res.statusCode).toBe(422);
-    expect(res.json().error).toBe('rd_rejected');
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('finished');
-    expect(row.rd_state).toBe('expired');
-    expect(row.error_code).toBe('upload_expired');
-    expect(row.finished_at).not.toBeNull();
-    expect(await h.fileRows(run.id)).toEqual([]); // байты вырезки больше не нужны
-    // Журнал: одна запись о закрытии, без второй «отправка отклонена» от общего разбора сбоев.
-    const logs = h.logLines.join('\n');
-    expect(logs.match(/заявка закрыта у RD до отправки/g)).toHaveLength(1);
-    expect(logs).not.toContain('отправка отклонена');
-    // Документ свободен: новый прогон собирается.
+    await h.makeSendDue(run.id);
+    const res = (await h.getRun(run.id)).json();
+    expect(res.ocrRequests[0]).toMatchObject({
+      phase: 'finished',
+      rdState: 'expired',
+      errorCode: 'upload_expired',
+    });
+    expect(res.phase).toBe('finished');
+    expect(res.errorCode).toBe('upload_expired');
+    expect(res.finishedAt).not.toBeNull();
+    // Журнал: одна запись о закрытии файла.
+    expect(h.logLines.join('\n').match(/файл закрыт с ошибкой при отправке/g)).toHaveLength(1);
     expect((await h.draft(docId)).statusCode).toBe(201);
   });
 
-  it('повторный POST вернул failed — не закрываем локально: submitted, опрос заберёт error.code RD', async () => {
+  it('повторный POST вернул failed — не закрываем локально: файл submitted, опрос заберёт error.code RD', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'upload', status: 400, s3Code: 'EntityTooSmall' });
-    expect((await h.send(run.id)).statusCode).toBe(409);
+    await h.mustSend(run.id);
     // Прошлый complete прошёл, а RD разобрал файл и закрыл заявку ошибкой.
-    h.rd.fail(h.rd.lastRequest()!.id, 'corrupt_file', 'файл 1: не открывается');
+    h.rd.fail(h.rd.lastRequest()!.id, 'corrupt_file', 'файл повреждён');
 
-    const sent = await h.send(run.id);
-    expect(sent.statusCode).toBe(200);
-    expect(sent.json().phase).toBe('submitted');
-    expect(sent.json().rdState).toBe('failed');
+    await h.makeSendDue(run.id);
+    const sent = (await h.getRun(run.id)).json(); // досылка → submitted; тот же GET уже не опрашивает
+    expect(sent.ocrRequests[0]).toMatchObject({ phase: 'submitted' });
     expect(h.rd.count('upload')).toBe(1); // ссылок не разбирали, ничего не загружали
 
-    const polled = (await h.getRun(run.id)).json();
+    const polled = (await h.pollRun(run.id)).json();
     expect(polled.phase).toBe('finished');
     expect(polled.errorCode).toBe('corrupt_file'); // код RD, а не наш общий rd_failed
-    expect(polled.errorMessage).toBe('файл 1: не открывается');
+    expect(polled.ocrRequests[0]).toMatchObject({ rdState: 'failed', errorCode: 'corrupt_file' });
   });
 
-  it('повторный POST вернул canceled с опубликованным результатом — submitted, результат сохраняется', async () => {
-    const { docId } = await h.seedSingle();
-    const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'upload', status: 400, s3Code: 'EntityTooSmall' });
-    expect((await h.send(run.id)).statusCode).toBe(409);
-    const rdId = h.rd.lastRequest()!.id;
-    h.rd.publishResult(rdId);
-    h.rd.setState(rdId, 'canceled');
-
-    expect((await h.mustSend(run.id)).phase).toBe('submitted');
-    const polled = (await h.getRun(run.id)).json();
-    expect(polled.phase).toBe('finished');
-    expect(polled.rdState).toBe('canceled');
-    expect(polled.hasResult).toBe(true);
-    expect(polled.errorCode).toBeNull();
-  });
-
-  it('RD отверг тело заявки (422/413/409 на create) — текст «пересоберите превью»; 429 и 5xx — нет', async () => {
-    const { docId } = await h.seedSingle();
-    const run = await h.mustDraft(docId);
+  it('RD отверг тело заявки (422/413/409 на create) — файл закрыт с кодом, прогон завершён; 5xx и 429 — ждут', async () => {
     for (const [status, code] of [
       [422, 'invalid_request'],
       [413, 'file_too_large'],
       [409, 'request_conflict'],
     ] as const) {
-      h.rd.clearFailures();
+      await h.reset();
+      const { docId } = await h.seedSingle();
+      const run = await h.mustDraft(docId);
       h.rd.inject({ op: 'create', status, code });
       const res = await h.send(run.id);
-      expect(res.statusCode).toBe(409);
-      // Суть, затем совет, затем служебное X-Request-ID — не наоборот.
-      const order = new RegExp(`${code} — .*?— пересоберите превью; X-Request-ID \\S+$`);
-      expect(res.json().message, `${status} ${code}`).toMatch(order);
-      expect((await h.row(run.id))!.error_message).toMatch(order);
-      expect(res.json().message).not.toMatch(/X-Request-ID[^]*пересоберите превью/);
+      expect(res.statusCode).toBe(200);
+      const dto = res.json();
+      expect(dto.ocrRequests[0], `${status} ${code}`).toMatchObject({
+        phase: 'finished',
+        errorCode: code,
+      });
+      expect(dto.ocrRequests[0].errorMessage).toMatch(/нужен новый прогон/);
+      expect(dto.phase).toBe('finished');
+      expect(dto.errorCode).toBe(code);
+      expect(h.rd.count('create')).toBe(1); // без повторов
     }
-    h.rd.clearFailures();
-    h.rd.inject({ op: 'create', status: 429, code: 'rate_limited', retryAfter: 30 });
-    expect((await h.send(run.id)).json().message).not.toMatch(/пересоберите превью/);
-    h.rd.clearFailures();
-    h.rd.inject({ op: 'create', status: 503, code: 'unavailable', times: 5 });
-    expect((await h.send(run.id)).json().message).not.toMatch(/пересоберите превью/);
+    for (const spec of [
+      { status: 503, code: 'storage_unavailable', times: 5 },
+      { status: 429, code: 'rate_limited', retryAfter: 30 },
+    ]) {
+      await h.reset();
+      const { docId } = await h.seedSingle();
+      const run = await h.mustDraft(docId);
+      h.rd.inject({ op: 'create', ...spec });
+      const dto = (await h.send(run.id)).json();
+      expect(dto.phase).toBe('submitted');
+      expect(dto.ocrRequests[0]).toMatchObject({ phase: 'pending', errorCode: spec.code });
+      expect(Date.parse(dto.ocrRequests[0].nextSendAt)).toBeGreaterThan(Date.now());
+    }
   });
 
-  it('429 с Retry-After: черновик с текстом «через N с», retryAfterSec в details', async () => {
+  it('404 document_ocr_disabled: файл ждёт (приём выключен), потом отправка проходит', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'create', status: 429, code: 'rate_limited', retryAfter: 30 });
+    h.rd.inject({ op: 'create', status: 404, code: 'document_ocr_disabled' });
 
-    const res = await h.send(run.id);
-    expect(res.statusCode).toBe(409);
-    const body = res.json();
-    expect(body.error).toBe('rd_send_failed');
-    expect(body.message).toMatch(/через 30 с/);
-    expect(body.message.match(/через 30 с/g)).toHaveLength(1); // не дважды (префикс + хвост RdError)
-    expect(body.details).toEqual({ retryAfterSec: 30 });
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('draft');
-    expect(row.send_lease_until).toBeNull();
-    expect(row.error_code).toBe('rate_limited');
-    expect(row.rd_request_id).toBeNull();
+    const dto = (await h.send(run.id)).json();
+    expect(dto.phase).toBe('submitted');
+    expect(dto.ocrRequests[0]).toMatchObject({
+      phase: 'pending',
+      errorCode: 'document_ocr_disabled',
+    });
+    expect(Date.parse(dto.ocrRequests[0].nextSendAt)).toBeGreaterThan(Date.now() + 30_000);
+
+    await h.makeSendDue(run.id);
+    const ok = (await h.getRun(run.id)).json();
+    expect(ok.ocrRequests[0]).toMatchObject({ phase: 'submitted', errorCode: null });
   });
 
-  it('404 document_extraction_disabled и 5xx: черновик с текстом «RD занят / приём выключен»', async () => {
+  it('5xx на create после быстрых повторов — файл ждёт с паузой, прогон submitted', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
-
-    h.rd.inject({ op: 'create', status: 404, code: 'document_extraction_disabled' });
-    const disabled = await h.send(run.id);
-    expect(disabled.statusCode).toBe(409);
-    expect(disabled.json().message).toMatch(/приём выключен/);
-    expect((await h.row(run.id))!.error_code).toBe('document_extraction_disabled');
-
-    h.rd.inject({ op: 'create', status: 503, code: 'unavailable', times: 5 });
-    const down = await h.send(run.id);
-    expect(down.statusCode).toBe(409);
-    expect(down.json().message).toMatch(/RD занят/);
-    expect((await h.row(run.id))!.phase).toBe('draft');
-    h.rd.clearFailures();
-
-    // Потом всё работает.
-    expect((await h.send(run.id)).statusCode).toBe(200);
+    h.rd.inject({ op: 'create', status: 503, code: 'database_unavailable', times: 10 });
+    const dto = (await h.send(run.id)).json();
+    expect(dto.phase).toBe('submitted');
+    expect(dto.ocrRequests[0]).toMatchObject({
+      phase: 'pending',
+      errorCode: 'database_unavailable',
+    });
+    expect(h.rd.count('create')).toBeLessThanOrEqual(4); // начальный + быстрые повторы клиента
   });
 
-  it('401/403 от RD — наш ответ 409 rd_access_denied (не 401/403), в строке error_code, повторов нет', async () => {
-    const { docId } = await h.seedSingle();
-    const run = await h.mustDraft(docId);
+  it('401/403 от RD — файл ждёт RD_ACCESS_DENIED_PAUSE_SEC с кодом rd_access_denied, повторов нет, остальные файлы не пробуются', async () => {
     for (const [status, code] of [
       [401, 'invalid_principal'],
       [403, 'project_forbidden'],
     ] as const) {
-      h.rd.clearFailures();
+      await h.reset();
+      const { docId } = await h.seedPhotos(2);
+      const run = await h.mustDraft(docId);
       h.rd.inject({ op: 'create', status, code });
-      const before = h.rd.count('create');
       const res = await h.send(run.id);
-      expect(res.statusCode).toBe(409);
-      expect(res.json().error).toBe('rd_access_denied');
-      expect(res.json().message).toMatch(/ошибка доступа к RD/i);
-      expect(h.rd.count('create') - before).toBe(1); // без повторов
-      const row = (await h.row(run.id))!;
-      expect(row.phase).toBe('draft');
-      expect(row.error_code).toBe('rd_access_denied');
-      expect(row.send_lease_until).toBeNull();
+      expect(res.statusCode).toBe(200); // наш ответ — не 401/403: веб не разлогинит админа
+      const dto = res.json();
+      expect(h.rd.count('create')).toBe(1); // без повторов, второй файл не пробовался
+      expect(dto.ocrRequests[0]).toMatchObject({ phase: 'pending', errorCode: 'rd_access_denied' });
+      expect(dto.ocrRequests[0].errorMessage).toMatch(/ошибка доступа к RD/i);
+      const wait = Date.parse(dto.ocrRequests[0].nextSendAt) - Date.now();
+      expect(wait).toBeGreaterThan(50_000);
+      expect(wait).toBeLessThan(65_000);
+      expect(dto.ocrRequests[1].phase).toBe('pending');
+      expect(dto.ocrRequests[1].nextSendAt).not.toBeNull();
     }
   });
 
-  it('422 на complete — ключ сгорел: прогон завершён с ошибкой, байты удалены, документ свободен', async () => {
-    const { docId } = await h.seedCutSegment([1, 2]);
+  it('один файл из трёх отвергнут (422): остальные уходят, прогон закрывается ocr_incomplete без ocrReady', async () => {
+    const { docId } = await h.seedPhotos(3);
     const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'complete', status: 422, code: 'size_mismatch', fileIndex: 0 });
+    h.rd.inject({ op: 'create', skip: 1, status: 422, code: 'invalid_request' });
 
-    const res = await h.send(run.id);
-    expect(res.statusCode).toBe(422);
-    expect(res.json().error).toBe('rd_rejected');
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('finished');
-    expect(row.error_code).toBe('size_mismatch');
-    expect(row.rd_request_id).toBe(h.rd.lastRequest()!.id);
-    expect(row.send_lease_until).toBeNull();
-    expect(await h.fileRows(run.id)).toEqual([]);
-    expect((await h.draft(docId)).statusCode).toBe(201);
+    const sent = (await h.send(run.id)).json();
+    const ocr = sent.ocrRequests as Ocr[];
+    expect(ocr.map((r) => r.phase)).toEqual(['submitted', 'finished', 'submitted']);
+    expect(ocr[1]).toMatchObject({ errorCode: 'invalid_request' });
+    expect(sent.phase).toBe('submitted');
+
+    await h.finishAtRd(run.id);
+    const done = (await h.pollRun(run.id)).json();
+    expect(done.phase).toBe('finished');
+    expect(done.errorCode).toBe('ocr_incomplete');
+    expect(done.errorMessage).toMatch(/файлы: 2 из 3/);
+    expect(done.rdState).toBeNull(); // не «completed_with_issues»: подпись — по коду ocr_incomplete
+    expect(done.ocrReady).toBe(false);
+    expect(done.hasResult).toBe(true);
   });
 
-  it('409 upload_missing на complete: один повторный POST за ссылками, дозагрузка файла и complete ещё раз', async () => {
+  it('422 на complete (size_mismatch): один повтор за свежей ссылкой; второй отказ — файл закрыт, заявка в RD отменена', async () => {
+    const { docId } = await h.seedCutSegment([1, 2]);
+    const run = await h.mustDraft(docId);
+    h.rd.inject({ op: 'complete', status: 422, code: 'size_mismatch' });
+    const ok = (await h.send(run.id)).json();
+    expect(ok.ocrRequests[0].phase).toBe('submitted');
+    expect(h.rd.count('create')).toBe(2);
+    expect(h.rd.count('upload')).toBe(2);
+
+    const second = await h.seedCutSegment([1, 2]);
+    const run2 = await h.mustDraft(second.docId);
+    h.rd.inject({ op: 'complete', status: 422, code: 'size_mismatch', times: 2 });
+    const res = (await h.send(run2.id)).json();
+    expect(res.ocrRequests[0]).toMatchObject({ phase: 'finished', errorCode: 'size_mismatch' });
+    expect(res.phase).toBe('finished');
+    expect(h.rd.count('cancel')).toBe(1);
+    expect((await h.draft(second.docId)).statusCode).toBe(201);
+  });
+
+  it('422 content_mismatch на complete — ключ сгорел: файл закрыт сразу, заявка в RD отменена', async () => {
+    const { docId } = await h.seedSingle();
+    const run = await h.mustDraft(docId);
+    h.rd.inject({ op: 'complete', status: 422, code: 'content_mismatch' });
+    const res = (await h.send(run.id)).json();
+    expect(res.ocrRequests[0]).toMatchObject({ phase: 'finished', errorCode: 'content_mismatch' });
+    expect(res.ocrRequests[0].rdRequestId).toBe(h.rd.lastRequest()!.id);
+    expect(h.rd.count('upload')).toBe(1);
+    expect(h.rd.count('cancel')).toBe(1);
+  });
+
+  it('409 upload_missing на complete: один повторный POST за ссылкой, дозагрузка файла и complete ещё раз', async () => {
     const { docId } = await h.seedPhotos(2);
     const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'complete', status: 409, code: 'upload_missing', fileIndex: 1 });
+    h.rd.inject({ op: 'complete', status: 409, code: 'upload_missing', skip: 1 });
 
     const ok = await h.send(run.id);
     expect(ok.statusCode).toBe(200);
-    expect(h.rd.count('create')).toBe(2);
-    expect(h.rd.count('complete')).toBe(2);
-    // Все файлы загружены, дозагружен именно файл 1.
-    expect(h.rd.calls('upload').map((c) => c.path.split('/').pop())).toEqual(['0', '1', '1']);
+    // Файл 0: create, upload, complete. Файл 1: create, upload, complete (upload_missing),
+    // create, upload, complete.
+    expect(h.rd.count('create')).toBe(3);
+    expect(h.rd.count('upload')).toBe(3);
+    expect(h.rd.count('complete')).toBe(3);
+    expect((ok.json().ocrRequests as Ocr[]).map((r) => r.phase)).toEqual([
+      'submitted',
+      'submitted',
+    ]);
   });
 
-  it('второй upload_missing — черновик с ошибкой, в тексте имя файла; повторных POST больше одного нет', async () => {
-    const { docId } = await h.seedPhotos(2);
+  it('второй upload_missing подряд — файл ждёт (повтор позже), в тексте номер файла; повторных POST больше одного нет', async () => {
+    const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'complete', status: 409, code: 'upload_missing', fileIndex: 1, times: 2 });
+    h.rd.inject({ op: 'complete', status: 409, code: 'upload_missing', times: 2 });
 
-    const res = await h.send(run.id);
-    expect(res.statusCode).toBe(409);
-    expect(res.json().message).toContain('лист2.jpg');
+    const res = (await h.send(run.id)).json();
+    expect(res.ocrRequests[0]).toMatchObject({ phase: 'pending', errorCode: 'upload_missing' });
+    expect(res.ocrRequests[0].errorMessage).toContain('файл 1');
     expect(h.rd.count('create')).toBe(2);
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('draft');
-    expect(row.error_code).toBe('upload_missing');
-    expect(row.send_lease_until).toBeNull();
+    expect((await h.ocr(run.id, 0)).send_lease_until).toBeNull();
   });
 
-  it('истёкшая ссылка загрузки: один повторный POST и дозагрузка; второй отказ — черновик с ошибкой', async () => {
+  it('истёкшая ссылка загрузки: один повторный POST и дозагрузка; второй отказ — файл ждёт, не «ошибка доступа»', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'upload', status: 403, s3Code: 'ExpiredToken' });
-    const ok = await h.send(run.id);
-    expect(ok.statusCode).toBe(200);
+    const ok = (await h.send(run.id)).json();
+    expect(ok.ocrRequests[0].phase).toBe('submitted');
     expect(h.rd.count('create')).toBe(2);
     expect(h.rd.count('upload')).toBe(2);
 
@@ -591,30 +740,35 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     const run2 = await h.mustDraft(second.docId);
     h.rd.inject({ op: 'upload', status: 403, s3Code: 'ExpiredToken', times: 2 });
     const before = h.rd.count('create');
-    const res = await h.send(run2.id);
-    expect(res.statusCode).toBe(409);
+    const res = (await h.send(run2.id)).json();
     expect(h.rd.count('create') - before).toBe(2); // начальный + один повторный
-    expect((await h.row(run2.id))!.phase).toBe('draft');
+    expect(res.ocrRequests[0]).toMatchObject({ phase: 'pending', errorCode: 'ExpiredToken' });
   });
 
-  it('бюджет отправки: RD не успел — 409 send_timeout, аренда снята', async () => {
+  it('бюджет отправки: RD не успел — файл pending, досылка продолжится; ответ 200, аренда снята', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     rdRunTuning.sendBudgetMs = 400;
-    h.rd.inject({ op: 'upload', delayMs: 2000 });
+    h.rd.inject({ op: 'upload', delayMs: 1500 });
 
     const res = await h.send(run.id);
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error).toBe('send_timeout');
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('draft');
-    expect(row.send_lease_until).toBeNull();
-    expect(row.error_code).toBe('send_timeout');
+    expect(res.statusCode).toBe(200);
+    const ocr = await h.ocr(run.id, 0);
+    expect(ocr.phase).toBe('pending');
+    expect(ocr.send_lease_until).toBeNull();
+    expect(ocr.error_code).toBe('send_timeout');
+
+    // Следующий опрос досылает (пауза нулевая), заявка у RD та же.
+    rdRunTuning.sendBudgetMs = tuningSaved.sendBudgetMs;
+    await new Promise((r) => setTimeout(r, 1700)); // задержанный PUT у подставного RD дошёл
+    const after = (await h.getRun(run.id)).json();
+    expect(after.ocrRequests[0]).toMatchObject({ phase: 'submitted', errorCode: null });
+    expect(h.rd.requests.size).toBe(1);
   });
 
   // ─── Файлы изменились ─────────────────────────────────────────────────────
 
-  it('sha256 файла «как есть» не совпал — 409 file_changed, заявка в RD не заводится', async () => {
+  it('sha256 файла «как есть» не совпал — 409 file_changed, прогон остаётся черновиком, заявка в RD не заводится', async () => {
     const { docId, key, bytes } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     // Тот же размер, другое содержимое: размер сверку бы пропустил.
@@ -631,9 +785,24 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     expect(row.phase).toBe('draft');
     expect(row.send_lease_until).toBeNull();
     expect(row.error_code).toBe('file_changed');
+    expect((await h.ocr(run.id, 0)).phase).toBe('pending');
   });
 
-  it('вложение исчезло из хранилища — 409 file_changed; сбой хранилища — 409 storage_failed', async () => {
+  it('несколько файлов: изменился один — не уходит ни один (сверка до отправки)', async () => {
+    const { docId, keys, bytes } = await h.seedPhotos(3);
+    const run = await h.mustDraft(docId);
+    const changed = Buffer.from(bytes[2]!);
+    changed[changed.length - 1] = changed[changed.length - 1]! ^ 0xff;
+    hold.objects.set(keys[2]!, changed);
+
+    const res = await h.send(run.id);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe('file_changed');
+    expect(h.rd.count('create')).toBe(0);
+    expect((await h.row(run.id))!.phase).toBe('draft');
+  });
+
+  it('вложение исчезло из хранилища — 409 file_changed без S3-ключа; вернули — отправка проходит', async () => {
     const { docId, key, bytes } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     hold.objects.delete(key);
@@ -647,23 +816,31 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
   });
 
   it('неожиданный сбой после захвата аренды снимает её (не держит 6 минут): 500 rd_internal_error, в строке причина', async () => {
-    const { docId } = await h.seedSingle();
+    const { docId } = await h.seedCutSegment([1, 2]);
     const run = await h.mustDraft(docId);
-    // Состав испорчен так, что разбор после аренды падает TypeError (быстрая проверка это пропускает).
-    await h.sql`UPDATE rd_extraction_requests SET files = '{"bad": true}'::jsonb WHERE id = ${run.id}`;
-
-    const res = await h.send(run.id);
-    expect(res.statusCode).toBe(500);
-    expect(res.json().error).toBe('rd_internal_error');
+    // Сверка вырезок идёт SQL-запросом `execute`: он падает чужой ошибкой драйвера.
+    const spy = vi.spyOn(h.app.db, 'execute').mockRejectedValueOnce(
+      Object.assign(new Error('Failed query: select ... params: SECRET-PD'), {
+        cause: { code: '08006' },
+      }),
+    );
+    try {
+      const res = await h.send(run.id);
+      expect(res.statusCode).toBe(500);
+      expect(res.json().error).toBe('rd_internal_error');
+      expect(res.body).not.toContain('SECRET-PD');
+    } finally {
+      spy.mockRestore();
+    }
     const row = (await h.row(run.id))!;
+    expect(row.phase).toBe('draft');
     expect(row.send_lease_until).toBeNull();
     expect(row.error_code).toBe('send_internal_error');
     expect(h.rd.count('create')).toBe(0);
-    // журнал: имя ошибки и место, без текста сообщения
-    expect(h.logLines.join('\n')).toContain('TypeError');
+    expect(h.logLines.join('\n')).not.toContain('SECRET-PD');
   });
 
-  it('сбой хранилища (S3 503) — 409 storage_failed без S3-ключа, заявка в RD не заводится; потом отправка проходит', async () => {
+  it('сбой хранилища (S3 503) при сверке — 409 storage_failed без S3-ключа, заявка в RD не заводится; потом отправка проходит', async () => {
     const { docId, key } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     hold.s3Fail.add(key);
@@ -684,40 +861,28 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     expect((await h.send(run.id)).statusCode).toBe(200);
   });
 
-  it('upload_missing с file_index, которого нет в заявке, — обработанный отказ (bad_response), не 500', async () => {
-    const { docId } = await h.seedSingle();
-    const run = await h.mustDraft(docId);
-    h.rd.inject({ op: 'complete', status: 409, code: 'upload_missing', fileIndex: 7 });
-
-    const res = await h.send(run.id);
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error).toBe('rd_send_failed');
-    const row = (await h.row(run.id))!;
-    expect(row.phase).toBe('draft');
-    expect(row.error_code).toBe('bad_response');
-    expect(row.send_lease_until).toBeNull();
-  });
-
-  it('вторая загрузка перепроверяет файл: изменился между проверкой и загрузкой — заявка остаётся черновиком', async () => {
+  it('файл изменился между сверкой и отправкой файла — файл закрыт file_changed, заявка в RD не заводится', async () => {
     const { docId, key, bytes } = await h.seedSingle();
     const run = await h.mustDraft(docId);
-    // Между сверкой до POST и загрузкой файл подменили.
-    h.rd.inject({ op: 'create', delayMs: 300 });
-    const pending = h.send(run.id);
-    await vi.waitFor(() => expect(h.rd.count('create')).toBe(1));
+    // Чтения после сборки превью: 1-е — сверка до перехода, 2-е — чтение файла для отправки.
+    hold.reads.clear();
     const changed = Buffer.from(bytes);
     changed[0] = 0x00;
-    hold.objects.set(key, changed);
-    const res = await pending;
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error).toBe('file_changed');
-    expect(h.rd.count('upload')).toBe(0);
-    expect((await h.row(run.id))!.phase).toBe('draft');
+    hold.swap = { key, onRead: 2, bytes: changed };
+
+    const res = await h.send(run.id);
+    expect(res.statusCode).toBe(200);
+    const dto = res.json();
+    expect(dto.ocrRequests[0]).toMatchObject({ phase: 'finished', errorCode: 'file_changed' });
+    expect(dto.ocrRequests[0].errorMessage).toMatch(/изменился/);
+    expect(dto.phase).toBe('finished');
+    expect(dto.errorCode).toBe('file_changed');
+    expect(h.rd.count('create')).toBe(0);
   });
 
   // ─── Прогон исчез посреди отправки ────────────────────────────────────────
 
-  it('документ удалили посреди отправки — итоговый UPDATE пуст: best-effort cancel, ничего не сохранено', async () => {
+  it('документ удалили посреди отправки — запись файла пуста: best-effort cancel, 404, ничего не сохранено', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'complete', delayMs: 500 });
@@ -728,20 +893,21 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     const res = await pending;
     expect(res.statusCode).toBe(404);
     expect(await h.row(run.id)).toBeNull();
+    expect(await h.ocrRows(run.id)).toEqual([]);
     expect(h.rd.count('cancel')).toBe(1);
   });
 
-  it('итоговый UPDATE пуст, но строка уже submitted с тем же rd_request_id — cancel НЕ шлём', async () => {
+  it('запись файла пуста, но заявка уже submitted с тем же rd_request_id — cancel НЕ шлём', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.rd.inject({ op: 'complete', delayMs: 500 });
     const pending = h.send(run.id);
     await vi.waitFor(() => expect(h.rd.count('complete')).toBe(1));
     // «Другой отправитель после истёкшей аренды» успел раньше.
-    await h.sql`UPDATE rd_extraction_requests
+    await h.sql`UPDATE rd_ocr_requests
       SET phase = 'submitted', submitted_at = now(), send_lease_until = NULL, next_poll_at = now(),
           rd_state = 'uploaded'
-      WHERE id = ${run.id}`;
+      WHERE run_id = ${run.id}`;
 
     const res = await pending;
     expect(res.statusCode).toBe(200);
@@ -751,7 +917,7 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
 
   // ─── Секреты ──────────────────────────────────────────────────────────────
 
-  it('маркеры токена и ссылки не попадают в ответы маршрутов, error_message, строки прогона и вывод логгера', async () => {
+  it('маркеры токена и ссылки не попадают в ответы маршрутов, error_message, строки прогона и заявок файлов и вывод логгера', async () => {
     await h.reset({ token: TOKEN, signaturePrefix: SIG });
     const bodies: string[] = [];
     const keep = <T extends { body: string }>(res: T): T => {
@@ -764,7 +930,7 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
         h.rd.inject({
           op: 'create',
           status: 429,
-          code: 'rate_limited',
+          code: 'client_backlog_full',
           message: leaky(),
           retryAfter: 9,
         }),
@@ -781,7 +947,6 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
           status: 409,
           code: 'upload_missing',
           message: leaky(),
-          fileIndex: 0,
           times: 2,
         }),
       () =>
@@ -797,16 +962,18 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
       keep(await h.send(run.id));
       keep(await h.getRun(run.id));
       keep(await h.runs(docId));
-      if ((await h.row(run.id))?.phase === 'draft') {
-        h.rd.clearFailures();
-        keep(await h.send(run.id)); // и удачный повтор
-        keep(await h.getRun(run.id));
-      }
+      // и удачная досылка после паузы
+      h.rd.clearFailures();
+      await h.makeSendDue(run.id);
+      keep(await h.getRun(run.id));
     }
 
     const rows = await h.sql<{ j: string }[]>`
       SELECT (to_jsonb(r) - 'result_raw')::text AS j FROM rd_extraction_requests r
-      WHERE id = ANY(${runIds}::uuid[])`;
+      WHERE id = ANY(${runIds}::uuid[])
+      UNION ALL
+      SELECT (to_jsonb(o) - 'result_raw')::text AS j FROM rd_ocr_requests o
+      WHERE run_id = ANY(${runIds}::uuid[])`;
     const everything = [...bodies, ...rows.map((r) => r.j), h.logLines.join('\n')].join('\n');
     for (const marker of FORBIDDEN) {
       expect(everything, `маркер «${marker}» просочился`).not.toContain(marker);
@@ -815,89 +982,5 @@ suite('прогоны RD: отправка (реальный PostgreSQL)', () =>
     expect(everything).toMatch(/\[(ссылка|скрыто|токен|подпись)\]/);
     expect(bodies.length).toBeGreaterThan(20);
     expect(h.logLines.length).toBeGreaterThan(0);
-  });
-
-  it('маркеры секретов не просачиваются и в ветках опроса и отмены (статус, результат, cancel)', async () => {
-    await h.reset({ token: TOKEN, signaturePrefix: SIG });
-    const bodies: string[] = [];
-    const keep = <T extends { body: string }>(res: T): T => {
-      bodies.push(res.body);
-      return res;
-    };
-    type Case = { act: 'poll' | 'cancel'; terminal?: true; arm: () => void };
-    const inj = (spec: Parameters<typeof h.rd.inject>[0]) => () => void h.rd.inject(spec);
-    const cases: Case[] = [
-      {
-        act: 'poll',
-        arm: inj({ op: 'status', status: 403, code: 'scope_forbidden', message: leaky() }),
-      },
-      { act: 'poll', arm: inj({ op: 'status', status: 500, message: leaky(), times: 4 }) },
-      { act: 'poll', arm: inj({ op: 'status', status: 404, envelope: 'html', message: leaky() }) },
-      {
-        act: 'poll',
-        arm: inj({ op: 'status', status: 404, code: 'request_not_found', message: leaky() }),
-      },
-      {
-        act: 'poll',
-        terminal: true,
-        arm: inj({ op: 'result', status: 409, code: 'result_not_ready', message: leaky() }),
-      },
-      {
-        act: 'poll',
-        terminal: true,
-        arm: inj({ op: 'result', status: 410, code: 'result_missing', message: leaky() }),
-      },
-      {
-        act: 'poll',
-        terminal: true,
-        arm: inj({ op: 'result', status: 500, message: leaky(), times: 4 }),
-      },
-      {
-        act: 'poll',
-        terminal: true,
-        arm: inj({ op: 'result', status: 401, code: 'invalid_principal', message: leaky() }),
-      },
-      { act: 'cancel', arm: inj({ op: 'cancel', status: 500, message: leaky(), times: 4 }) },
-      {
-        act: 'cancel',
-        arm: inj({ op: 'cancel', status: 403, code: 'project_forbidden', message: leaky() }),
-      },
-      {
-        act: 'cancel',
-        arm: inj({ op: 'cancel', status: 404, code: 'request_not_found', message: leaky() }),
-      },
-    ];
-    const runIds: string[] = [];
-    for (const c of cases) {
-      h.rd.clearFailures();
-      const { docId } = await h.seedSingle();
-      const run = await h.mustDraft(docId);
-      const sent = await h.mustSend(run.id);
-      runIds.push(run.id);
-      if (c.terminal) h.rd.advance(sent.rdRequestId as string, 10);
-      c.arm();
-      if (c.act === 'poll') {
-        keep(await h.getRun(run.id));
-        h.rd.clearFailures();
-        await h.makePollDue(run.id);
-        keep(await h.getRun(run.id)); // и последующий удачный опрос
-      } else {
-        keep(await h.cancel(run.id));
-      }
-      keep(await h.runs(docId));
-    }
-
-    const rows = await h.sql<{ j: string }[]>`
-      SELECT (to_jsonb(r) - 'result_raw')::text AS j FROM rd_extraction_requests r
-      WHERE id = ANY(${runIds}::uuid[])`;
-    const everything = [...bodies, ...rows.map((r) => r.j), h.logLines.join('\n')].join('\n');
-    for (const marker of FORBIDDEN) {
-      expect(everything, `маркер «${marker}» просочился`).not.toContain(marker);
-    }
-    expect(everything).toMatch(/\[(ссылка|скрыто|токен|подпись)\]/);
-    // Ветки действительно отработали: отказы RD дошли до строк прогонов.
-    expect(rows.some((r) => /"error_code":\s*"abandoned_local"/.test(r.j))).toBe(true);
-    expect(rows.some((r) => /"error_code":\s*"result_missing"/.test(r.j))).toBe(true);
-    expect(rows.some((r) => /"error_code":\s*"request_not_found"/.test(r.j))).toBe(true);
   });
 });

@@ -1,20 +1,22 @@
-// Прогоны документа через RD (служебное окно, только admin): список, черновик,
+// Прогоны документа через RD OCR v1 (служебное окно, только admin): список, черновик,
 // чтение, результат, отмена. Отправка — runs-send.ts, опрос — runs-poll.ts.
 //
-// Жизненный цикл строки `rd_extraction_requests`:
-//   draft     — превью собрано (тело POST заморожено строкой), в RD ничего нет
-//               или заявка заведена, но не подтверждена (`rd_request_id` есть);
-//   submitted — заявка принята RD, состояние ведёт опрос;
-//   finished  — результат получен или прогон закрыт с ошибкой.
+// Жизненный цикл строки `rd_extraction_requests` (прогон — сводная запись):
+//   draft     — превью собрано: состав, проверки, по заявке на КАЖДЫЙ файл в
+//               `rd_ocr_requests` (`pending`, замороженное тело POST файла); в RD ничего нет;
+//   submitted — «Отправить» нажата: файлы уходят в RD по одному, неотправленные досылает
+//               опрос, состояние каждого файла — в `rd_ocr_requests`;
+//   finished  — все файлы завершены (результат OCR или закрыты с кодом), либо прогон закрыт
+//               локально (отмена, RD недоступен по доступу).
 // Один незавершённый прогон на документ (частичный уникальный индекс), поэтому
 // «Собрать превью» заменяет прежний черновик, а отправленный незавершённый
 // прогон не трогает (409).
 //
-// Результат RD пишется ТОЛЬКО в таблицы RD; документ, позиции и статусы не
+// Результат RD пишется ТОЛЬКО в таблицы окна; документ, позиции и статусы не
 // меняются. Все HTTP-вызовы к RD — вне транзакций БД.
 
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, lt, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, lt, ne, sql } from 'drizzle-orm';
 import type {
   RdCancelResponse,
   RdRunDetail,
@@ -22,26 +24,35 @@ import type {
   RdRunsResponse,
 } from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
-import { rdExtractionFiles, rdExtractionRequests as t, sourceDocuments } from '../../db/schema.js';
-import { getRdPromptHint } from '../settings/app-settings.js';
+import {
+  rdExtractionFiles,
+  rdExtractionRequests as t,
+  rdOcrRequests as o,
+  sourceDocuments,
+} from '../../db/schema.js';
 import { runRdChecks } from './checks.js';
 import { createRdClient, RD_JSON_WORST_CASE_MS } from './client.js';
 import { getRdConfig, type RdConfigured } from './config.js';
-import { resolveRdComposition } from './composition.js';
+import { resolveRdComposition, type RdBlocker } from './composition.js';
 import { RdError } from './errors.js';
+import { listExtractionRaws } from './extractions-dto.js';
 import { runInRdSlot } from './limiter.js';
 import { materializeComposition, RdAbortedError } from './materialize.js';
-import { buildRdRequestBody, shouldIncludeOcrText } from './request-body.js';
+import { buildRdOcrRequestBody } from './request-body.js';
 import {
+  buildRunDetail,
+  loadOcrRows,
   loadRun,
   SUMMARY_COLS,
-  toRunDetail,
   toRunsResponse,
+  type OcrRow,
   type RdStoredFile,
+  type RunRow,
 } from './runs-dto.js';
 import { RD_DRAFT_MAX_AGE_HOURS, RdRunError, rdRunTuning } from './runs-errors.js';
 import {
   cancelQuietly,
+  closeRunIfDone,
   describeUnexpected,
   isRdAccessDenied,
   storableStatus,
@@ -70,32 +81,38 @@ export async function listRuns(db: Db, documentId: string): Promise<RdRunsRespon
     .from(t)
     .where(eq(t.sourceDocumentId, documentId))
     .orderBy(desc(t.createdAt), desc(t.id));
-  return toRunsResponse(getRdConfig(), rows);
+  return toRunsResponse(db, getRdConfig(), rows);
 }
 
 /**
- * Прогон для окна. В RD НЕ ходит (окно опрашивает черновик раз в 5 с): чтение
- * только из БД и настроек. Опрос отправленного прогона — runs-poll.ts.
+ * Прогон для окна. В RD НЕ ходит (окно опрашивает прогон раз в 5 с): чтение только из БД и
+ * настроек. Опрос отправленного прогона и досылка файлов — runs-poll.ts.
  */
 export async function getRunDetail(db: Db, runId: string): Promise<RdRunDetail> {
   const row = await loadRun(db, runId);
   if (!row) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
-  const currentHint = row.phase === 'draft' ? await getRdPromptHint() : undefined;
-  return toRunDetail(row, { config: getRdConfig(), currentHint });
+  return buildRunDetail(db, row, getRdConfig());
 }
 
-/** Тело результата как пришло от RD и его ETag. */
+/**
+ * Тела результатов OCR по файлам как пришли от RD (у файла без результата — null) и сырые
+ * ответы OpenRouter по попыткам извлечения. Результата нет ни у одного файла — 404.
+ */
 export async function getRunResult(db: Db, runId: string): Promise<RdRunResultResponse> {
-  const [row] = await db
-    .select({ resultRaw: t.resultRaw, resultEtag: t.resultEtag })
-    .from(t)
-    .where(eq(t.id, runId))
-    .limit(1);
-  if (!row) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
-  if (row.resultRaw === null) {
+  const [run] = await db.select({ id: t.id }).from(t).where(eq(t.id, runId)).limit(1);
+  if (!run) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
+  const files = await db
+    .select({ fileIndex: o.fileIndex, resultRaw: o.resultRaw, resultEtag: o.resultEtag })
+    .from(o)
+    .where(eq(o.runId, runId))
+    .orderBy(asc(o.fileIndex));
+  if (files.every((f) => f.resultRaw === null)) {
     throw new RdRunError('result_not_found', 404, 'У прогона нет сохранённого результата');
   }
-  return { resultRaw: row.resultRaw, resultEtag: row.resultEtag };
+  return {
+    files,
+    extractionRaws: await listExtractionRaws(runId, db),
+  };
 }
 
 // ─── Черновик ───────────────────────────────────────────────────────────────
@@ -255,14 +272,16 @@ async function buildDraft(
     throw capabilitiesFailure(err) ?? err;
   }
 
-  const hint = await getRdPromptHint();
   const composition = await resolveRdComposition(db, documentId);
-  let blockers = [...composition.blockers];
+  let blockers: RdBlocker[] = [...composition.blockers];
   let materialFiles: Awaited<ReturnType<typeof materializeComposition>>['files'] = [];
   if (blockers.length === 0) {
     try {
+      // Лимит RD (`max_file_bytes`) — на КАЖДЫЙ файл (итог — в `runRdChecks`); здесь он же —
+      // предел чтения одного вложения до скачивания (вместе с фиксированным потолком окна).
+      // Общего предела на все файлы у RD v1 нет: сумма вложений память не определяет.
       const mat = await materializeComposition(composition.files, {
-        maxTotalBytes: caps.maxFileBytes,
+        maxFileBytes: caps.maxFileBytes,
         signal: budget,
       });
       materialFiles = mat.files;
@@ -289,16 +308,49 @@ async function buildDraft(
   // Состав с блокировками — «состав не собран»: частичный список файлов окно не показывает.
   if (blockers.length > 0) materialFiles = [];
 
+  // Тело POST — на каждый файл, готовой строкой (превью = отправленному). Кривой вход
+  // (имя длиннее 1024 символов и т. п.) — блокировка с причиной, а не 500.
+  const runId = randomUUID();
+  const externalRequestId = `matcheck:sd:${documentId}:${runId}`;
+  const ocrRows: Array<{ fileIndex: number; externalRequestId: string; requestBody: string }> = [];
+  try {
+    for (const f of materialFiles) {
+      const key = `${externalRequestId}:f${f.fileIndex}`;
+      ocrRows.push({
+        fileIndex: f.fileIndex,
+        externalRequestId: key,
+        requestBody: buildRdOcrRequestBody({
+          externalRequestId: key,
+          externalProjectId: config.externalProjectId,
+          projectName: config.projectName,
+          file: {
+            name: f.name,
+            displayName: f.name,
+            mime: f.mime,
+            size: f.size,
+            sha256: f.sha256,
+          },
+        }),
+      });
+    }
+  } catch (err) {
+    ocrRows.length = 0;
+    materialFiles = [];
+    blockers = [
+      ...blockers,
+      {
+        code: 'request_body_invalid',
+        message: `Заявку RD для файла собрать нельзя: ${err instanceof Error ? err.message : 'неверные данные'}`,
+      },
+    ];
+  }
+
   const checks = runRdChecks({
     limits: {
       enabled: caps.enabled,
       maxFileBytes: caps.maxFileBytes,
       maxPages: caps.maxPages,
-      maxFiles: caps.maxFiles,
       allowedMimeTypes: caps.allowedMimeTypes,
-      maxPromptHintChars: caps.maxPromptHintChars,
-      resultSchemaVersion: caps.resultSchemaVersion,
-      features: caps.features,
     },
     files: materialFiles.map((f) => ({
       name: f.name,
@@ -306,28 +358,9 @@ async function buildDraft(
       size: f.size,
       pageCount: f.pageCount,
     })),
-    promptHint: hint,
     blockers,
   });
 
-  const runId = randomUUID();
-  const externalRequestId = `matcheck:sd:${documentId}:${runId}`;
-  const requestBody =
-    materialFiles.length > 0
-      ? buildRdRequestBody({
-          externalRequestId,
-          externalProjectId: config.externalProjectId,
-          projectName: config.projectName,
-          promptHint: hint,
-          includeOcrText: shouldIncludeOcrText(caps.features),
-          files: materialFiles.map((f) => ({
-            name: f.name,
-            mime: f.mime,
-            size: f.size,
-            sha256: f.sha256,
-          })),
-        })
-      : '';
   const stored: RdStoredFile[] = materialFiles.map((f) => ({
     file_index: f.fileIndex,
     name: f.name,
@@ -342,13 +375,12 @@ async function buildDraft(
   }));
 
   // Короткая транзакция под замком документа: сборка — выше, вне замка.
-  let dropped: Array<{ id: string; rdRequestId: string | null }>;
   try {
-    dropped = await db.transaction(async (tx) => {
+    await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rd-draft:${documentId}`}))`);
 
       // Черновики старше суток (любых документов) со свободной арендой — мусор окна.
-      const stale = await tx
+      await tx
         .delete(t)
         .where(
           and(
@@ -357,7 +389,7 @@ async function buildDraft(
             draftFreeLease,
           ),
         )
-        .returning({ id: t.id, rdRequestId: t.rdRequestId });
+        .returning({ id: t.id });
 
       // Черновик документа, появившийся после начала нашей сборки, — чужой свежий: не затираем.
       const [newer] = await tx
@@ -379,10 +411,9 @@ async function buildDraft(
         );
       }
 
-      const replaced = await tx
+      await tx
         .delete(t)
-        .where(and(eq(t.sourceDocumentId, documentId), eq(t.phase, 'draft'), draftFreeLease))
-        .returning({ id: t.id, rdRequestId: t.rdRequestId });
+        .where(and(eq(t.sourceDocumentId, documentId), eq(t.phase, 'draft'), draftFreeLease));
 
       // Остался отправленный прогон или черновик с живой арендой — откат (удаления выше отменятся).
       await assertNoBlockingRun(tx, documentId);
@@ -392,14 +423,25 @@ async function buildDraft(
         sourceDocumentId: documentId,
         phase: 'draft',
         externalRequestId,
-        requestBody,
-        promptHint: hint,
+        // Тела POST — у заявок файлов (`rd_ocr_requests`): у прогона целиком тела нет.
+        requestBody: '',
         files: stored as unknown as Record<string, unknown>[],
         checks,
         createdBy: p.userId,
         // Не `now()` (начало транзакции): сравнение с началом чужой сборки идёт по часам БД.
         createdAt: sql`clock_timestamp()`,
       });
+      // Заявка на каждый файл: `pending`, тело заморожено.
+      if (ocrRows.length > 0) {
+        await tx.insert(o).values(
+          ocrRows.map((r) => ({
+            runId,
+            fileIndex: r.fileIndex,
+            externalRequestId: r.externalRequestId,
+            requestBody: r.requestBody,
+          })),
+        );
+      }
       // Байты вырезок — отдельными короткими запросами, по одному файлу.
       for (const f of materialFiles) {
         if (f.method !== 'cut') continue;
@@ -410,7 +452,6 @@ async function buildDraft(
           bytes: f.bytes,
         });
       }
-      return [...stale, ...replaced];
     });
   } catch (err) {
     if (err instanceof RdRunError) throw err;
@@ -428,15 +469,6 @@ async function buildDraft(
     throw err;
   }
 
-  // Заявки удалённых черновиков закрываем у RD (вне транзакции, best effort).
-  await Promise.all(
-    dropped.map((d) =>
-      d.rdRequestId
-        ? cancelQuietly(client, d.rdRequestId, log, { run_id: d.id, document_id: documentId })
-        : Promise.resolve(),
-    ),
-  );
-
   log.info(
     {
       run_id: runId,
@@ -450,16 +482,16 @@ async function buildDraft(
 
   const row = await loadRun(db, runId);
   if (!row) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
-  return toRunDetail(row, { config, currentHint: hint });
+  return buildRunDetail(db, row, config);
 }
 
 // ─── Отмена ─────────────────────────────────────────────────────────────────
 
 /**
- * Черновик — удаляется (аренда занята — 409; была заявка в RD — отменяем её
- * «на всякий случай»). Отправленный — отмена в RD + отметка; состояние дальше
- * ведёт опрос. Недоступен по доступу (401/403, RD не настроен) — закрывается
- * локально (`abandoned_local`). Завершённый — 409.
+ * Черновик — удаляется (аренда занята — 409). Отправленный — по файлам: неотправленные
+ * закрываются локально, отправленные получают `POST /cancel` в RD и закрываются по опросу.
+ * RD недоступен по доступу (401/403, не настроен) — файл закрывается локально
+ * (`abandoned_local`). Завершённый — 409.
  */
 export async function cancelRun(db: Db, runId: string, log: RdLog): Promise<RdCancelResponse> {
   const config = getRdConfig();
@@ -474,17 +506,11 @@ export async function cancelRun(db: Db, runId: string, log: RdLog): Promise<RdCa
       if (row.leaseLive) {
         throw new RdRunError('send_in_progress', 409, 'Идёт отправка — отменить сейчас нельзя');
       }
-      const [gone] = await db
+      const gone = await db
         .delete(t)
         .where(and(eq(t.id, runId), eq(t.phase, 'draft'), draftFreeLease))
-        .returning({ rdRequestId: t.rdRequestId });
-      if (gone) {
-        if (gone.rdRequestId && config.configured) {
-          await cancelQuietly(createRdClient(config), gone.rdRequestId, log, {
-            run_id: runId,
-            document_id: row.sourceDocumentId,
-          });
-        }
+        .returning({ id: t.id });
+      if (gone.length > 0) {
         log.info({ run_id: runId, document_id: row.sourceDocumentId }, 'rd: черновик удалён');
         return { deleted: true };
       }
@@ -496,61 +522,139 @@ export async function cancelRun(db: Db, runId: string, log: RdLog): Promise<RdCa
   throw new RdRunError('send_in_progress', 409, 'Прогон меняется — повторите отмену');
 }
 
-async function closeFinished(
+/** Закрыть файл локально (условно: завершённый не трогаем). Возвращает, записал ли этот вызов. */
+async function closeFileLocally(
   db: Db,
-  runId: string,
-  fields: { errorCode: string; errorMessage: string },
-): Promise<void> {
-  await db
-    .update(t)
+  fileId: string,
+  f: { errorCode: string; errorMessage: string; onlyPending?: boolean },
+): Promise<boolean> {
+  const rows = await db
+    .update(o)
     .set({
       phase: 'finished',
-      errorCode: fields.errorCode,
-      errorMessage: fields.errorMessage,
+      errorCode: f.errorCode,
+      errorMessage: f.errorMessage,
       finishedAt: sql`now()`,
       nextPollAt: null,
+      nextSendAt: null,
       sendLeaseUntil: null,
+      cancelRequestedAt: sql`coalesce(${o.cancelRequestedAt}, now())`,
     })
-    .where(and(eq(t.id, runId), eq(t.phase, 'submitted')));
+    .where(
+      and(
+        eq(o.id, fileId),
+        f.onlyPending
+          ? and(
+              eq(o.phase, 'pending'),
+              sql`(${o.sendLeaseUntil} IS NULL OR ${o.sendLeaseUntil} < now())`,
+            )
+          : ne(o.phase, 'finished'),
+      ),
+    )
+    .returning({ id: o.id });
+  return rows.length > 0;
 }
 
 async function cancelSubmitted(
   db: Db,
-  row: NonNullable<Awaited<ReturnType<typeof loadRun>>>,
+  row: RunRow,
   config: ReturnType<typeof getRdConfig>,
   log: RdLog,
 ): Promise<RdCancelResponse> {
   const runId = row.id;
   const fields = { run_id: runId, document_id: row.sourceDocumentId };
-  const abandon = async (why: string) => {
-    await closeFinished(db, runId, {
-      errorCode: 'abandoned_local',
-      errorMessage: `${why} Прогон закрыт у нас; заявка в RD могла продолжить работу.`,
+  const files = (await loadOcrRows(db, runId)).filter((f) => f.phase !== 'finished');
+
+  // Файл отправляется прямо сейчас (аренда жива): отменить нельзя, как и черновик на отправке.
+  if (files.some((f) => f.phase === 'pending' && f.leaseLive)) {
+    throw new RdRunError('send_in_progress', 409, 'Идёт отправка — отменить сейчас нельзя');
+  }
+
+  // Неотправленные файлы — локально. Если заявка в RD уже заведена (отправка оборвалась),
+  // закрываем и её.
+  let raced = false;
+  for (const f of files.filter((x) => x.phase === 'pending')) {
+    const closed = await closeFileLocally(db, f.id, {
+      errorCode: 'canceled_local',
+      errorMessage: 'Отменён до отправки в RD.',
+      onlyPending: true,
     });
-    log.warn(
-      { ...fields, request_id: row.rdRequestId, error_code: 'abandoned_local' },
-      'rd: закрыт локально',
-    );
-    return reload(db, runId, config);
+    if (!closed) {
+      raced = true;
+      continue;
+    }
+    if (f.rdRequestId && config.configured) {
+      await cancelQuietly(createRdClient(config), f.rdRequestId, log, {
+        ...fields,
+        file_index: f.fileIndex,
+      });
+    }
+  }
+  if (raced) {
+    throw new RdRunError('send_in_progress', 409, 'Идёт отправка — отменить сейчас нельзя');
+  }
+
+  // Отправленные — `POST /cancel` каждому; состояние дальше ведёт опрос.
+  let failure: RdRunError | null = null;
+  for (const f of files.filter((x) => x.phase === 'submitted')) {
+    const err = await cancelFileInRd(db, { row, file: f, config, log, fields });
+    failure ??= err;
+  }
+
+  // Отметка отмены прогона — только если RD принял отмену у всех (отказ — отметки нет, как раньше).
+  if (!failure) {
+    await db
+      .update(t)
+      .set({ cancelRequestedAt: sql`coalesce(${t.cancelRequestedAt}, now())` })
+      .where(and(eq(t.id, runId), eq(t.phase, 'submitted')));
+  }
+  await closeRunIfDone(db, runId);
+  if (failure) throw failure;
+  const fresh = await loadRun(db, runId);
+  if (!fresh) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
+  return buildRunDetail(db, fresh, config);
+}
+
+/** Отмена одной заявки в RD. Возвращает отказ, который нужно показать (после обработки остальных файлов). */
+async function cancelFileInRd(
+  db: Db,
+  p: {
+    row: RunRow;
+    file: OcrRow;
+    config: ReturnType<typeof getRdConfig>;
+    log: RdLog;
+    fields: { run_id: string; document_id: string };
+  },
+): Promise<RdRunError | null> {
+  const { file, config, log } = p;
+  const fields = { ...p.fields, file_index: file.fileIndex, request_id: file.rdRequestId };
+  const abandon = async (why: string) => {
+    await closeFileLocally(db, file.id, {
+      errorCode: 'abandoned_local',
+      errorMessage: `${why} Заявка закрыта у нас; в RD она могла продолжить работу.`,
+    });
+    log.warn({ ...fields, error_code: 'abandoned_local' }, 'rd: файл закрыт локально');
+    return null;
   };
 
   // RD не настроен — вызывать нечем, документ освобождаем локально.
   if (!config.configured) return abandon('RD не настроен — отмену отправить некуда.');
-  if (!row.rdRequestId) return abandon('У прогона нет заявки в RD.');
+  if (!file.rdRequestId) return abandon('У заявки файла нет номера в RD.');
 
   // Последний опрос упёрся в отказ по доступу: пробуем отмену ещё раз (доступ могли вернуть),
   // но коротко и без шума — не получилось, закрываем локально.
-  const accessWasDenied = row.errorCode === RD_ACCESS_DENIED_CODE;
+  const accessWasDenied = file.errorCode === RD_ACCESS_DENIED_CODE;
   try {
-    const { status, xRequestId } = await createRdClient(config).cancelRequest(row.rdRequestId, {
+    const { status, xRequestId } = await createRdClient(config).cancelRequest(file.rdRequestId, {
       signal: AbortSignal.timeout(
         accessWasDenied ? rdRunTuning.bestEffortCancelMs : RD_JSON_WORST_CASE_MS,
       ),
+      fileIndex: file.fileIndex,
     });
     await db
-      .update(t)
+      .update(o)
       .set({
-        cancelRequestedAt: sql`coalesce(${t.cancelRequestedAt}, now())`,
+        cancelRequestedAt: sql`coalesce(${o.cancelRequestedAt}, now())`,
         // Следующее чтение прогона сразу спросит RD о состоянии.
         nextPollAt: sql`now()`,
         errorCode: null,
@@ -558,62 +662,49 @@ async function cancelSubmitted(
         lastXRequestId: xRequestId,
         ...(status ? { rdState: status.state, lastStatus: storableStatus(status.raw) } : {}),
       })
-      .where(and(eq(t.id, runId), eq(t.phase, 'submitted')));
+      .where(and(eq(o.id, file.id), eq(o.phase, 'submitted')));
     log.info(
-      {
-        ...fields,
-        request_id: row.rdRequestId,
-        rd_state: status?.state ?? null,
-        x_request_id: xRequestId,
-      },
+      { ...fields, rd_state: status?.state ?? null, x_request_id: xRequestId },
       'rd: отмена отправлена',
     );
+    return null;
   } catch (err) {
     if (!(err instanceof RdError)) throw err;
     if (isRdAccessDenied(err)) {
       return abandon(`RD отказал в доступе при отмене (${err.message}).`);
     }
     if (err.httpStatus === 404 && err.code === 'request_not_found') {
-      await closeFinished(db, runId, {
-        errorCode: 'request_not_found',
-        errorMessage: `RD не знает такой заявки (${err.message}).`,
-      });
-      return reload(db, runId, config);
+      await db
+        .update(o)
+        .set({
+          phase: 'finished',
+          errorCode: 'request_not_found',
+          errorMessage: `RD не знает такой заявки (${err.message}).`,
+          finishedAt: sql`now()`,
+          nextPollAt: null,
+          sendLeaseUntil: null,
+        })
+        .where(and(eq(o.id, file.id), ne(o.phase, 'finished')));
+      return null;
     }
     if (accessWasDenied) {
       return abandon(`RD по-прежнему не принимает отмену (${err.message}).`);
     }
-    // RD недоступен (5xx, сеть, таймаут), а срок обработки у него давно вышел: заявка там уже
+    // RD недоступен (5xx, сеть, таймаут), а предел ожидания заявки давно вышел: заявка там уже
     // терминальна, теряется лишь результат, который не забрать, — не держим документ вечно.
     // 429 — RD жив, просто просит подождать: этот случай закрытием не решаем.
-    if (err.httpStatus !== 429 && row.abandonable) {
-      return abandon(`RD не отвечает на отмену (${err.message}), а срок обработки заявки вышел.`);
+    if (err.httpStatus !== 429 && file.abandonable) {
+      return abandon(`RD не отвечает на отмену (${err.message}), а предел ожидания заявки вышел.`);
     }
     log.warn(
-      {
-        ...fields,
-        request_id: row.rdRequestId,
-        error_code: err.code,
-        x_request_id: err.xRequestId,
-      },
+      { ...fields, error_code: err.code, x_request_id: err.xRequestId },
       'rd: отмена не удалась',
     );
-    throw new RdRunError(
+    return new RdRunError(
       'rd_cancel_failed',
       409,
       `Не удалось отправить отмену в RD: ${err.message}`,
       err.retryAfterSec,
     );
   }
-  return reload(db, runId, config);
-}
-
-async function reload(
-  db: Db,
-  runId: string,
-  config: ReturnType<typeof getRdConfig>,
-): Promise<RdRunDetail> {
-  const row = await loadRun(db, runId);
-  if (!row) throw new RdRunError('run_not_found', 404, 'Прогон не найден');
-  return toRunDetail(row, { config, currentHint: undefined });
 }

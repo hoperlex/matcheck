@@ -1,7 +1,7 @@
 /**
  * RD Web, блок Б2: состав файла заявки на реальной БД — сегмент пакета,
  * накладная без сегмента, одиночный УПД, М-15; блокировки состава; связка
- * «состав → байты → проверки → тело запроса».
+ * «состав → байты → проверки → тело запроса каждого файла» (RD OCR v1: заявка на файл).
  *
  * Запуск: см. заголовок test/integration/upload-documents-characterization.int.test.ts.
  * Без TEST_DATABASE_URL набор пропускается. S3 подменён хелперами `s3.signer`.
@@ -24,7 +24,8 @@ vi.mock('../../src/domain/storage/s3.signer.js', () => ({
 const { resolveRdComposition } = await import('../../src/domain/rd/composition.js');
 const { materializeComposition } = await import('../../src/domain/rd/materialize.js');
 const { runRdChecks, evaluateCanSend } = await import('../../src/domain/rd/checks.js');
-const { buildRdRequestBody } = await import('../../src/domain/rd/request-body.js');
+const { buildRdOcrRequestBody, isValidRdExternalId } =
+  await import('../../src/domain/rd/request-body.js');
 const fx = await import('../fixtures/rd/files.js');
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
@@ -167,7 +168,7 @@ suite('состав файла для RD (реальный PostgreSQL)', () => {
       ]);
 
       // и вырезка по этому составу содержит ровно листы 2 и 3
-      const mat = await materializeComposition(res.files, { maxTotalBytes: 64 * 1024 * 1024 });
+      const mat = await materializeComposition(res.files, { maxFileBytes: 64 * 1024 * 1024 });
       expect(mat.blockers).toEqual([]);
       expect(fx.pdfPageTexts(mat.files[0]!.bytes!)).toEqual(['LIST-2', 'LIST-3']);
     });
@@ -184,7 +185,7 @@ suite('состав файла для RD (реальный PostgreSQL)', () => {
       expect(res.files).toHaveLength(1);
       expect(res.files[0]!.pages).toEqual([1, 2, 3]);
 
-      const mat = await materializeComposition(res.files, { maxTotalBytes: 64 * 1024 * 1024 });
+      const mat = await materializeComposition(res.files, { maxFileBytes: 64 * 1024 * 1024 });
       expect(mat.files[0]).toMatchObject({ method: 'as_is', name: 'all.pdf', pageCount: 3 });
       expect(mat.files[0]!.bytes).toBeUndefined();
     });
@@ -489,9 +490,9 @@ suite('состав файла для RD (реальный PostgreSQL)', () => {
     const MB = 1024 * 1024;
     const limits = {
       enabled: true,
+      /** Лимиты RD OCR v1 — на КАЖДЫЙ файл. */
       maxFileBytes: 64 * MB,
       maxPages: 50,
-      maxFiles: 50,
       allowedMimeTypes: [
         'application/pdf',
         'image/jpeg',
@@ -500,17 +501,15 @@ suite('состав файла для RD (реальный PostgreSQL)', () => {
         'image/webp',
         'image/bmp',
       ],
-      maxPromptHintChars: 2000,
-      resultSchemaVersion: 'rdweb.document_extraction.v2',
-      features: ['execution', 'page_items'],
     };
 
-    async function pipeline(docId: string, features: string[]) {
-      const lim = { ...limits, features };
+    async function pipeline(docId: string, lim = limits) {
       const composition = await resolveRdComposition(db, docId);
       const mat = composition.blockers.length
         ? { files: [], blockers: [] }
-        : await materializeComposition(composition.files, { maxTotalBytes: lim.maxFileBytes });
+        : await materializeComposition(composition.files, {
+            maxFileBytes: lim.maxFileBytes,
+          });
       const blockers = [...composition.blockers, ...mat.blockers];
       const checks = runRdChecks({
         limits: lim,
@@ -520,33 +519,35 @@ suite('состав файла для RD (реальный PostgreSQL)', () => {
           size: f.size,
           pageCount: f.pageCount,
         })),
-        promptHint: null,
         blockers,
       });
       return { mat, checks, verdict: evaluateCanSend(checks) };
     }
 
-    it('одиночный PDF: mime/size/sha256 в теле совпадают с байтами вложения', async () => {
+    it('одиночный PDF: mime/size/sha256 в теле файла совпадают с байтами вложения', async () => {
       const pdf = fx.pdfWithMarkers(3);
       const doc = await seedDoc('upd');
       await seedAtt(doc, { key: 'k/u.pdf', filename: 'УПД.pdf', bytes: pdf });
 
-      const { mat, verdict } = await pipeline(doc, ['execution']);
+      const { mat, verdict } = await pipeline(doc);
 
       expect(verdict).toEqual({ canSend: true, reason: null });
-      const body = buildRdRequestBody({
-        externalRequestId: `matcheck:sd:${doc}:${randomUUID()}`,
+      expect(mat.files).toHaveLength(1);
+      const f = mat.files[0]!;
+      const key = `matcheck:sd:${doc}:${randomUUID()}:f${f.fileIndex}`;
+      expect(isValidRdExternalId(key)).toBe(true);
+      const body = buildRdOcrRequestBody({
+        externalRequestId: key,
         externalProjectId: 'matcheck',
         projectName: 'MatCheck',
-        files: mat.files.map((f) => ({
-          name: f.name,
-          mime: f.mime,
-          size: f.size,
-          sha256: f.sha256,
-        })),
+        file: { name: f.name, displayName: f.name, mime: f.mime, size: f.size, sha256: f.sha256 },
       });
-      expect(JSON.parse(body)).toMatchObject({
+      expect(JSON.parse(body)).toEqual({
+        external_request_id: key,
+        external_project_id: 'matcheck',
+        project_name: 'MatCheck',
         file_name: 'УПД.pdf',
+        display_name: 'УПД.pdf',
         mime_type: 'application/pdf',
         size_bytes: pdf.length,
         sha256: createHash('sha256').update(pdf).digest('hex'),
@@ -557,49 +558,85 @@ suite('состав файла для RD (реальный PostgreSQL)', () => {
       const doc = await seedDoc('upd');
       await seedAtt(doc, { key: 'k/s.xlsx', filename: 'смета.xlsx', bytes: fx.xlsxBytes() });
 
-      const { mat, verdict } = await pipeline(doc, ['execution', 'files']);
+      const { mat, verdict } = await pipeline(doc);
 
       expect(mat.files).toEqual([]);
       expect(verdict.canSend).toBe(false);
       expect(verdict.reason).toMatch(/RD не принимает тип/);
     });
 
-    it('россыпь фото без features.files — отправить нельзя; с files — можно', async () => {
+    it('россыпь фото — отправить можно: один файл на заявку, у каждого своё тело и свой ключ :f<i>', async () => {
       const doc = await seedDoc('transport_waybill');
-      await seedAtt(doc, {
-        key: 'k/1.jpg',
-        filename: '1.jpg',
-        bytes: fx.jpegBytes(),
-        createdAt: '2026-11-01T10:00:00Z',
-      });
-      await seedAtt(doc, {
-        key: 'k/2.jpg',
-        filename: '2.jpg',
-        bytes: fx.jpegBytes(),
-        createdAt: '2026-11-01T10:01:00Z',
-      });
+      for (const i of [1, 2]) {
+        await seedAtt(doc, {
+          key: `k/${i}.jpg`,
+          filename: `${i}.jpg`,
+          bytes: Buffer.concat([fx.jpegBytes(), Buffer.from(`-${i}`)]),
+          createdAt: `2026-11-01T10:0${i}:00Z`,
+        });
+      }
 
-      const without = await pipeline(doc, ['execution']);
-      expect(without.verdict).toEqual({
-        canSend: false,
-        reason: 'RD пока принимает один файл; ждём выпуска files',
-      });
-
-      const withFiles = await pipeline(doc, ['execution', 'files']);
-      expect(withFiles.verdict.canSend).toBe(true);
-      expect(withFiles.mat.files.map((f) => f.fileIndex)).toEqual([0, 1]);
+      const res = await pipeline(doc);
+      expect(res.verdict).toEqual({ canSend: true, reason: null });
+      expect(res.mat.files.map((f) => f.fileIndex)).toEqual([0, 1]);
+      const bodies = res.mat.files.map((f) =>
+        JSON.parse(
+          buildRdOcrRequestBody({
+            externalRequestId: `matcheck:sd:${doc}:run:f${f.fileIndex}`,
+            externalProjectId: 'matcheck',
+            projectName: 'MatCheck',
+            file: {
+              name: f.name,
+              displayName: f.name,
+              mime: f.mime,
+              size: f.size,
+              sha256: f.sha256,
+            },
+          }),
+        ),
+      );
+      expect(bodies.map((b) => b.external_request_id)).toEqual([
+        `matcheck:sd:${doc}:run:f0`,
+        `matcheck:sd:${doc}:run:f1`,
+      ]);
+      expect(bodies.map((b) => b.file_name)).toEqual(['1.jpg', '2.jpg']);
+      expect(new Set(bodies.map((b) => b.sha256)).size).toBe(2);
+      for (const b of bodies) expect(b).not.toHaveProperty('files');
     });
 
-    it('сумма вложений больше лимита RD — блокировка без чтения из S3', async () => {
+    it('лимит RD — на каждый файл: сумма больше лимита не мешает, файл больше лимита — блокирует', async () => {
+      const doc = await seedDoc('transport_waybill');
+      for (const [i, extra] of [0, 0, 200].entries()) {
+        await seedAtt(doc, {
+          key: `k/p${i}.jpg`,
+          filename: `p${i}.jpg`,
+          bytes: Buffer.concat([fx.jpegBytes(), Buffer.alloc(extra), Buffer.from(`-${i}`)]),
+          createdAt: `2026-11-01T10:0${i}:00Z`,
+        });
+      }
+      // Файлы ≈ 66, 66 и 266 байт: вместе 398, но лимит — на каждый файл.
+      const ok = await pipeline(doc, { ...limits, maxFileBytes: 300 });
+      expect(ok.verdict.canSend).toBe(true);
+      expect(ok.mat.files).toHaveLength(3);
+      // Лимит 150: третий файл больше (отсекается ДО скачивания по размеру из БД: предел чтения —
+      // меньшее из потолка окна и лимита RD), первые два — в порядке (вместе 398 < 3 × 150).
+      const tooBig = await pipeline(doc, { ...limits, maxFileBytes: 150 });
+      expect(tooBig.verdict.canSend).toBe(false);
+      expect(tooBig.verdict.reason).toMatch(/больше предела чтения/);
+      expect(tooBig.verdict.reason).toContain('p2.jpg');
+      expect(tooBig.verdict.reason).not.toContain('p0.jpg');
+    });
+
+    it('одно вложение больше предела чтения — блокировка без чтения из S3', async () => {
       const doc = await seedDoc('upd');
       // размер в БД огромный, байтов в S3 нет вовсе: чтение упало бы исключением
       await seedAtt(doc, { key: 'k/huge.pdf', filename: 'huge.pdf', size: 70 * MB });
 
-      const { mat, verdict } = await pipeline(doc, ['execution']);
+      const { mat, verdict } = await pipeline(doc);
 
       expect(mat.files).toEqual([]);
       expect(verdict.canSend).toBe(false);
-      expect(verdict.reason).toMatch(/больше лимита RD/);
+      expect(verdict.reason).toMatch(/huge\.pdf.*больше предела чтения/);
     });
   });
 });

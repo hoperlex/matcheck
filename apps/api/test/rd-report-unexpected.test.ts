@@ -12,7 +12,12 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as Sentry from '@sentry/node';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { describeUnexpected, reportUnexpected } from '../src/domain/rd/runs-util.js';
+import {
+  describeUnexpected,
+  isReported,
+  markReported,
+  reportUnexpected,
+} from '../src/domain/rd/runs-util.js';
 
 const MARKER = 'MARKERSIG_B3_14';
 // Искомые строки собираются из частей: Sentry прикладывает к кадрам стека строки исходника вокруг
@@ -116,5 +121,23 @@ describe('describeUnexpected: кадры стека без шапки с соо�
       stack_frames: [],
     });
     expect(describeUnexpected(null).stack_frames).toEqual([]);
+  });
+});
+
+describe('markReported / isReported: одно событие в Sentry на попытку', () => {
+  it('помеченная ошибка опознаётся; пометка невидима для ключей, JSON и журнала', () => {
+    const err = new Error('сбой');
+    expect(isReported(err)).toBe(false);
+    expect(markReported(err)).toBe(err);
+    expect(isReported(err)).toBe(true);
+    expect(Object.keys(err)).toEqual([]);
+    expect(JSON.stringify(err)).toBe('{}');
+  });
+
+  it('не-объекты пометить нельзя и ошибки не бросает: isReported — false', () => {
+    expect(markReported('строка')).toBe('строка');
+    expect(isReported('строка')).toBe(false);
+    expect(isReported(null)).toBe(false);
+    expect(isReported(undefined)).toBe(false);
   });
 });

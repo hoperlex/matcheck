@@ -1,15 +1,16 @@
 /**
- * RD Web, блок Б2 (чистые функции): тип по сигнатуре, подписи листов, тело
- * `POST /requests`, проверки против лимитов RD. Без БД и без S3.
+ * RD Web (чистые функции): тип по сигнатуре, подписи листов, тело `POST /requests` RD OCR
+ * v1 (один файл), проверки против лимитов RD на каждый файл. Без БД и без S3.
  */
 import { describe, expect, it } from 'vitest';
-import { evaluateCanSend, runRdChecks, type RdLimits } from '../src/domain/rd/checks.js';
-import { cutFileName, formatPageList } from '../src/domain/rd/composition.js';
 import {
-  buildRdRequestBody,
-  isValidRdExternalId,
-  shouldIncludeOcrText,
-} from '../src/domain/rd/request-body.js';
+  evaluateCanSend,
+  RD_MAX_FILES_PER_RUN,
+  runRdChecks,
+  type RdLimits,
+} from '../src/domain/rd/checks.js';
+import { cutFileName, formatPageList } from '../src/domain/rd/composition.js';
+import { buildRdOcrRequestBody, isValidRdExternalId } from '../src/domain/rd/request-body.js';
 import {
   describeUnsupportedType,
   hasLeadingBytesBeforePdf,
@@ -112,114 +113,109 @@ describe('подписи листов', () => {
   });
 });
 
-describe('buildRdRequestBody', () => {
+describe('buildRdOcrRequestBody (один файл на заявку)', () => {
   const base = {
     externalRequestId:
-      'matcheck:sd:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222',
+      'matcheck:sd:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222:f0',
     externalProjectId: 'matcheck',
     projectName: 'MatCheck',
   };
-  const f1 = { name: 'накладная.pdf', mime: 'application/pdf', size: 1234, sha256: 'a'.repeat(64) };
-  const f2 = { name: 'лист2.jpg', mime: 'image/jpeg', size: 99, sha256: 'b'.repeat(64) };
+  const file = {
+    name: 'накладная.pdf',
+    displayName: 'Накладная 123',
+    mime: 'application/pdf',
+    size: 1234,
+    sha256: 'a'.repeat(64),
+  };
 
-  it('один файл: поля файла в корне, порядок ключей зафиксирован', () => {
-    const body = buildRdRequestBody({ ...base, files: [f1] });
+  it('поля как в контракте OCR v1, порядок ключей зафиксирован', () => {
+    const body = buildRdOcrRequestBody({ ...base, file });
     expect(typeof body).toBe('string');
     expect(Object.keys(JSON.parse(body))).toEqual([
       'external_request_id',
       'external_project_id',
       'project_name',
-      'document_type',
       'file_name',
+      'display_name',
       'mime_type',
       'size_bytes',
       'sha256',
     ]);
-    expect(JSON.parse(body)).toMatchObject({
-      document_type: 'tabular',
+    expect(JSON.parse(body)).toEqual({
+      external_request_id: base.externalRequestId,
+      external_project_id: 'matcheck',
+      project_name: 'MatCheck',
       file_name: 'накладная.pdf',
+      display_name: 'Накладная 123',
+      mime_type: 'application/pdf',
       size_bytes: 1234,
+      sha256: 'a'.repeat(64),
     });
   });
 
-  it('без подсказки и без флага OCR — этих ключей нет; пробелы — тоже «нет»', () => {
-    for (const promptHint of [undefined, null, '', '   \n']) {
-      const body = buildRdRequestBody({ ...base, files: [f1], promptHint });
-      expect(body).not.toContain('prompt_hint');
-      expect(body).not.toContain('include_ocr_text');
-    }
-    const off = buildRdRequestBody({ ...base, files: [f1], includeOcrText: false });
-    expect(off).not.toContain('include_ocr_text');
-  });
-
-  it('подсказка и флаг идут в конце, подсказка раньше флага', () => {
-    const body = buildRdRequestBody({
-      ...base,
-      files: [f1],
-      promptHint: 'Договор ищи в шапке',
-      includeOcrText: true,
-    });
-    expect(Object.keys(JSON.parse(body)).slice(-2)).toEqual(['prompt_hint', 'include_ocr_text']);
-    expect(JSON.parse(body).include_ocr_text).toBe(true);
-    expect(JSON.parse(body).prompt_hint).toBe('Договор ищи в шапке');
-  });
-
-  it('несколько файлов: files[] вместо полей файла, у каждого четыре ключа по порядку', () => {
-    const body = buildRdRequestBody({ ...base, files: [f1, f2], promptHint: 'x' });
-    const parsed = JSON.parse(body);
-    expect(Object.keys(parsed)).toEqual([
-      'external_request_id',
-      'external_project_id',
-      'project_name',
-      'document_type',
-      'files',
+  it('полей v2 и режима распознавания нет: ни prompt_hint, ни files, ни document_type, ни recognition_mode', () => {
+    const body = buildRdOcrRequestBody({ ...base, file });
+    for (const gone of [
       'prompt_hint',
-    ]);
-    expect(parsed.file_name).toBeUndefined();
-    expect(parsed.files).toHaveLength(2);
-    expect(Object.keys(parsed.files[1])).toEqual([
-      'file_name',
-      'mime_type',
-      'size_bytes',
-      'sha256',
-    ]);
-    expect(parsed.files[1].file_name).toBe('лист2.jpg');
+      'files',
+      'document_type',
+      'include_ocr_text',
+      'recognition_mode',
+    ]) {
+      expect(body).not.toContain(gone);
+    }
+  });
+
+  it('sha256: null пишется явно; пустое display_name заменяется именем файла', () => {
+    const parsed = JSON.parse(
+      buildRdOcrRequestBody({ ...base, file: { ...file, sha256: null, displayName: '  ' } }),
+    );
+    expect(parsed.sha256).toBeNull();
+    expect(parsed.display_name).toBe('накладная.pdf');
   });
 
   it('строка детерминирована: два вызова — байт в байт', () => {
-    const input = { ...base, files: [f1, f2], promptHint: 'x', includeOcrText: true };
-    expect(buildRdRequestBody(input)).toBe(buildRdRequestBody(input));
+    expect(buildRdOcrRequestBody({ ...base, file })).toBe(buildRdOcrRequestBody({ ...base, file }));
   });
 
-  it('отвергает идентификаторы не по шаблону RD и пустой список файлов', () => {
-    expect(() => buildRdRequestBody({ ...base, externalRequestId: '-bad', files: [f1] })).toThrow();
-    expect(() => buildRdRequestBody({ ...base, externalRequestId: 'a b', files: [f1] })).toThrow();
-    expect(() => buildRdRequestBody({ ...base, externalProjectId: '', files: [f1] })).toThrow();
-    expect(() => buildRdRequestBody({ ...base, files: [] })).toThrow();
+  it('отвергает то, что RD заведомо отвергнет: идентификаторы, имя, размер, sha256', () => {
+    const bad = (over: Partial<typeof base>, f: Partial<typeof file> = {}) =>
+      expect(() =>
+        buildRdOcrRequestBody({ ...base, ...over, file: { ...file, ...f } } as never),
+      ).toThrow();
+    bad({ externalRequestId: '-bad' });
+    bad({ externalRequestId: 'a b' });
+    bad({ externalRequestId: 'a|b' });
+    bad({ externalProjectId: '' });
+    bad({}, { name: '' });
+    bad({}, { name: 'я'.repeat(1025) });
+    bad({}, { size: 0 });
+    bad({}, { size: 1.5 });
+    bad({}, { sha256: 'abc' });
+    bad({}, { mime: '' });
+    // Граница имени — 1024 символа — допустима.
+    expect(() =>
+      buildRdOcrRequestBody({ ...base, file: { ...file, name: 'я'.repeat(1024) } }),
+    ).not.toThrow();
   });
 
-  it('ключ Б3 matcheck:sd:<документ>:<прогон> укладывается в шаблон RD', () => {
+  it('ключ файла matcheck:sd:<документ>:<прогон>:f<i> и повтор `:r2` укладываются в шаблон RD', () => {
     expect(isValidRdExternalId(base.externalRequestId)).toBe(true);
     expect(base.externalRequestId.length).toBeLessThanOrEqual(128);
+    expect(isValidRdExternalId(`${base.externalRequestId}:r2`)).toBe(true);
     expect(isValidRdExternalId('a'.repeat(128))).toBe(true);
     expect(isValidRdExternalId('a'.repeat(129))).toBe(false);
     expect(isValidRdExternalId('matcheck:sd:абв')).toBe(false);
-  });
-
-  it('include_ocr_text — по признаку в features', () => {
-    expect(shouldIncludeOcrText(['execution', 'include_ocr_text'])).toBe(true);
-    expect(shouldIncludeOcrText(['execution', 'files'])).toBe(false);
-    expect(shouldIncludeOcrText([])).toBe(false);
+    expect(isValidRdExternalId('a|b')).toBe(false);
   });
 });
 
-describe('проверки по лимитам RD', () => {
+describe('проверки по лимитам RD (на каждый файл)', () => {
   const MB = 1024 * 1024;
   const limits: RdLimits = {
     enabled: true,
     maxFileBytes: 64 * MB,
     maxPages: 50,
-    maxFiles: 50,
     allowedMimeTypes: [
       'application/pdf',
       'image/jpeg',
@@ -228,22 +224,30 @@ describe('проверки по лимитам RD', () => {
       'image/webp',
       'image/bmp',
     ],
-    maxPromptHintChars: 2000,
-    resultSchemaVersion: 'rdweb.document_extraction.v2',
-    features: ['execution', 'page_items', 'files', 'include_ocr_text'],
   };
   const pdf = { name: 'a.pdf', mime: 'application/pdf', size: 1 * MB, pageCount: 3 };
   const jpg = { name: 'b.jpg', mime: 'image/jpeg', size: 2 * MB, pageCount: 1 };
 
   const run = (over: Partial<Parameters<typeof runRdChecks>[0]> = {}) =>
-    runRdChecks({ limits, files: [pdf], promptHint: null, blockers: [], ...over });
+    runRdChecks({ limits, files: [pdf], blockers: [], ...over });
   const byCode = (checks: ReturnType<typeof run>, code: string) =>
     checks.find((c) => c.code === code)!;
 
-  it('всё в пределах — можно отправить, причины нет', () => {
-    const checks = run({ files: [pdf, jpg], promptHint: 'подсказка' });
+  it('всё в пределах — можно отправить, причины нет; все проверки — block', () => {
+    const checks = run({ files: [pdf, jpg] });
     expect(checks.every((c) => c.ok)).toBe(true);
+    expect(checks.every((c) => c.severity === 'block')).toBe(true);
     expect(evaluateCanSend(checks)).toEqual({ canSend: true, reason: null });
+  });
+
+  it('набор проверок: без подсказки и схемы результата (их в v1 нет)', () => {
+    expect(run({ files: [pdf, jpg] }).map((c) => c.code)).toEqual([
+      'rd_enabled',
+      'mime_allowed',
+      'file_bytes',
+      'file_pages',
+      'files_count',
+    ]);
   });
 
   it('приём выключен — блокировка', () => {
@@ -265,66 +269,63 @@ describe('проверки по лимитам RD', () => {
     expect(c.message).toContain('image/jpeg');
   });
 
-  it('лимит считается на ВСЕ файлы вместе, а не на каждый', () => {
+  it('размер — на КАЖДЫЙ файл, а не на все вместе: два по 40 МБ проходят, один 70 МБ — нет', () => {
     const big = { name: 'x.pdf', mime: 'application/pdf', size: 40 * MB, pageCount: 1 };
-    expect(byCode(run({ files: [big] }), 'total_bytes').ok).toBe(true);
     const two = run({ files: [big, { ...big, name: 'y.pdf' }] });
-    expect(byCode(two, 'total_bytes').ok).toBe(false);
-    expect(evaluateCanSend(two).reason).toMatch(/80,0 МБ.*64,0 МБ/);
+    expect(byCode(two, 'file_bytes').ok).toBe(true);
+    expect(evaluateCanSend(two).canSend).toBe(true);
+
+    const huge = { ...big, name: 'z.pdf', size: 70 * MB };
+    const over = run({ files: [big, huge] });
+    expect(byCode(over, 'file_bytes')).toMatchObject({ ok: false, severity: 'block' });
+    expect(byCode(over, 'file_bytes').message).toContain('z.pdf');
+    expect(byCode(over, 'file_bytes').message).not.toContain('x.pdf');
+    expect(evaluateCanSend(over).reason).toMatch(/70,0 МБ/);
+    expect(evaluateCanSend(over).reason).toMatch(/64,0 МБ/);
+    // Граница включительно.
+    expect(byCode(run({ files: [{ ...big, size: 64 * MB }] }), 'file_bytes').ok).toBe(true);
+    expect(byCode(run({ files: [{ ...big, size: 64 * MB + 1 }] }), 'file_bytes').ok).toBe(false);
   });
 
-  it('листов всего: сумма по файлам против maxPages', () => {
+  it('листы — на КАЖДЫЙ файл: 30 + 30 проходят при лимите 50, 51 в одном — нет', () => {
     const f = { name: 'x.pdf', mime: 'application/pdf', size: 1, pageCount: 30 };
-    expect(byCode(run({ files: [f] }), 'total_pages').ok).toBe(true);
-    const checks = run({ files: [f, { ...f, name: 'y.pdf' }] });
-    expect(byCode(checks, 'total_pages')).toMatchObject({ ok: false, severity: 'block' });
+    expect(byCode(run({ files: [f, { ...f, name: 'y.pdf' }] }), 'file_pages').ok).toBe(true);
+    const checks = run({ files: [f, { ...f, name: 'y.pdf', pageCount: 51 }] });
+    expect(byCode(checks, 'file_pages')).toMatchObject({ ok: false, severity: 'block' });
+    expect(byCode(checks, 'file_pages').message).toContain('y.pdf');
+    expect(byCode(run({ files: [{ ...f, pageCount: 50 }] }), 'file_pages').ok).toBe(true);
   });
 
-  it('подсказка длиннее лимита — блокировка; считаются символы, не единицы UTF-16', () => {
-    expect(byCode(run({ promptHint: 'я'.repeat(2000) }), 'prompt_hint_chars').ok).toBe(true);
-    expect(byCode(run({ promptHint: 'я'.repeat(2001) }), 'prompt_hint_chars').ok).toBe(false);
-    // 1000 эмодзи — 2000 единиц UTF-16, но 1000 символов
-    expect(byCode(run({ promptHint: '😀'.repeat(1000) }), 'prompt_hint_chars').ok).toBe(true);
+  it('много нарушителей — в сообщении первые три и «и ещё N»', () => {
+    const many = Array.from({ length: 5 }, (_, i) => ({
+      name: `${i}.pdf`,
+      mime: 'application/pdf',
+      size: 100 * MB,
+      pageCount: 1,
+    }));
+    const c = byCode(run({ files: many }), 'file_bytes');
+    expect(c.ok).toBe(false);
+    expect(c.message).toContain('0.pdf');
+    expect(c.message).toContain('2.pdf');
+    expect(c.message).not.toContain('3.pdf');
+    expect(c.message).toContain('и ещё 2');
   });
 
-  it('два файла без features.files — причина «ждём выпуска files»', () => {
-    const checks = run({
-      limits: { ...limits, features: ['execution'] },
-      files: [pdf, jpg],
+  it('несколько файлов разрешены без каких-либо «features»; потолок прогона — 20', () => {
+    expect(RD_MAX_FILES_PER_RUN).toBe(20);
+    const files = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ ...jpg, name: `${i}.jpg` }));
+    expect(byCode(run({ files: files(1) }), 'files_count')).toMatchObject({
+      ok: true,
+      message: 'Один файл',
     });
-    expect(byCode(checks, 'files_count')).toMatchObject({ ok: false, severity: 'block' });
-    expect(evaluateCanSend(checks)).toEqual({
-      canSend: false,
-      reason: 'RD пока принимает один файл; ждём выпуска files',
-    });
-  });
-
-  it('один файл без features.files — не мешает', () => {
-    const checks = run({ limits: { ...limits, features: [] } });
-    expect(byCode(checks, 'files_count').ok).toBe(true);
-    expect(evaluateCanSend(checks).canSend).toBe(true);
-  });
-
-  it('файлов больше maxFiles — блокировка', () => {
-    const many = Array.from({ length: 3 }, (_, i) => ({ ...jpg, name: `${i}.jpg` }));
-    const checks = run({ limits: { ...limits, maxFiles: 2 }, files: many });
-    expect(byCode(checks, 'files_count').ok).toBe(false);
-    expect(byCode(checks, 'files_count').message).toContain('3');
-  });
-
-  it('не v2 — только предупреждение: отправку не блокирует', () => {
-    const checks = run({
-      limits: { ...limits, resultSchemaVersion: 'rdweb.document_extraction.v3' },
-    });
-    expect(byCode(checks, 'result_schema_version')).toMatchObject({ ok: false, severity: 'warn' });
-    expect(evaluateCanSend(checks)).toEqual({ canSend: true, reason: null });
-  });
-
-  it('все проверки, кроме схемы, — block', () => {
-    const checks = run({ files: [pdf, jpg], promptHint: 'x' });
-    for (const c of checks) {
-      expect(c.severity).toBe(c.code === 'result_schema_version' ? 'warn' : 'block');
-    }
+    const ok = run({ files: files(20) });
+    expect(byCode(ok, 'files_count')).toMatchObject({ ok: true, message: 'Файлов: 20 из 20' });
+    expect(evaluateCanSend(ok).canSend).toBe(true);
+    const over = run({ files: files(21) });
+    expect(byCode(over, 'files_count')).toMatchObject({ ok: false, severity: 'block' });
+    expect(byCode(over, 'files_count').message).toContain('21');
+    expect(evaluateCanSend(over).canSend).toBe(false);
   });
 
   it('блокировки состава идут первыми и становятся причиной', () => {
@@ -343,7 +344,8 @@ describe('проверки по лимитам RD', () => {
       reason: 'У документа нет исходного файла',
     });
     // без файлов цифры по файлам не пишутся
-    expect(checks.find((c) => c.code === 'total_bytes')).toBeUndefined();
+    expect(checks.find((c) => c.code === 'file_bytes')).toBeUndefined();
+    expect(checks.find((c) => c.code === 'files_count')).toBeUndefined();
   });
 
   it('пустая заявка без объяснений — не «можно отправить»', () => {

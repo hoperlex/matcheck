@@ -52,6 +52,7 @@ import { edoAccountRoutes } from './routes/admin/edo-accounts.js';
 import { mailAccountRoutes } from './routes/admin/mail-accounts.js';
 import { apiKeyRoutes } from './routes/admin/api-keys.js';
 import { rdExtractionRoutes } from './routes/admin/rd-extraction.js';
+import { rdExtractRoutes } from './routes/admin/rd-extract.js';
 import { sortingRoutes } from './routes/admin/sorting.js';
 import { sortCategoryRoutes } from './routes/admin/sort-categories.js';
 import { mailReviewRoutes } from './routes/mail-review.js';
@@ -161,6 +162,7 @@ export async function buildServer() {
   await app.register(mailAccountRoutes);
   await app.register(apiKeyRoutes);
   await app.register(rdExtractionRoutes);
+  await app.register(rdExtractRoutes);
   await app.register(sortingRoutes);
   await app.register(sortCategoryRoutes);
   await app.register(mailReviewRoutes);
