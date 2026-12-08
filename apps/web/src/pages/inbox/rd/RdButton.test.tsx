@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
- * Кнопка «Распознать в RD» в подвале карточки документа: только admin и только
- * пока документ не в обработке; нажатие открывает окно.
+ * Кнопка «Распознать в RD» в подвале карточки документа: admin и manager (решение владельца
+ * 03.12; «Логи распознавания» — только admin), только пока документ не в обработке; нажатие
+ * открывает окно.
  */
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -69,6 +70,8 @@ const { SourceDocumentDetailModal } = await import('../SourceDocumentDetailModal
 
 beforeEach(() => {
   apiGet.mockReset().mockImplementation((url: string) => {
+    // Настройки: сортировка выключена — кнопки «Группы (бета)» нет, подвал как прежде.
+    if (url === '/admin/settings') return Promise.resolve({ sortingEnabled: false });
     if (url.startsWith('/admin/rd/')) {
       return Promise.resolve({ configured: false, configError: 'Не задан токен RD', runs: [] });
     }
@@ -98,12 +101,28 @@ describe('кнопка «Распознать в RD» в карточке док
     expect(screen.getByRole('button', { name: 'Логи распознавания' })).toBeTruthy();
   });
 
-  it('менеджеру не видна — как и «Логи распознавания»', async () => {
+  it('менеджеру видна, а «Логи распознавания» — нет', async () => {
     open('parsed', 'manager');
-    // подвал отрисован, когда в нём появилась «Сохранить» (её видно и менеджеру)
-    await screen.findByRole('button', { name: 'Сохранить' });
-    expect(screen.queryByRole('button', { name: 'Распознать в RD' })).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Распознать в RD' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Логи распознавания' })).toBeNull();
+  });
+
+  it.each(['inspector_kpp', 'contractor', 'monitor', 'observer'])(
+    '%s: не видна — как и «Логи распознавания»',
+    async (role) => {
+      open('parsed', role);
+      // подвал отрисован, когда в нём появилась «Сохранить» (её видно и этим ролям)
+      await screen.findByRole('button', { name: 'Сохранить' });
+      expect(screen.queryByRole('button', { name: 'Распознать в RD' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Логи распознавания' })).toBeNull();
+    },
+  );
+
+  it('менеджер: нажатие открывает окно RD', async () => {
+    open('parsed', 'manager');
+    fireEvent.click(await screen.findByRole('button', { name: 'Распознать в RD' }));
+    expect(await screen.findByText('RD не настроен')).toBeTruthy();
+    expect(apiGet).toHaveBeenCalledWith(`/admin/rd/source-documents/${DOC}/runs`);
   });
 
   it.each(['queued', 'processing'])(

@@ -12,18 +12,28 @@ import {
   RD_OR_DEFAULT_MODEL,
   getExternalService,
   getRdOrModelStored,
+  getSortingSettings,
   getUpdParseMode,
+  isSortingModelId,
   setExternalService,
   setRdOrModel,
+  setSortingSettings,
   setUpdParseMode,
 } from '../../domain/settings/app-settings.js';
 
 async function readSettings(): Promise<AppSettings> {
+  const sorting = await getSortingSettings();
   return {
     updParseMode: await getUpdParseMode(),
     externalService: await getExternalService(),
     rdOrModel: await getRdOrModelStored(),
     rdOrModelDefault: RD_OR_DEFAULT_MODEL,
+    sortingEnabled: sorting.enabled,
+    sortingDecisionModel: sorting.decisionModel,
+    sortingEmbeddingModel: sorting.embeddingModel,
+    sortingShortlistK: sorting.shortlistK,
+    sortingThreshold: sorting.threshold,
+    sortingConcurrency: sorting.concurrency,
   };
 }
 
@@ -85,6 +95,26 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
         }
       }
 
+      // Модели сортировки строк: id OpenRouter `vendor/model` (пробелы по краям срезаются).
+      // Числа (K, порог, параллельность) проверила схема.
+      const sortingModels: { decisionModel?: string; embeddingModel?: string } = {};
+      for (const [field, key] of [
+        ['sortingDecisionModel', 'decisionModel'],
+        ['sortingEmbeddingModel', 'embeddingModel'],
+      ] as const) {
+        const raw = body[field];
+        if (raw === undefined) continue;
+        const model = raw.trim();
+        if (!isSortingModelId(model)) {
+          return reply.code(400).send({
+            error: 'sorting_model_invalid',
+            message:
+              'Id модели OpenRouter должен быть вида vendor/model, например perplexity/pplx-decider-v1.2',
+          });
+        }
+        sortingModels[key] = model;
+      }
+
       // Поля независимы: записывается только то, что пришло в теле.
       if (body.updParseMode !== undefined) {
         await setUpdParseMode(body.updParseMode);
@@ -95,6 +125,13 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
       if (rdOrModel !== undefined) {
         await setRdOrModel(rdOrModel);
       }
+      await setSortingSettings({
+        enabled: body.sortingEnabled,
+        ...sortingModels,
+        shortlistK: body.sortingShortlistK,
+        threshold: body.sortingThreshold,
+        concurrency: body.sortingConcurrency,
+      });
       return readSettings();
     },
   );

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ClassificationSchema } from './sorting-classification.js';
 
 // Виды source_documents:
 //  - 'upd'                — УПД (PDF/XML), pdf-parse → текстовый LLM.
@@ -1055,6 +1056,10 @@ export const SourceDocumentDetailSchema = SourceDocumentSchema.extend({
   // такого же документа. Только карточка портала; /sync и мобильный клиент
   // поле не получают (null — дубликатов нет или ключа документа нет).
   duplicateTrail: SourceDuplicateTrailSchema.nullable().optional(),
+  // Сортировка строк по «Категориям материалов» (бета): только с `?classify=1`, только
+  // admin и manager и только при включённой сортировке. Без флага поля нет вовсе — ответ
+  // не меняется ни на байт (его читает планшет).
+  classification: ClassificationSchema.optional(),
 });
 export type SourceDocumentDetail = z.infer<typeof SourceDocumentDetailSchema>;
 

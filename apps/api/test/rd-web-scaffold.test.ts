@@ -10,7 +10,8 @@
  *  - union ответа отмены отдаёт оба вида тела;
  *  - PATCH категории принимает `code` (ответит 422 обработчик), но не чужие поля;
  *  - формат `code` при создании схема НЕ проверяет (это 422 обработчика);
- *  - схема запроса отсекает его до обработчика (не uuid — 400; пустые строки сортировки — 400).
+ *  - схема запроса отсекает его до обработчика (не uuid — 400);
+ *  - блок сортировки `classification` в ответе /result сериализатор не выбрасывает.
  * Поведение маршрутов прогонов RD — в test/integration/rd-extraction-*.int.test.ts.
  */
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -22,12 +23,10 @@ import {
   RdRunResultResponseSchema,
   SortCategoryCreateSchema,
   SortCategoryPatchSchema,
-  SortingRequestSchema,
   type RdRunDetail,
 } from '@matcheck/contracts';
 import { asZod } from '../src/lib/fastify.js';
 import { rdExtractionRoutes } from '../src/routes/admin/rd-extraction.js';
-import { sortingRoutes } from '../src/routes/admin/sorting.js';
 
 const ID = '00000000-0000-4000-8000-000000000001';
 
@@ -110,7 +109,6 @@ beforeEach(async () => {
   app.decorate('authenticate', (async () => {}) as never);
   app.decorate('authorize', (() => async () => {}) as never);
   await app.register(rdExtractionRoutes);
-  await app.register(sortingRoutes);
   // Тестовый маршрут с настоящей схемой ответа детали: проверка, что сериализатор не режет статус RD.
   asZod(app).get(
     '/__detail',
@@ -207,31 +205,33 @@ describe('схемы запросов маршрутов', () => {
     expect(res.statusCode).toBe(400);
   });
 
-  it('сортировка (заготовка, 501): корректное тело доходит до обработчика, пустые строки — 400', async () => {
-    const body = {
-      service: 'openrouter',
-      categories: [{ code: 'steel', name: 'Сталь', description: null, parent: null }],
-      rows: [
-        {
-          rowKey: '0:0',
-          table: { name: null, pageIndex: 0 },
-          cells: [{ index: 0, column: null, value: 'Арматура' }],
-        },
-      ],
+  it('ответ /result: блок сортировки classification схема сохраняет (сериализатор его не срежет)', () => {
+    const classification = {
+      status: 'ok',
+      classifier: {
+        service: 'openrouter_decisions',
+        decisionModel: 'perplexity/pplx-decider-v1.2',
+        embeddingModel: 'google/gemini-embedding-001',
+        shortlistK: 8,
+        directoryVersion: 'sha256:x',
+        activeOptions: 91,
+        thresholdLowConfidence: 0.6,
+      },
+      summary: { total: 0, classified: 0, lowConfidence: 0, unclassified: 0, errors: 0 },
+      items: [],
+      usage: { calls: 0, inputTokens: 0, costUsd: 0 },
+      durationMs: 0,
+      error: null,
     };
-    expect(SortingRequestSchema.safeParse(body).success).toBe(true);
-    const ok = await app.inject({
-      method: 'POST',
-      url: '/api/v1/admin/sorting/run',
-      payload: body,
+    const parsed = RdRunResultResponseSchema.parse({
+      files: [],
+      extractionRaws: [],
+      classification,
     });
-    expect(ok.statusCode).toBe(501);
-    const empty = await app.inject({
-      method: 'POST',
-      url: '/api/v1/admin/sorting/run',
-      payload: { ...body, rows: [] },
-    });
-    expect(empty.statusCode).toBe(400);
+    expect(parsed.classification).toEqual(classification);
+    expect(RdRunResultResponseSchema.parse({ files: [], extractionRaws: [] })).not.toHaveProperty(
+      'classification',
+    );
   });
 });
 

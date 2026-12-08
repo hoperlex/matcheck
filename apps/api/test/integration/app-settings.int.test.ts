@@ -31,7 +31,24 @@ import type { AuthUser } from '../../src/plugins/auth.js';
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
 
-const KEYS = ['upd.parse_mode', 'external_service', 'rd.or_model'] as const;
+const SORTING_KEYS = [
+  'sorting.enabled',
+  'sorting.decision_model',
+  'sorting.embedding_model',
+  'sorting.shortlist_k',
+  'sorting.threshold',
+  'sorting.concurrency',
+] as const;
+const KEYS = ['upd.parse_mode', 'external_service', 'rd.or_model', ...SORTING_KEYS] as const;
+/** Сортировка строк по умолчанию (`SORTING_SETTINGS_DEFAULTS`). */
+const SORTING_DEFAULTS = {
+  sortingEnabled: true,
+  sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
+  sortingEmbeddingModel: 'google/gemini-embedding-001',
+  sortingShortlistK: 8,
+  sortingThreshold: 0.6,
+  sortingConcurrency: 2,
+};
 const DEFAULT_MODEL = 'google/gemini-3-flash-preview';
 const URL = '/api/v1/admin/settings';
 
@@ -112,6 +129,7 @@ suite('/admin/settings — внешний сервис и модель окна 
       externalService: 'openrouter',
       rdOrModel: null,
       rdOrModelDefault: DEFAULT_MODEL,
+      ...SORTING_DEFAULTS,
     });
   });
 
@@ -297,6 +315,7 @@ suite('/admin/settings — внешний сервис и модель окна 
         externalService: 'openrouter',
         rdOrModel: 'vendor/model',
         rdOrModelDefault: DEFAULT_MODEL,
+        ...SORTING_DEFAULTS,
       });
 
       expect((await row('rd.or_model'))?.updated_at.getTime()).toBe(model?.updated_at.getTime());
@@ -332,6 +351,80 @@ suite('/admin/settings — внешний сервис и модель окна 
       const res = await put({});
       expect(res.statusCode).toBe(200);
       for (const key of KEYS) expect(await row(key)).toBeNull();
+    });
+  });
+
+  describe('сортировка строк (бета)', () => {
+    it('PUT пишет поля сортировки, GET отдаёт их; лишних строк нет', async () => {
+      const res = await put({
+        sortingEnabled: false,
+        sortingDecisionModel: '  typesafe/jev-1.14 ',
+        sortingEmbeddingModel: 'qwen/qwen3-embedding-8b',
+        sortingShortlistK: 12,
+        sortingThreshold: 0.45,
+        sortingConcurrency: 3,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        sortingEnabled: false,
+        sortingDecisionModel: 'typesafe/jev-1.14',
+        sortingEmbeddingModel: 'qwen/qwen3-embedding-8b',
+        sortingShortlistK: 12,
+        sortingThreshold: 0.45,
+        sortingConcurrency: 3,
+      });
+      expect((await row('sorting.enabled'))?.value).toBe(false);
+      expect((await row('sorting.decision_model'))?.value).toBe('typesafe/jev-1.14');
+      expect((await row('sorting.shortlist_k'))?.value).toBe(12);
+      expect(await row('upd.parse_mode')).toBeNull();
+      expect((await get()).json()).toMatchObject({ sortingEnabled: false, sortingShortlistK: 12 });
+    });
+
+    it('частичное тело: пишется только пришедшее поле', async () => {
+      const res = await put({ sortingThreshold: 0.7 });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ ...SORTING_DEFAULTS, sortingThreshold: 0.7 });
+      for (const key of SORTING_KEYS.filter((k) => k !== 'sorting.threshold')) {
+        expect(await row(key)).toBeNull();
+      }
+    });
+
+    it('id модели не вида vendor/model — 400 sorting_model_invalid, соседние поля не записаны', async () => {
+      const res = await put({ sortingEnabled: false, sortingEmbeddingModel: 'без слэша' });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe('sorting_model_invalid');
+      expect(await row('sorting.enabled')).toBeNull();
+      expect(await row('sorting.embedding_model')).toBeNull();
+    });
+
+    it.each([
+      { sortingShortlistK: 0 },
+      { sortingShortlistK: 51 },
+      { sortingShortlistK: 2.5 },
+      { sortingThreshold: 1.1 },
+      { sortingThreshold: -0.1 },
+      { sortingConcurrency: 5 },
+      { sortingEnabled: 'да' },
+    ])('вне допустимого %o — 400, ничего не записано', async (body) => {
+      const res = await put(body);
+      expect(res.statusCode).toBe(400);
+      for (const key of SORTING_KEYS) expect(await row(key)).toBeNull();
+    });
+
+    it('PUT: manager — 403', async () => {
+      currentUser = as('manager');
+      const res = await put({ sortingEnabled: false });
+      expect(res.statusCode).toBe(403);
+      expect(await row('sorting.enabled')).toBeNull();
+    });
+
+    it('кривое значение в БД (ручная правка) — GET отдаёт значение по умолчанию', async () => {
+      await putRow('sorting.shortlist_k', 'восемь');
+      await putRow('sorting.decision_model', 'без слэша');
+      await putRow('sorting.enabled', 'yes');
+      const res = await get();
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject(SORTING_DEFAULTS);
     });
   });
 });

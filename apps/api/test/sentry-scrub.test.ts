@@ -246,7 +246,7 @@ describe('FB-02: транзакции не уносят заголовки и т
       scope.setSDKProcessingMetadata({
         normalizedRequest: {
           method: 'POST',
-          url: `http://api.example.test/api/v1/admin/sorting/run?token=${TOKEN}`,
+          url: `http://api.example.test/api/v1/sorting/run?token=${TOKEN}`,
           headers: {
             authorization: `Bearer ${JWT}`,
             cookie: `sid=${COOKIE}`,
@@ -256,7 +256,7 @@ describe('FB-02: транзакции не уносят заголовки и т
         },
       });
       await Sentry.startSpan(
-        { name: 'POST /api/v1/admin/sorting/run', op: 'http.server' },
+        { name: 'POST /api/v1/sorting/run', op: 'http.server' },
         async () => undefined,
       );
     });
@@ -274,7 +274,7 @@ describe('FB-02: транзакции не уносят заголовки и т
     const tx = sentEvents().find((e) => e.type === 'transaction');
     expect(tx?.request?.headers?.authorization).toBe('[REDACTED]');
     expect(tx?.request).not.toHaveProperty('data');
-    expect(tx?.request?.url).toBe('http://api.example.test/api/v1/admin/sorting/run');
+    expect(tx?.request?.url).toBe('http://api.example.test/api/v1/sorting/run');
   });
 
   it('данные корневого спана в contexts.trace.data тоже чистятся (beforeSendSpan корень не видит)', () => {
@@ -368,10 +368,10 @@ describe('данные документов и вложенные поля', () 
   it('тело сортировки удаляется и из события ошибки', () => {
     const cleaned = sentryBeforeSend({
       type: undefined,
-      request: { url: `${origin}/api/v1/admin/sorting/run?debug=1`, data: { rows: [BODY] } },
+      request: { url: `${origin}/api/v1/sorting/run?debug=1`, data: { rows: [BODY] } },
     });
     expect(cleaned.request?.data).toBeUndefined();
-    expect(cleaned.request?.url).toBe(`${origin}/api/v1/admin/sorting/run`);
+    expect(cleaned.request?.url).toBe(`${origin}/api/v1/sorting/run`);
   });
 });
 

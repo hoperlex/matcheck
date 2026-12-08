@@ -1,7 +1,14 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { settings } from '../../db/schema.js';
-import { ExternalServiceSchema } from '@matcheck/contracts';
+import {
+  ExternalServiceSchema,
+  RD_OR_MODEL_MAX_CHARS,
+  RD_OR_MODEL_PATTERN,
+  SORTING_MAX_CONCURRENCY,
+  SORTING_MAX_SHORTLIST_K,
+  SORTING_SETTINGS_DEFAULTS,
+} from '@matcheck/contracts';
 import type { ExternalService, UpdParseMode } from '@matcheck/contracts';
 
 export const UPD_PARSE_MODE_KEY = 'upd.parse_mode';
@@ -98,4 +105,74 @@ export async function setRdOrModel(model: string | null): Promise<void> {
  */
 export async function resolveExternalService(): Promise<ExternalService> {
   return 'openrouter';
+}
+
+// ───────────────────────────── сортировка строк ─────────────────────────────
+
+/** Настройки сортировки строк (бета) — действующие значения. */
+export interface SortingSettings {
+  enabled: boolean;
+  decisionModel: string;
+  embeddingModel: string;
+  shortlistK: number;
+  threshold: number;
+  concurrency: number;
+}
+
+/** Ключи таблицы `settings`. Нет строки — значение по умолчанию (`SORTING_SETTINGS_DEFAULTS`). */
+export const SORTING_SETTING_KEYS = {
+  enabled: 'sorting.enabled',
+  decisionModel: 'sorting.decision_model',
+  embeddingModel: 'sorting.embedding_model',
+  shortlistK: 'sorting.shortlist_k',
+  threshold: 'sorting.threshold',
+  concurrency: 'sorting.concurrency',
+} as const satisfies Record<keyof SortingSettings, string>;
+
+const D = SORTING_SETTINGS_DEFAULTS;
+
+/** Id модели OpenRouter: `vendor/model`, как у `rd.or_model`. */
+export function isSortingModelId(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= RD_OR_MODEL_MAX_CHARS && RD_OR_MODEL_PATTERN.test(v);
+}
+
+const intIn = (v: unknown, min: number, max: number): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+
+/**
+ * Действующие настройки сортировки. Сохранённое значение не того вида (ручная правка
+ * БД) не роняет сортировку — берётся значение по умолчанию.
+ */
+export async function getSortingSettings(): Promise<SortingSettings> {
+  const K = SORTING_SETTING_KEYS;
+  const [enabled, decisionModel, embeddingModel, shortlistK, threshold, concurrency] =
+    await Promise.all([
+      getSetting<unknown>(K.enabled, null),
+      getSetting<unknown>(K.decisionModel, null),
+      getSetting<unknown>(K.embeddingModel, null),
+      getSetting<unknown>(K.shortlistK, null),
+      getSetting<unknown>(K.threshold, null),
+      getSetting<unknown>(K.concurrency, null),
+    ]);
+  return {
+    enabled: typeof enabled === 'boolean' ? enabled : D.sortingEnabled,
+    decisionModel: isSortingModelId(decisionModel) ? decisionModel : D.sortingDecisionModel,
+    embeddingModel: isSortingModelId(embeddingModel) ? embeddingModel : D.sortingEmbeddingModel,
+    shortlistK: intIn(shortlistK, 1, SORTING_MAX_SHORTLIST_K) ? shortlistK : D.sortingShortlistK,
+    threshold:
+      typeof threshold === 'number' && threshold >= 0 && threshold <= 1
+        ? threshold
+        : D.sortingThreshold,
+    concurrency: intIn(concurrency, 1, SORTING_MAX_CONCURRENCY)
+      ? concurrency
+      : D.sortingConcurrency,
+  };
+}
+
+/** Записывает только переданные поля; проверка значений — на вызывающем (маршрут PUT). */
+export async function setSortingSettings(patch: Partial<SortingSettings>): Promise<void> {
+  for (const key of Object.keys(SORTING_SETTING_KEYS) as (keyof SortingSettings)[]) {
+    const value = patch[key];
+    if (value !== undefined) await setSetting(SORTING_SETTING_KEYS[key], value);
+  }
 }

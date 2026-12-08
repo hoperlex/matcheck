@@ -225,8 +225,7 @@ async function request<T>(
     }
     // Репортим только серверные ошибки (5xx) — ожидаемые 4xx (401/403/валидация)
     // и 409 (обработаны выше) не шлём, чтобы не зашумлять. path без share-токена.
-    const sortingStub = res.status === 501 && code === 'sorting_not_implemented';
-    if (res.status >= 500 && !sortingStub) {
+    if (res.status >= 500) {
       Sentry.captureException(err, {
         tags: { area: 'api' },
         extra: { path, status: res.status, code },

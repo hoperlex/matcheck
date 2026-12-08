@@ -126,7 +126,7 @@ function scrubRequest(req: RequestEventData, dropBody: boolean): void {
   }
   req.url = scrubUrl(req.url);
   // В строках сортировки могут быть личные данные из распознанного документа.
-  if (dropBody || req.url?.replace(/\/$/, '').endsWith('/api/v1/admin/sorting/run')) {
+  if (dropBody || req.url?.replace(/\/$/, '').endsWith('/api/v1/sorting/run')) {
     delete req.data;
   } else if (req.data !== undefined) {
     const safe = scrubBody(req.data);

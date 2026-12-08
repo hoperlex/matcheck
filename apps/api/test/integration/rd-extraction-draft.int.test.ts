@@ -77,22 +77,34 @@ suite('прогоны RD: черновик (реальный PostgreSQL)', () =>
 
   // ─── Права ────────────────────────────────────────────────────────────────
 
-  it('manager — 403 на всех шести маршрутах', async () => {
+  // Окно RD открыто admin и manager (решение владельца 03.12, план сортировки ред. 7).
+  it.each(['inspector_kpp', 'monitor', 'contractor', 'observer'] as const)(
+    '%s — 403 на всех шести маршрутах',
+    async (role) => {
+      const { docId } = await h.seedSingle();
+      const run = await h.mustDraft(docId);
+      h.user = h.as(h.managerId, role);
+      const calls = [
+        h.runs(docId),
+        h.draft(docId),
+        h.getRun(run.id),
+        h.result(run.id),
+        h.send(run.id),
+        h.cancel(run.id),
+      ];
+      for (const res of await Promise.all(calls)) expect(res.statusCode).toBe(403);
+      // Ни один отказ не дошёл до RD и не тронул прогон.
+      expect(h.rd.count('create')).toBe(0);
+      expect((await h.row(run.id))?.phase).toBe('draft');
+    },
+  );
+
+  it('manager — окно открыто: список прогонов и прогон читаются', async () => {
     const { docId } = await h.seedSingle();
     const run = await h.mustDraft(docId);
     h.user = h.as(h.managerId, 'manager');
-    const calls = [
-      h.runs(docId),
-      h.draft(docId),
-      h.getRun(run.id),
-      h.result(run.id),
-      h.send(run.id),
-      h.cancel(run.id),
-    ];
-    for (const res of await Promise.all(calls)) expect(res.statusCode).toBe(403);
-    // Ни один отказ не дошёл до RD и не тронул прогон.
-    expect(h.rd.count('create')).toBe(0);
-    expect((await h.row(run.id))?.phase).toBe('draft');
+    expect((await h.runs(docId)).statusCode).toBe(200);
+    expect((await h.getRun(run.id)).statusCode).toBe(200);
   });
 
   // ─── Список ───────────────────────────────────────────────────────────────

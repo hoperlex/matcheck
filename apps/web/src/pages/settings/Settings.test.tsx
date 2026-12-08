@@ -7,6 +7,10 @@
  * «Способ распознавания»), и наоборот; пустое поле — снятие настройки (null);
  * placeholder — модель по умолчанию из ответа; поля «Подсказка для RD» больше нет;
  * без права правки поле и кнопка недоступны.
+ *
+ * «Сортировка строк (бета)»: «Включена» сохраняется сразу и только своим полем; модели, K,
+ * порог и параллельность — кнопкой «Сохранить», в PUT только изменённые поля; пустая
+ * модель — по умолчанию; очищенное число не сохраняется; без права правки всё недоступно.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -48,6 +52,12 @@ const SETTINGS = {
   externalService: 'openrouter',
   rdOrModel: null,
   rdOrModelDefault: DEFAULT_MODEL,
+  sortingEnabled: true,
+  sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
+  sortingEmbeddingModel: 'google/gemini-embedding-001',
+  sortingShortlistK: 8,
+  sortingThreshold: 0.6,
+  sortingConcurrency: 2,
 };
 const MODEL_LABEL = 'Модель OpenRouter для окна RD';
 
@@ -216,5 +226,109 @@ describe('права', () => {
     expect((screen.getByRole('radio', { name: 'OpenRouter' }) as HTMLInputElement).disabled).toBe(
       true,
     );
+  });
+});
+
+describe('Сортировка строк (бета)', () => {
+  const card = () => screen.getByText('Сортировка строк (бета)').closest<HTMLElement>('.ant-card')!;
+  const save = () => within(card()).getByRole('button', { name: 'Сохранить' }) as HTMLButtonElement;
+  const box = (name: string) => within(card()).getByRole('textbox', { name }) as HTMLInputElement;
+  const num = (name: string) =>
+    within(card()).getByRole('spinbutton', { name }) as HTMLInputElement;
+  const toggle = () => within(card()).getByRole('switch') as HTMLButtonElement;
+
+  async function sortingReady() {
+    renderPage();
+    await screen.findByText('Сортировка строк (бета)');
+    await waitFor(() => expect(box('Модель решений').value).toBe(SETTINGS.sortingDecisionModel));
+  }
+
+  it('действующие значения в полях, подсказки «по умолчанию …»; «Сохранить» неактивна', async () => {
+    await sortingReady();
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    expect(box('Модель эмбеддингов').value).toBe('google/gemini-embedding-001');
+    expect(num('K — вариантов на строку').value).toBe('8');
+    expect(num('Порог уверенности').value).toBe('0,60');
+    expect(num('Параллельность').value).toBe('2');
+    expect(within(card()).getByText(/По умолчанию perplexity\/pplx-decider-v1\.2/)).toBeTruthy();
+    expect(within(card()).getByText(/По умолчанию google\/gemini-embedding-001/)).toBeTruthy();
+    expect(num('K — вариантов на строку').getAttribute('aria-valuemax')).toBe('50');
+    expect(num('Параллельность').getAttribute('aria-valuemax')).toBe('4');
+    expect(save().disabled).toBe(true);
+  });
+
+  it('«Включена» сохраняется сразу и шлёт только sortingEnabled; ответ PUT — в кэш', async () => {
+    h.put.mockResolvedValue({ ...SETTINGS, sortingEnabled: false });
+    await sortingReady();
+    fireEvent.click(toggle());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', { sortingEnabled: false });
+    await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('false'));
+  });
+
+  it('«Сохранить» шлёт только изменённые поля; после ответа — снова неактивна', async () => {
+    await sortingReady();
+    fireEvent.change(num('K — вариантов на строку'), { target: { value: '12' } });
+    fireEvent.change(num('Порог уверенности'), { target: { value: '0,7' } });
+    fireEvent.change(box('Модель решений'), { target: { value: '  typesafe/jev-1.14 ' } });
+    expect(save().disabled).toBe(false);
+    h.put.mockResolvedValue({
+      ...SETTINGS,
+      sortingShortlistK: 12,
+      sortingThreshold: 0.7,
+      sortingDecisionModel: 'typesafe/jev-1.14',
+    });
+    fireEvent.click(save());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', {
+      sortingDecisionModel: 'typesafe/jev-1.14',
+      sortingShortlistK: 12,
+      sortingThreshold: 0.7,
+    });
+    await waitFor(() => expect(save().disabled).toBe(true));
+    expect(box('Модель решений').value).toBe('typesafe/jev-1.14');
+    expect(num('K — вариантов на строку').value).toBe('12');
+  });
+
+  it('пустая модель — значение по умолчанию', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, sortingEmbeddingModel: 'qwen/qwen3-embedding-8b' });
+    renderPage();
+    await screen.findByText('Сортировка строк (бета)');
+    await waitFor(() => expect(box('Модель эмбеддингов').value).toBe('qwen/qwen3-embedding-8b'));
+    fireEvent.change(box('Модель эмбеддингов'), { target: { value: ' ' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', {
+      sortingEmbeddingModel: 'google/gemini-embedding-001',
+    });
+  });
+
+  it('правка, вернувшая прежнее значение, — не изменение; очищенное число не сохраняется', async () => {
+    await sortingReady();
+    fireEvent.change(num('Параллельность'), { target: { value: '3' } });
+    expect(save().disabled).toBe(false);
+    fireEvent.change(num('Параллельность'), { target: { value: '2' } });
+    expect(save().disabled).toBe(true);
+    fireEvent.change(num('K — вариантов на строку'), { target: { value: '' } });
+    expect(save().disabled).toBe(true);
+  });
+
+  it('отказ сервера: набранное остаётся, можно повторить', async () => {
+    h.put.mockRejectedValue(new Error('Id модели OpenRouter должен быть вида vendor/model'));
+    await sortingReady();
+    fireEvent.change(box('Модель решений'), { target: { value: 'без-слэша' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(save().disabled).toBe(false));
+    expect(box('Модель решений').value).toBe('без-слэша');
+  });
+
+  it('без права правки — переключатель, поля и «Сохранить» недоступны', async () => {
+    h.canEdit = false;
+    await sortingReady();
+    expect(toggle().disabled).toBe(true);
+    expect(box('Модель решений').disabled).toBe(true);
+    expect(num('K — вариантов на строку').disabled).toBe(true);
+    expect(save().disabled).toBe(true);
   });
 });

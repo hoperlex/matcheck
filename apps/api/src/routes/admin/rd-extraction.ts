@@ -1,12 +1,13 @@
 /**
- * Служебное окно «Распознать в RD» (карточка документа, только admin):
+ * Служебное окно «Распознать в RD» (карточка документа, admin и manager — решение владельца
+ * 03.12.2026, план сортировки строк ред. 7):
  * прогоны документа, черновик с превью, ход заявок по файлам (RD OCR v1: заявка на
  * каждый файл), результаты OCR, отправка и отмена. Извлечение полей через OpenRouter —
  * `rd-extract.ts`. RD в боевом конвейере не участвует, документ и его позиции прогон не
  * меняет. Логика — domain/rd/runs*.ts.
  *
  * Права: маршруты вне матрицы (`always` в lib/permissions/route-map.ts) и под
- * authorize('admin').
+ * authorize('admin', 'manager').
  *
  * Ответы об ошибках — `{ error: '<наш код>', message: '<русский текст>' }`:
  * окно показывает `message` как есть. Код НЕ `conflict` и без `serverVersion`
@@ -22,6 +23,7 @@ import {
   RdRunDetailSchema,
   RdRunResultResponseSchema,
   RdRunsResponseSchema,
+  SortingReadQuerySchema,
 } from '@matcheck/contracts';
 import { LimiterBusyError } from '../../domain/rd/limiter.js';
 import {
@@ -35,6 +37,8 @@ import { RdRunError } from '../../domain/rd/runs-errors.js';
 import { pollRunIfDue } from '../../domain/rd/runs-poll.js';
 import { sendRun } from '../../domain/rd/runs-send.js';
 import { describeUnexpected, reportUnexpected } from '../../domain/rd/runs-util.js';
+import { loadRdRunRows } from '../../domain/sorting/rows.js';
+import { classificationForRead } from '../../domain/sorting/service.js';
 import { asZod } from '../../lib/fastify.js';
 
 const IdParams = z.object({ id: z.string().uuid() });
@@ -73,7 +77,7 @@ function sendRdError(req: FastifyRequest, reply: FastifyReply, err: unknown) {
 
 export async function rdExtractionRoutes(rawApp: FastifyInstance): Promise<void> {
   const app = asZod(rawApp);
-  const guard = [app.authenticate, app.authorize('admin')];
+  const guard = [app.authenticate, app.authorize('admin', 'manager')];
 
   // Настроен ли RD и прогоны документа (без результатов), новые сверху.
   app.get(
@@ -155,12 +159,14 @@ export async function rdExtractionRoutes(rawApp: FastifyInstance): Promise<void>
   );
 
   // Результаты OCR по файлам (`result_raw` как пришло от RD) и сырые ответы OpenRouter.
+  // `?classify=1` — сортировка позиций последней попытки извлечения с результатом (бета).
   app.get(
     '/api/v1/admin/rd/runs/:id/result',
     {
       preHandler: guard,
       schema: {
         params: IdParams,
+        querystring: SortingReadQuerySchema,
         response: {
           200: RdRunResultResponseSchema,
           400: ErrorResponseSchema,
@@ -170,7 +176,16 @@ export async function rdExtractionRoutes(rawApp: FastifyInstance): Promise<void>
     },
     async (req, reply) => {
       try {
-        return await getRunResult(app.db, req.params.id);
+        const result = await getRunResult(app.db, req.params.id);
+        const classification = await classificationForRead({
+          db: app.db,
+          query: req.query,
+          role: req.user?.role,
+          source: 'rd_run',
+          log: req.log,
+          loadRows: async () => (await loadRdRunRows(app.db, req.params.id))?.rows ?? [],
+        });
+        return classification ? { ...result, classification } : result;
       } catch (err) {
         return sendRdError(req, reply, err);
       }

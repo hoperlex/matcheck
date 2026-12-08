@@ -428,9 +428,17 @@ registry.registerPath({
   path: '/api/v1/source-documents/{id}',
   tags: ['SourceDocuments'],
   summary: 'Детали УПД (с позициями и вложениями)',
+  description:
+    '`classify=1` (admin и manager, сортировка включена) добавляет блок `classification` — ' +
+    'сортировку позиций по «Категориям материалов» (бета); `debug=1` — сырые вызовы OpenRouter ' +
+    '(только admin). Без флагов ответ не меняется.',
   security: bearer,
   request: {
     params: z.object({ id: z.string().uuid() }),
+    query: z.object({
+      classify: z.enum(['0', '1']).optional(),
+      debug: z.enum(['0', '1']).optional(),
+    }),
   },
   responses: {
     200: {

@@ -18,7 +18,8 @@
  * Поле `debug` (сырые вызовы OpenRouter) приходит только admin и только по флагу:
  * решает маршрут, схема его лишь описывает.
  *
- * В OpenAPI блок не зарегистрирован: в ответы маршрутов он входит на этапе Э3.
+ * Блок входит в ответ `POST /api/v1/sorting/run` и (по `?classify=1`) в ответы
+ * `GET /api/v1/source-documents/:id` и `GET /api/v1/admin/rd/runs/:id/result`.
  */
 import { z } from 'zod';
 

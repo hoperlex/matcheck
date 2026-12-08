@@ -36,6 +36,7 @@ import type {
   SourceDocumentFileResponse,
   SourceRecoverResponse,
   SourceReparseResponse,
+  SourceStatus,
   UpdCheck,
   UpdWarning,
 } from '@matcheck/contracts';
@@ -54,6 +55,8 @@ import { priceWithVat, priceWithoutVat } from '../../shared/utils/priceWithVat';
 import { ExtraFilesFooterButton } from './ExtraFilesBlock';
 import { LlmCallsDrawer } from './LlmCallsDrawer';
 import { RdExtractionModal } from './rd/RdExtractionModal';
+import { SortingModal } from '../../components/sorting/SortingOutcome';
+import { canUseSorting, useSortingEnabled, useSortingRun } from '../../services/sorting';
 import { CustomerCounterpartySelect } from './CustomerCounterpartySelect';
 import { DocumentPartySelect } from './DocumentPartySelect';
 import {
@@ -179,6 +182,16 @@ function priceForSave(it: EditItem, vatSource: EditForm['vatSource']): string | 
   return priceWithoutVat(it.priceGross, it.vatRate, vatSource.totalSum, vatSource.vatSum);
 }
 
+// «Группы (бета)» — только у уже распознанного документа: распознан и не требует решения
+// (parsed), требует решения после распознавания (needs_resolution: расхождение сумм,
+// копия) или убран в архив. В обработке (queued/processing) и с ошибкой распознавания
+// (parse_failed) позиций для сортировки нет.
+const SORTABLE_STATUSES: ReadonlySet<SourceStatus> = new Set<SourceStatus>([
+  'parsed',
+  'needs_resolution',
+  'archived',
+]);
+
 // Сплит-режим модалки: 'stacked' — позиции сверху, оригинал снизу (горизонтальный
 // разделитель); 'sideBySide' — позиции слева, оригинал справа (вертикальный). В
 // antd Splitter ориентация инвертирована: layout='vertical' = панели стек-ом,
@@ -280,6 +293,14 @@ export function SourceDocumentDetailModal({
   const [edit, setEdit] = useState<EditForm | null>(null);
   const [llmDrawerOpen, setLlmDrawerOpen] = useState(false);
   const [rdOpen, setRdOpen] = useState(false);
+  // «Группы (бета)» — сортировка строк по «Категориям материалов» (admin и manager, если
+  // включена в «Настройках»). Результат живёт в мутации, видимость окна — отдельно:
+  // сброс и возврат фокуса — в afterClose (вложенная модалка ломает ESC внешней).
+  const canSort = canUseSorting(role);
+  const sortingEnabled = useSortingEnabled(open && canSort);
+  const sortingRun = useSortingRun();
+  const [sortingOpen, setSortingOpen] = useState(false);
+  const sortingButtonRef = useRef<HTMLButtonElement>(null);
   const isWide = useIsWideViewport();
   const [layout, setLayoutState] = useState<SplitMode>(readLayout);
   const setLayout = (next: SplitMode) => {
@@ -312,6 +333,8 @@ export function SourceDocumentDetailModal({
   isDuplicateRef.current =
     sd?.status === 'needs_resolution' && sd.parseErrorCode === 'duplicate_upd';
   const isProcessing = sd?.status === 'queued' || sd?.status === 'processing';
+  // Уже распознан: позиции есть и документ не в обработке и не упал при распознавании.
+  const isRecognized = !!sd && SORTABLE_STATUSES.has(sd.status) && sd.items.length > 0;
   const canRecoverWork =
     isProcessing &&
     (sd?.workHealth === 'missing' || sd?.workHealth === 'terminal' || sd?.workHealth === 'overdue');
@@ -647,8 +670,21 @@ export function SourceDocumentDetailModal({
               {role === 'admin' && (
                 <Button onClick={() => setLlmDrawerOpen(true)}>Логи распознавания</Button>
               )}
-              {role === 'admin' && !isProcessing && (
+              {/* Окно RD — admin и manager (решение владельца 03.12); логи — только admin. */}
+              {(role === 'admin' || role === 'manager') && !isProcessing && (
                 <Button onClick={() => setRdOpen(true)}>Распознать в RD</Button>
+              )}
+              {canSort && sortingEnabled && isRecognized && (
+                <Button
+                  ref={sortingButtonRef}
+                  onClick={() => {
+                    sortingRun.reset();
+                    sortingRun.mutate({ target: { kind: 'source_document', id: sd.id } });
+                    setSortingOpen(true);
+                  }}
+                >
+                  Группы (бета)
+                </Button>
               )}
               {/* Доп. документы поставки — только скачивание и только отсюда:
                   в шапке карточки они больше не показываются, чтобы не отнимать
@@ -1060,6 +1096,19 @@ export function SourceDocumentDetailModal({
         onClose={() => setLlmDrawerOpen(false)}
       />
       <RdExtractionModal sourceDocumentId={id} open={rdOpen} onClose={() => setRdOpen(false)} />
+      <SortingModal
+        open={sortingOpen}
+        run={sortingRun}
+        onClose={() => setSortingOpen(false)}
+        afterClose={() => {
+          sortingRun.reset();
+          // Фокус — на обёртку карточки: иначе rc-dialog оставляет его на body, и ESC до
+          // внешнего окна не доходит. Именно .ant-modal-wrap (у неё tabIndex) и именно здесь.
+          sortingButtonRef.current
+            ?.closest<HTMLElement>('.ant-modal-wrap')
+            ?.focus({ preventScroll: true });
+        }}
+      />
     </>
   );
 }

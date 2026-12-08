@@ -14,7 +14,7 @@
  * количества — как напечатаны RD или вернула модель.
  */
 import { z } from 'zod';
-import type { RdRunResultResponse } from '@matcheck/contracts';
+import type { RdRunResultResponse, SortingInputRow } from '@matcheck/contracts';
 
 /** Версия схемы результата OCR файла, которую окно разбирает (контракт RD §3 `GET /result`). */
 export const RD_SCHEMA_OCR_V1 = 'rdweb.document_ocr.result.v1';
@@ -713,39 +713,28 @@ export function parseDocumentResult(result: unknown): RdParsedDocument | null {
 
 // ───────────────────────────── строки для сортировки ─────────────────────────────
 
-/**
- * Строка, выбранная для «На сортировку» (форма `SortingSelectedRow` из контрактов).
- * Источник строк — позиции результата OpenRouter: наименование и единица.
- */
-export interface RdSelectedRow {
-  tableIndex: number;
-  rowIndex: number;
-  table: { name: string | null; pageIndex: number | null };
-  columns: string[];
-  row: string[];
-}
-
-/** Подписи колонок выбранных позиций в запросе на сортировку. */
-export const RD_ITEM_COLUMNS = ['Наименование', 'Единица'] as const;
+/** Пределы строки `POST /sorting/run` (`SortingInputRowSchema`): длиннее — 400 на всё тело. */
+const SORTING_NAME_MAX = 2000;
+const SORTING_UNIT_MAX = 64;
 
 /**
- * Выбранные позиции документа → строки для сортировки: наименование и единица как вернула
- * модель, в порядке ответа. Номер таблицы всегда 0 (позиции — одна «таблица»), номер строки —
- * номер позиции в ответе (с 0), листа нет.
+ * Позиции результата OpenRouter → строки `POST /sorting/run` (`rows`): наименование и единица
+ * как вернула модель, в порядке ответа. `picked` — номера выбранных позиций; `null` — все.
+ * Ключ строки — `rd:<попытка>:<номер позиции в ответе с 0>`, как у сервера для `rd_run`.
+ * Пустая единица — `null` (сервер так же поступает с позициями попытки); пустое
+ * наименование уходит пустым — сервер отметит строку «не определено» без вызова модели.
  */
-export function itemsToSelectedRows(
+export function itemsToSortingRows(
   items: readonly RdDocItem[],
-  pickedIndexes: readonly number[],
+  picked: readonly number[] | null,
   attemptNo: number,
-): RdSelectedRow[] {
-  const picked = new Set(pickedIndexes);
+): SortingInputRow[] {
+  const pickedSet = picked ? new Set(picked) : null;
   return items
-    .filter((it) => picked.has(it.index))
+    .filter((it) => !pickedSet || pickedSet.has(it.index))
     .map((it) => ({
-      tableIndex: 0,
-      rowIndex: it.index,
-      table: { name: `Позиции документа, попытка ${attemptNo}`, pageIndex: null },
-      columns: [...RD_ITEM_COLUMNS],
-      row: [it.name ?? '', it.unit ?? ''],
+      rowKey: `rd:${attemptNo}:${it.index}`,
+      name: (it.name ?? '').slice(0, SORTING_NAME_MAX),
+      unit: it.unit === null || it.unit.trim() === '' ? null : it.unit.slice(0, SORTING_UNIT_MAX),
     }));
 }

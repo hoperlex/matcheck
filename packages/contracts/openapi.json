@@ -10474,6 +10474,414 @@
               "keptCopies",
               "selfAccepted"
             ]
+          },
+          "classification": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "partial",
+                  "error"
+                ]
+              },
+              "classifier": {
+                "type": "object",
+                "properties": {
+                  "service": {
+                    "type": "string",
+                    "enum": [
+                      "openrouter_decisions"
+                    ]
+                  },
+                  "decisionModel": {
+                    "type": "string"
+                  },
+                  "embeddingModel": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "shortlistK": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "directoryVersion": {
+                    "type": "string"
+                  },
+                  "activeOptions": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "thresholdLowConfidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "required": [
+                  "service",
+                  "decisionModel",
+                  "embeddingModel",
+                  "shortlistK",
+                  "directoryVersion",
+                  "activeOptions",
+                  "thresholdLowConfidence"
+                ]
+              },
+              "summary": {
+                "type": "object",
+                "properties": {
+                  "total": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "classified": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "lowConfidence": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unclassified": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "errors": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "total",
+                  "classified",
+                  "lowConfidence",
+                  "unclassified",
+                  "errors"
+                ]
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "rowKey": {
+                      "type": "string"
+                    },
+                    "n": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "unit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "classified",
+                        "low_confidence",
+                        "unclassified",
+                        "error"
+                      ]
+                    },
+                    "group": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "name"
+                      ]
+                    },
+                    "subgroup": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "name"
+                      ]
+                    },
+                    "confidence": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "alternatives": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "subgroupCode": {
+                            "type": "string"
+                          },
+                          "confidence": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          }
+                        },
+                        "required": [
+                          "subgroupCode",
+                          "confidence"
+                        ]
+                      }
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "below_threshold",
+                        "no_confidence",
+                        "none",
+                        "refusal",
+                        "empty_name",
+                        "missing_answer",
+                        "invalid_choice",
+                        "unexpected_answer",
+                        "call_failed",
+                        "directory_empty"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "rowKey",
+                    "n",
+                    "text",
+                    "unit",
+                    "status",
+                    "group",
+                    "subgroup",
+                    "confidence",
+                    "alternatives",
+                    "reason"
+                  ]
+                }
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "calls": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "inputTokens": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "costUsd": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "calls",
+                  "inputTokens",
+                  "costUsd"
+                ]
+              },
+              "durationMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "error": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ]
+              },
+              "debug": {
+                "type": "object",
+                "properties": {
+                  "calls": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "embeddings",
+                            "decisions"
+                          ]
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "enum": [
+                            "options",
+                            "rows"
+                          ]
+                        },
+                        "chunk": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "url": {
+                          "type": "string"
+                        },
+                        "model": {
+                          "type": "string"
+                        },
+                        "request": {},
+                        "response": {},
+                        "httpStatus": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "attempts": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "durationMs": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "inputTokens": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "costUsd": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0
+                        },
+                        "servedModel": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "error": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "purpose",
+                        "chunk",
+                        "url",
+                        "model",
+                        "httpStatus",
+                        "attempts",
+                        "durationMs",
+                        "inputTokens",
+                        "costUsd",
+                        "servedModel",
+                        "error"
+                      ]
+                    }
+                  },
+                  "shortlists": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "rowKey": {
+                          "type": "string"
+                        },
+                        "n": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "options": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "code": {
+                                "type": "string"
+                              },
+                              "distance": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "code",
+                              "distance"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "rowKey",
+                        "n",
+                        "options"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "calls",
+                  "shortlists"
+                ]
+              }
+            },
+            "required": [
+              "status",
+              "classifier",
+              "summary",
+              "items",
+              "usage",
+              "durationMs",
+              "error"
+            ]
           }
         },
         "required": [
@@ -15588,6 +15996,414 @@
                     "keptCopies",
                     "selfAccepted"
                   ]
+                },
+                "classification": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "partial",
+                        "error"
+                      ]
+                    },
+                    "classifier": {
+                      "type": "object",
+                      "properties": {
+                        "service": {
+                          "type": "string",
+                          "enum": [
+                            "openrouter_decisions"
+                          ]
+                        },
+                        "decisionModel": {
+                          "type": "string"
+                        },
+                        "embeddingModel": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "shortlistK": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "directoryVersion": {
+                          "type": "string"
+                        },
+                        "activeOptions": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "thresholdLowConfidence": {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 1
+                        }
+                      },
+                      "required": [
+                        "service",
+                        "decisionModel",
+                        "embeddingModel",
+                        "shortlistK",
+                        "directoryVersion",
+                        "activeOptions",
+                        "thresholdLowConfidence"
+                      ]
+                    },
+                    "summary": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "classified": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "lowConfidence": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "unclassified": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "errors": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "classified",
+                        "lowConfidence",
+                        "unclassified",
+                        "errors"
+                      ]
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "rowKey": {
+                            "type": "string"
+                          },
+                          "n": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "unit": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "classified",
+                              "low_confidence",
+                              "unclassified",
+                              "error"
+                            ]
+                          },
+                          "group": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "code": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code",
+                              "name"
+                            ]
+                          },
+                          "subgroup": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "code": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "code",
+                              "name"
+                            ]
+                          },
+                          "confidence": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 1
+                          },
+                          "alternatives": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "subgroupCode": {
+                                  "type": "string"
+                                },
+                                "confidence": {
+                                  "type": "number",
+                                  "minimum": 0,
+                                  "maximum": 1
+                                }
+                              },
+                              "required": [
+                                "subgroupCode",
+                                "confidence"
+                              ]
+                            }
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "below_threshold",
+                              "no_confidence",
+                              "none",
+                              "refusal",
+                              "empty_name",
+                              "missing_answer",
+                              "invalid_choice",
+                              "unexpected_answer",
+                              "call_failed",
+                              "directory_empty"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "rowKey",
+                          "n",
+                          "text",
+                          "unit",
+                          "status",
+                          "group",
+                          "subgroup",
+                          "confidence",
+                          "alternatives",
+                          "reason"
+                        ]
+                      }
+                    },
+                    "usage": {
+                      "type": "object",
+                      "properties": {
+                        "calls": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "inputTokens": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "costUsd": {
+                          "type": "number",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "calls",
+                        "inputTokens",
+                        "costUsd"
+                      ]
+                    },
+                    "durationMs": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "error": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ]
+                    },
+                    "debug": {
+                      "type": "object",
+                      "properties": {
+                        "calls": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "embeddings",
+                                  "decisions"
+                                ]
+                              },
+                              "purpose": {
+                                "type": "string",
+                                "enum": [
+                                  "options",
+                                  "rows"
+                                ]
+                              },
+                              "chunk": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "minimum": 0
+                              },
+                              "url": {
+                                "type": "string"
+                              },
+                              "model": {
+                                "type": "string"
+                              },
+                              "request": {},
+                              "response": {},
+                              "httpStatus": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "attempts": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "durationMs": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "inputTokens": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "minimum": 0
+                              },
+                              "costUsd": {
+                                "type": [
+                                  "number",
+                                  "null"
+                                ],
+                                "minimum": 0
+                              },
+                              "servedModel": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "error": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "purpose",
+                              "chunk",
+                              "url",
+                              "model",
+                              "httpStatus",
+                              "attempts",
+                              "durationMs",
+                              "inputTokens",
+                              "costUsd",
+                              "servedModel",
+                              "error"
+                            ]
+                          }
+                        },
+                        "shortlists": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "rowKey": {
+                                "type": "string"
+                              },
+                              "n": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "options": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "code": {
+                                      "type": "string"
+                                    },
+                                    "distance": {
+                                      "type": "number"
+                                    }
+                                  },
+                                  "required": [
+                                    "code",
+                                    "distance"
+                                  ]
+                                }
+                              }
+                            },
+                            "required": [
+                              "rowKey",
+                              "n",
+                              "options"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "calls",
+                        "shortlists"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "classifier",
+                    "summary",
+                    "items",
+                    "usage",
+                    "durationMs",
+                    "error"
+                  ]
                 }
               },
               "required": [
@@ -16471,6 +17287,7 @@
           "SourceDocuments"
         ],
         "summary": "Детали УПД (с позициями и вложениями)",
+        "description": "`classify=1` (admin и manager, сортировка включена) добавляет блок `classification` — сортировку позиций по «Категориям материалов» (бета); `debug=1` — сырые вызовы OpenRouter (только admin). Без флагов ответ не меняется.",
         "security": [
           {
             "bearerAuth": []
@@ -16485,6 +17302,30 @@
             "required": true,
             "name": "id",
             "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "required": false,
+            "name": "classify",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1"
+              ]
+            },
+            "required": false,
+            "name": "debug",
+            "in": "query"
           }
         ],
         "responses": {

@@ -3,11 +3,11 @@
  * статус заявки, метка листов попытки, ответ модели, строки для сортировки.
  */
 import { describe, expect, it } from 'vitest';
-import { UpdPdfItemSchema } from '@matcheck/contracts';
+import { SortingRunRequestSchema, UpdPdfItemSchema } from '@matcheck/contracts';
 import {
   RD_ITEM_SNAKE_KEYS,
   RD_SCHEMA_OCR_V1,
-  itemsToSelectedRows,
+  itemsToSortingRows,
   parseAttemptPages,
   parseDocumentResult,
   parseOcrFile,
@@ -386,38 +386,61 @@ describe('parseDocumentResult — ответ модели ДО схемы УПД
   });
 });
 
-describe('itemsToSelectedRows — позиции OpenRouter на сортировку', () => {
+describe('itemsToSortingRows — позиции OpenRouter на сортировку', () => {
   it('наименование и единица, в порядке ответа; выбор не по порядку не путает строки', () => {
     const items = parseDocumentResult(DOC_RESULT)!.items!;
-    const rows = itemsToSelectedRows(items, [1, 0], 3);
-    expect(rows.map((r) => r.rowIndex)).toEqual([0, 1]);
-    expect(rows[0]).toEqual({
-      tableIndex: 0,
-      rowIndex: 0,
-      table: { name: 'Позиции документа, попытка 3', pageIndex: null },
-      columns: ['Наименование', 'Единица'],
-      row: ['Цемент М500', 'меш'],
-    });
-    expect(rows[1]!.row).toEqual(['Песок', 'шт']);
+    const rows = itemsToSortingRows(items, [1, 0], 3);
+    expect(rows).toEqual([
+      { rowKey: 'rd:3:0', name: 'Цемент М500', unit: 'меш' },
+      { rowKey: 'rd:3:1', name: 'Песок', unit: 'шт' },
+    ]);
+    // строки проходят схему тела `POST /sorting/run`
+    expect(SortingRunRequestSchema.safeParse({ rows }).success).toBe(true);
   });
 
-  it('единица null или пустая (ответ модели без схемы) — пустая ячейка, строка уходит как есть', () => {
+  it('null вместо выбора — все позиции; ключ — номер позиции в ответе, а не в выборке', () => {
+    const items = parseDocumentResult({
+      items: [{ nameRaw: 'А' }, 'не объект', { nameRaw: 'Б', unit: 'кг' }],
+    })!.items!;
+    expect(itemsToSortingRows(items, null, 1)).toEqual([
+      { rowKey: 'rd:1:0', name: 'А', unit: null },
+      { rowKey: 'rd:1:2', name: 'Б', unit: 'кг' },
+    ]);
+    expect(itemsToSortingRows(items, [2], 1).map((r) => r.rowKey)).toEqual(['rd:1:2']);
+  });
+
+  it('единица null, пустая или из пробелов (ответ модели без схемы) — null', () => {
     const items = parseDocumentResult({
       items: [
         { nameRaw: 'Кабель', unit: null },
         { name_raw: 'Труба', unit: '' },
+        { nameRaw: 'Лента', unit: '  ' },
       ],
     })!.items!;
-    const rows = itemsToSelectedRows(items, [0, 1], 2);
-    expect(rows.map((r) => r.row)).toEqual([
-      ['Кабель', ''],
-      ['Труба', ''],
+    expect(itemsToSortingRows(items, null, 2).map((r) => [r.name, r.unit])).toEqual([
+      ['Кабель', null],
+      ['Труба', null],
+      ['Лента', null],
     ]);
   });
 
-  it('нет наименования или единицы — пустая строка, не «null»', () => {
+  it('нет наименования — пустая строка, не «null» (сервер отметит «не определено»)', () => {
     const items = parseDocumentResult({ items: [{ qty: 1 }] })!.items!;
-    expect(itemsToSelectedRows(items, [0], 1)[0]!.row).toEqual(['', '']);
+    expect(itemsToSortingRows(items, [0], 1)[0]).toEqual({
+      rowKey: 'rd:1:0',
+      name: '',
+      unit: null,
+    });
+  });
+
+  it('длиннее пределов схемы — обрезается, чтобы одна строка не уронила весь запрос (400)', () => {
+    const items = parseDocumentResult({
+      items: [{ nameRaw: 'я'.repeat(2500), unit: 'е'.repeat(100) }],
+    })!.items!;
+    const [row] = itemsToSortingRows(items, null, 1);
+    expect(row!.name).toHaveLength(2000);
+    expect(row!.unit).toHaveLength(64);
+    expect(SortingRunRequestSchema.safeParse({ rows: [row] }).success).toBe(true);
   });
 });
 

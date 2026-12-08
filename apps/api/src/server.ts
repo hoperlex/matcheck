@@ -53,7 +53,7 @@ import { mailAccountRoutes } from './routes/admin/mail-accounts.js';
 import { apiKeyRoutes } from './routes/admin/api-keys.js';
 import { rdExtractionRoutes } from './routes/admin/rd-extraction.js';
 import { rdExtractRoutes } from './routes/admin/rd-extract.js';
-import { sortingRoutes } from './routes/admin/sorting.js';
+import { sortingRoutes } from './routes/sorting.js';
 import { sortCategoryRoutes } from './routes/admin/sort-categories.js';
 import { mailReviewRoutes } from './routes/mail-review.js';
 import { userAdminRoutes } from './routes/admin/users.js';

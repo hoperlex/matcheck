@@ -147,12 +147,13 @@ const SELF: MatrixOnlyPolicy = { mode: 'allow' };
 /** Закрыт роли без исторического доступа — выдать его галочкой нельзя. */
 const NO: MatrixOnlyPolicy = { mode: 'deny' };
 /**
- * Служебное окно RD и сортировка: диагностический инструмент админа (как логи
- * распознавания), страницы в матрице у него нет. Строки документов уходят во
- * внешний сервис, поэтому выдать это галочкой нельзя — только admin.
+ * Служебное окно RD и сортировка строк (бета): открыты admin и manager (решение
+ * владельца 03.12.2026, план сортировки ред. 7) — authorize('admin', 'manager') в
+ * маршруте. Страницы в матрице нет; строки документов уходят во внешний сервис,
+ * поэтому другим ролям галочкой это не выдаётся.
  */
-const RD_ADMIN_ONLY =
-  'Служебное окно RD — диагностика только для admin, страницы в матрице нет и выдать её галочкой нельзя.';
+const RD_STAFF_ONLY =
+  'Служебное окно RD и сортировка строк — admin и manager (authorize в маршруте), страницы в матрице нет и выдать галочкой нельзя.';
 /** Открывается любой из перечисленных галочек. */
 const openedBy = (...openedByCells: { page: PageId; action: PageAction }[]): MatrixOnlyPolicy => ({
   mode: 'cells',
@@ -1065,14 +1066,14 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['PATCH /api/v1/admin/sort-categories/:id', st('admin.sort_categories', 'edit')],
   // Служебное окно «Распознать в RD» и заготовка сортировки: диагностика админа
   // без своей страницы в матрице — вне матрицы и закрыты всем, кроме admin.
-  ['GET /api/v1/admin/rd/source-documents/:id/runs', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['POST /api/v1/admin/rd/source-documents/:id/draft', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['GET /api/v1/admin/rd/runs/:id', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['GET /api/v1/admin/rd/runs/:id/result', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['POST /api/v1/admin/rd/runs/:id/send', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['POST /api/v1/admin/rd/runs/:id/cancel', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['POST /api/v1/admin/rd/runs/:id/extract', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
-  ['POST /api/v1/admin/sorting/run', always(RD_ADMIN_ONLY, { matrixOnly: NO })],
+  ['GET /api/v1/admin/rd/source-documents/:id/runs', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/admin/rd/source-documents/:id/draft', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['GET /api/v1/admin/rd/runs/:id', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['GET /api/v1/admin/rd/runs/:id/result', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/admin/rd/runs/:id/send', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/admin/rd/runs/:id/cancel', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/admin/rd/runs/:id/extract', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/sorting/run', always(RD_STAFF_ONLY, { matrixOnly: NO })],
   // «Заявки на доступ» единого входа su10 (routes/admin/identity-requests.ts).
   ['GET /api/v1/admin/identity-requests', st('admin.access_requests', 'view')],
   ['POST /api/v1/admin/identity-requests/sync', st('admin.access_requests', 'view')],

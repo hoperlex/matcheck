@@ -21,6 +21,7 @@
  */
 import {
   CLASSIFICATION_NONE_KEY,
+  SORTING_SETTINGS_DEFAULTS,
   type Classification,
   type ClassificationAlternative,
   type ClassificationDebugCall,
@@ -45,13 +46,17 @@ import {
   type OptionVectors,
 } from './shortlist.js';
 
-/** Настройки по умолчанию — план, раздел 5; окончательные — по замеру (Э2). Модели — точные версии, не `~…-latest`. */
+/**
+ * Настройки по умолчанию — план, раздел 5 (замер Э2 отменён владельцем 08.12.2026); на бою
+ * их меняют в «Настройках» (`SORTING_SETTINGS_DEFAULTS` — общий источник для API и веба).
+ * Модели — точные версии, не `~…-latest`.
+ */
 export const SORTER_DEFAULTS = {
-  decisionModel: 'perplexity/pplx-decider-v1.2',
-  embeddingModel: 'google/gemini-embedding-001',
-  shortlistK: 8,
-  threshold: 0.6,
-  concurrency: 2,
+  decisionModel: SORTING_SETTINGS_DEFAULTS.sortingDecisionModel,
+  embeddingModel: SORTING_SETTINGS_DEFAULTS.sortingEmbeddingModel,
+  shortlistK: SORTING_SETTINGS_DEFAULTS.sortingShortlistK,
+  threshold: SORTING_SETTINGS_DEFAULTS.sortingThreshold,
+  concurrency: SORTING_SETTINGS_DEFAULTS.sortingConcurrency,
   rowsPerCall: 25,
 } as const;
 

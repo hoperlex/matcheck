@@ -1,15 +1,16 @@
 import { useMemo, useState } from 'react';
 import { Alert, Button, Descriptions, Space, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import type { RdOrExtraction } from '@matcheck/contracts';
+import type { RdOrExtraction, SortingInputRow } from '@matcheck/contracts';
+import { useSortingEnabled } from '../../../services/sorting';
 import { DASH, fmtMs, rdErrorLabel, rdPricingLabel } from './rdLabels';
 import {
-  itemsToSelectedRows,
+  itemsToSortingRows,
   parseDocumentResult,
   type RdDocItem,
   type RdDocParty,
 } from './rdResultParse';
-import { RdSortingPanel } from './RdSortingPanel';
+import { RdSortingPanel, type RdSortingPanelProps } from './RdSortingPanel';
 
 const orDash = (v: string | null): string => (v === null || v === '' ? DASH : v);
 
@@ -42,13 +43,20 @@ const ITEM_COLUMNS: ColumnsType<ItemRow> = [
 /**
  * Вкладка «Документ»: шапка и позиции результата OpenRouter выбранной попытки (по умолчанию —
  * последней удачной). Значения — как вернула модель, без нормализации: числа не форматируются,
- * даты не переписываются. Позиции — таблицей в порядке ответа; выбранные уходят в заготовку
- * «На сортировку» (наименование и единица).
+ * даты не переписываются. Позиции — таблицей в порядке ответа.
+ *
+ * Сортировка по «Категориям материалов» (бета; кнопки — только если она включена в
+ * «Настройках»): «Сортировать строки» — все позиции сразу, «На сортировку (N)» — отмеченные.
+ * Обе открывают панель с результатом вместо позиций; уходят наименование и единица.
  */
 export function RdDocumentTab({ attempt }: { attempt: RdOrExtraction | null }) {
   const doc = useMemo(() => (attempt ? parseDocumentResult(attempt.result) : null), [attempt]);
   const [selected, setSelected] = useState<number[]>([]);
-  const [sorting, setSorting] = useState<ReturnType<typeof itemsToSelectedRows> | null>(null);
+  const [sorting, setSorting] = useState<{
+    rows: SortingInputRow[];
+    scope: RdSortingPanelProps['scope'];
+  } | null>(null);
+  const sortingEnabled = useSortingEnabled();
 
   const rows = useMemo<ItemRow[]>(
     () => (doc?.items ?? []).map((it) => ({ ...it, key: it.index })),
@@ -59,7 +67,9 @@ export function RdDocumentTab({ attempt }: { attempt: RdOrExtraction | null }) {
     return <Typography.Text type="secondary">Извлечение ещё не выполнялось.</Typography.Text>;
   }
   if (sorting) {
-    return <RdSortingPanel rows={sorting} onBack={() => setSorting(null)} />;
+    return (
+      <RdSortingPanel rows={sorting.rows} scope={sorting.scope} onBack={() => setSorting(null)} />
+    );
   }
   if (!doc) {
     return (
@@ -135,13 +145,33 @@ export function RdDocumentTab({ attempt }: { attempt: RdOrExtraction | null }) {
 
       <Space style={{ marginBottom: 8 }} wrap>
         <Typography.Text strong>{`Позиции (${items.length})`}</Typography.Text>
-        <Button
-          type="primary"
-          disabled={selected.length === 0}
-          onClick={() => setSorting(itemsToSelectedRows(items, selected, attempt.attemptNo))}
-        >
-          {`На сортировку (${selected.length})`}
-        </Button>
+        {sortingEnabled && (
+          <>
+            <Button
+              type="primary"
+              disabled={items.length === 0}
+              onClick={() =>
+                setSorting({
+                  rows: itemsToSortingRows(items, null, attempt.attemptNo),
+                  scope: 'all',
+                })
+              }
+            >
+              Сортировать строки
+            </Button>
+            <Button
+              disabled={selected.length === 0}
+              onClick={() =>
+                setSorting({
+                  rows: itemsToSortingRows(items, selected, attempt.attemptNo),
+                  scope: 'selected',
+                })
+              }
+            >
+              {`На сортировку (${selected.length})`}
+            </Button>
+          </>
+        )}
       </Space>
       <Table<ItemRow>
         size="small"
@@ -150,10 +180,15 @@ export function RdDocumentTab({ attempt }: { attempt: RdOrExtraction | null }) {
         dataSource={rows}
         columns={ITEM_COLUMNS}
         locale={{ emptyText: 'Позиций нет' }}
-        rowSelection={{
-          selectedRowKeys: selected,
-          onChange: (keys) => setSelected(keys.map(Number)),
-        }}
+        // Отметки нужны только «На сортировку»: сортировка выключена — их нет.
+        rowSelection={
+          sortingEnabled
+            ? {
+                selectedRowKeys: selected,
+                onChange: (keys) => setSelected(keys.map(Number)),
+              }
+            : undefined
+        }
       />
     </div>
   );

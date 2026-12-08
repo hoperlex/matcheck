@@ -52,6 +52,7 @@ import {
   summary,
 } from './rdTestFixtures';
 import { fmtDateTime, fmtTime } from './rdLabels';
+import { sortingClassification } from '../../../components/sorting/sortingTestFixtures';
 
 vi.setConfig({ testTimeout: 30_000 });
 // Ожидания `findBy*` / `waitFor` по умолчанию — 1 с: под нагрузкой машины (load 20–30) окно с
@@ -99,6 +100,16 @@ const getCalls = (path: string) => apiGet.mock.calls.filter((c) => c[0] === path
 const postCalls = (path: string) => apiPost.mock.calls.filter((c) => c[0] === path).length;
 const extractPath = (runId: string) => `/admin/rd/runs/${runId}/extract`;
 
+/** Сервер сортировки строк: `POST /sorting/run` отвечает готовым блоком `classification`. */
+function serverSorts() {
+  apiPost.mockImplementation(async (url: string) => {
+    if (url !== '/sorting/run') throw new Error(`unexpected POST ${url}`);
+    return { classification: sortingClassification() };
+  });
+}
+const sortingBodies = () =>
+  apiPost.mock.calls.filter((c) => c[0] === '/sorting/run').map((c) => c[1]);
+
 beforeEach(() => {
   apiGet.mockReset().mockImplementation(async (url: string) => {
     if (url === `/admin/rd/source-documents/${DOC_ID}/runs`) return world.runs;
@@ -114,16 +125,21 @@ beforeEach(() => {
       if (!d) throw new ApiError(404, 'not_found', 'Прогон не найден');
       return d;
     }
-    // Панель «На сортировку»: настройки и справочник категорий.
+    // Кнопки сортировки во вкладке «Документ»: настройка «включена».
     if (url === '/admin/settings') {
       return {
         updParseMode: 'llm',
         externalService: 'openrouter',
         rdOrModel: null,
         rdOrModelDefault: 'google/gemini-3-flash-preview',
+        sortingEnabled: true,
+        sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
+        sortingEmbeddingModel: 'google/gemini-embedding-001',
+        sortingShortlistK: 8,
+        sortingThreshold: 0.6,
+        sortingConcurrency: 2,
       };
     }
-    if (url === '/admin/sort-categories') return { items: [] };
     throw new Error(`unexpected GET ${url}`);
   });
   apiPost.mockReset();
@@ -161,6 +177,18 @@ const headers = (root: ParentNode = document) =>
     .filter((t) => t !== '');
 
 const activePanel = () => document.querySelector<HTMLElement>('.ant-tabs-tabpane-active')!;
+/**
+ * «Выбрать все» в шапке позиций «Документа». Колонка отметок появляется, когда пришли
+ * настройки (сортировка включена), — ждём её, иначе номера колонок плывут.
+ */
+const selectAllItems = () =>
+  waitFor(() => {
+    const box = activePanel().querySelector<HTMLInputElement>(
+      '.ant-table-thead input[type=checkbox]',
+    );
+    if (!box) throw new Error('колонки отметок ещё нет');
+    return box;
+  });
 const extractionRow = () => screen.getByRole('region', { name: 'Извлечение OpenRouter' });
 const fileRows = () => screen.getByRole('region', { name: 'Ход по файлам' });
 
@@ -1288,7 +1316,8 @@ describe('окно «Распознать в RD» — вкладки резул�
     expect(describedValue('Покупатель')).toBe('ООО «СУ-10»ИНН 7702345678 · КПП —');
     expect(describedValue('Грузополучатель')).toContain('в графе напечатано: он же');
 
-    // позиции — таблицей в порядке ответа
+    // позиции — таблицей в порядке ответа (первая колонка — отметки «На сортировку»)
+    await selectAllItems();
     const table = activePanel().querySelectorAll<HTMLElement>('.ant-table-wrapper')[0]!;
     expect(headers(table)).toEqual([
       '№',
@@ -1360,37 +1389,56 @@ describe('окно «Распознать в RD» — вкладки резул�
     expect(describedValue('Номер')).toBe('123');
   });
 
-  it('«На сортировку»: строки — позиции OpenRouter (наименование, единица); «Назад» — выбор сохраняется', async () => {
+  it('«На сортировку»: строки — позиции OpenRouter (наименование, единица) → POST /sorting/run; «Назад» — выбор сохраняется', async () => {
     multiFileWorld();
+    serverSorts();
     renderModal();
     fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
     await within(activePanel()).findByText('Цемент М500');
 
     const sort = () => screen.getByRole('button', { name: /На сортировку/ }) as HTMLButtonElement;
-    expect(sort().textContent).toBe('На сортировку (0)');
+    await waitFor(() => expect(sort().textContent).toBe('На сортировку (0)'));
     expect(sort().disabled).toBe(true);
 
     // «выбрать все» в шапке таблицы позиций
-    fireEvent.click(
-      activePanel().querySelector<HTMLInputElement>('.ant-table-thead input[type=checkbox]')!,
-    );
+    fireEvent.click(await selectAllItems());
     expect(sort().textContent).toBe('На сортировку (2)');
     fireEvent.click(sort());
 
-    expect(await screen.findByText('Превью запроса на сортировку')).toBeTruthy();
-    expect(screen.getByText('Выбрано позиций: 2.')).toBeTruthy();
-    // строки — из позиций модели, не из таблиц RD
-    expect(screen.getAllByText('Позиции документа, попытка 1').length).toBe(2);
-    expect(screen.getByText('позиция 1')).toBeTruthy();
-    expect(screen.getByText('позиция 2')).toBeTruthy();
-    expect(screen.getByText(/: Цемент М500/)).toBeTruthy();
-    expect(screen.getByText(/: меш/)).toBeTruthy();
-    expect(screen.getByText(/: Песок/)).toBeTruthy();
+    expect(await screen.findByText('Выбрано позиций: 2.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /На сортировку/ })).toBeNull();
+    expect(sortingBodies()).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Сортировать' }));
+
+    // строки — из позиций модели, не из таблиц RD; ключ — попытка и номер позиции в ответе
+    await waitFor(() => expect(sortingBodies()).toHaveLength(1));
+    expect(sortingBodies()[0]).toEqual({
+      rows: [
+        { rowKey: 'rd:1:0', name: 'Цемент М500', unit: 'меш' },
+        { rowKey: 'rd:1:1', name: 'Песок', unit: 'шт' },
+      ],
+    });
+    expect(await screen.findByLabelText('JSON ответа сортировки')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Назад' }));
     expect(await within(activePanel()).findByText('Цемент М500')).toBeTruthy();
     expect(sort().textContent).toBe('На сортировку (2)');
+  });
+
+  it('«Сортировать строки»: все позиции выбранной попытки разом', async () => {
+    multiFileWorld();
+    serverSorts();
+    renderModal();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
+    await within(activePanel()).findByText('Цемент М500');
+    fireEvent.click(await screen.findByRole('button', { name: 'Сортировать строки' }));
+
+    expect(await screen.findByText('Все позиции документа: 2.')).toBeTruthy();
+    await waitFor(() => expect(sortingBodies()).toHaveLength(1));
+    expect(
+      (sortingBodies()[0] as { rows: { rowKey: string }[] }).rows.map((r) => r.rowKey),
+    ).toEqual(['rd:1:0', 'rd:1:1']);
+    expect(await screen.findByLabelText('JSON ответа сортировки')).toBeTruthy();
   });
 
   it('«JSON»: сырой ответ OpenRouter выбранной попытки и сырые ответы RD по файлам; «Копировать»', async () => {
@@ -2127,6 +2175,7 @@ describe('окно «Распознать в RD» — «Документ» по�
     expect(describedValue('Всего наименований')).toBe('12 наименований');
     expect(describedValue('Уверенность (confidence)')).toBe('0.8');
 
+    await selectAllItems();
     const table = activePanel().querySelectorAll<HTMLElement>('.ant-table-wrapper')[0]!;
     const rows = within(table).getAllByRole('row').slice(1);
     const cells = (r: HTMLElement) =>
@@ -2140,22 +2189,26 @@ describe('окно «Распознать в RD» — «Документ» по�
     expect(within(table).queryByText('шт')).toBeNull();
   });
 
-  it('«На сортировку»: единица пуста — строка уходит с пустой единицей', async () => {
+  it('«На сортировку»: единица пуста — строка уходит с единицей null', async () => {
     multiFileWorld([attempt(1, { result: RAW_RESULT })]);
+    serverSorts();
     renderModal();
     fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
     await within(activePanel()).findByText('Кабель');
 
-    fireEvent.click(
-      activePanel().querySelector<HTMLInputElement>('.ant-table-thead input[type=checkbox]')!,
-    );
+    fireEvent.click(await selectAllItems());
     fireEvent.click(screen.getByRole('button', { name: /На сортировку/ }));
 
     expect(await screen.findByText('Выбрано позиций: 2.')).toBeTruthy();
-    expect(screen.getByText(/: Кабель/)).toBeTruthy();
-    expect(screen.getByText(/: Труба/)).toBeTruthy();
-    // пустая единица обеих позиций — «—» в превью
-    expect(screen.getAllByText(': —')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Сортировать' }));
+    await waitFor(() => expect(sortingBodies()).toHaveLength(1));
+    // null и '' — «нет единицы» (null), name_raw — из snake-ключа
+    expect(sortingBodies()[0]).toEqual({
+      rows: [
+        { rowKey: 'rd:1:0', name: 'Кабель', unit: null },
+        { rowKey: 'rd:1:1', name: 'Труба', unit: null },
+      ],
+    });
   });
 });
 
@@ -2217,22 +2270,19 @@ describe('окно «Распознать в RD» — раунд 2: вёрстк
     ).toBe('max-content');
   });
 
-  it('В-1: «На сортировку» — таблица позиций тоже прокручивается, а не рвёт слова', async () => {
+  it('В-1: результат сортировки — таблица прокручивается вбок, а не вылезает за панель', async () => {
     multiFileWorld();
+    serverSorts();
     renderModal();
     fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
     await within(activePanel()).findByText('Цемент М500');
-    fireEvent.click(
-      activePanel().querySelector<HTMLInputElement>('.ant-table-thead input[type=checkbox]')!,
-    );
-    fireEvent.click(screen.getByRole('button', { name: /На сортировку/ }));
-    await screen.findByText('Превью запроса на сортировку');
+    fireEvent.click(await screen.findByRole('button', { name: 'Сортировать строки' }));
+    await screen.findByLabelText('JSON ответа сортировки');
 
-    const table = screen
-      .getByText('Позиции (2)')
-      .closest('section')!
-      .querySelector<HTMLElement>('.ant-table-content > table')!;
-    expect(table.style.width).toBe('max-content');
+    // `scroll.x: true`: колонки сжимаются до минимумов, дальше — прокрутка (TableLookStyle
+    // режет `.ant-table-container` без неё)
+    const content = activePanel().querySelector<HTMLElement>('.ant-table-content')!;
+    expect(content.style.overflowX).toBe('auto');
   });
 
   it('В-2: «Текст OCR», лист без результата — причина и пояснение отдельными строками, не склеены', async () => {

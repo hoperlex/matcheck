@@ -1,6 +1,6 @@
 /**
  * Извлечение полей документа вызовом OpenRouter по тексту OCR из RD (служебное окно
- * «Распознать в RD», только admin): `POST /api/v1/admin/rd/runs/:id/extract`.
+ * «Распознать в RD», admin и manager): `POST /api/v1/admin/rd/runs/:id/extract`.
  *
  * Запрос синхронный: держится до ответа модели (бюджет ядра 240 с, веб ждёт до 300 с). Своих
  * таймаутов у маршрута нет; сервер даёт 660 с (`requestTimeout` в server.ts), прокси — 600 с
@@ -19,7 +19,7 @@
  * Код ответа НЕ `conflict` и без `serverVersion`: иначе веб превратит 409 в «Concurrent update
  * detected» (как у остальных маршрутов окна).
  *
- * Права: вне матрицы (`always` в lib/permissions/route-map.ts) и под authorize('admin').
+ * Права: вне матрицы (`always` в lib/permissions/route-map.ts) и под authorize('admin', 'manager').
  */
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -36,7 +36,7 @@ const IdParams = z.object({ id: z.string().uuid() });
 
 export async function rdExtractRoutes(rawApp: FastifyInstance): Promise<void> {
   const app = asZod(rawApp);
-  const guard = [app.authenticate, app.authorize('admin')];
+  const guard = [app.authenticate, app.authorize('admin', 'manager')];
 
   app.post(
     '/api/v1/admin/rd/runs/:id/extract',

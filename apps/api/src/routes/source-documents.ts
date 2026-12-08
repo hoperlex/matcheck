@@ -6,6 +6,7 @@ import { and, desc, eq, inArray, isNull, or, sql as drSql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { asZod } from '../lib/fastify.js';
+import { classificationForRead } from '../domain/sorting/service.js';
 import {
   LlmCallListResponseSchema,
   ManualUpdUploadRequestSchema,
@@ -36,6 +37,7 @@ import {
   getDocumentDisplayStatus,
   getDocumentDisplayStatusLabel,
   isActionableStub,
+  SortingReadQuerySchema,
 } from '@matcheck/contracts';
 import {
   counterparties,
@@ -1723,6 +1725,8 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
       preHandler: [app.authenticate],
       schema: {
         params: z.object({ id: z.string().uuid() }),
+        // `classify=1` / `debug=1` — сортировка строк (бета); прочие параметры, как и раньше, не отклоняются.
+        querystring: SortingReadQuerySchema,
         response: { 200: SourceDocumentDetailSchema, 404: ErrorResponseSchema },
       },
     },
@@ -1892,6 +1896,18 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
           ? null
           : await loadDuplicateTrail(app.db, sd);
 
+      // Сортировка строк по флагу `classify=1` (admin и manager, сортировка включена). Без
+      // флага поля нет вовсе: ответ не меняется ни на байт — его читает планшет.
+      const classification = await classificationForRead({
+        db: app.db,
+        query: req.query,
+        role: req.user?.role,
+        source: 'source_document',
+        log: req.log,
+        loadRows: async () =>
+          items.map((i) => ({ rowKey: `sdi:${i.id}`, name: i.nameRaw, unit: i.unit })),
+      });
+
       return {
         ...base,
         validation: liveValidation,
@@ -1900,6 +1916,7 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
         extraFiles: extraFiles.map(extraFileDto),
         submission,
         duplicateTrail,
+        ...(classification ? { classification } : {}),
       };
     },
   );

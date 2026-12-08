@@ -3,6 +3,7 @@ import { Button, Card, Form, Input, Radio, Select, Space, Spin, Typography, mess
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RD_OR_MODEL_MAX_CHARS } from '@matcheck/contracts';
 import type { AppSettings, ExternalService, UpdParseMode } from '@matcheck/contracts';
+import { SortingSettingsCard } from './SortingSettingsCard';
 import { api } from '../../services/api';
 import { getSetting, setSetting } from '../../lib/db';
 import { runSync } from '../../services/sync';
@@ -170,6 +171,12 @@ export default function SettingsPage() {
           </Form>
         )}
       </Card>
+
+      <SortingSettingsCard
+        settings={appSettingsQ.data}
+        loading={appSettingsQ.isLoading}
+        canEdit={canEditSettings}
+      />
 
       <Card title="Хранение данных на устройстве" size="small">
         <Form layout="vertical">

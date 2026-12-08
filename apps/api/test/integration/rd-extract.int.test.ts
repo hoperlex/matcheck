@@ -1227,9 +1227,10 @@ suite('POST /admin/rd/runs/:id/extract (реальный PostgreSQL, OpenRouter 
       expect((await okExtraction(runId)).errorCode).toBeNull();
     });
 
-    it('не-admin → 403, попыток нет', async () => {
+    // manager окно RD открыто (решение владельца 03.12); прочим ролям — нет.
+    it('не admin и не manager → 403, попыток нет', async () => {
       const { runId } = await seedSimpleRun();
-      user = as(managerId, 'manager');
+      user = as(managerId, 'inspector_kpp');
       const res = await extract(runId);
       expect(res.statusCode).toBe(403);
       expect(await attempts(runId)).toHaveLength(0);

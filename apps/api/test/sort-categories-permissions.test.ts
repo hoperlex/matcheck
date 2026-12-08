@@ -4,9 +4,9 @@
  * (она в NEVER_GRANTABLE), поэтому проверка — отдельная, на настоящем плагине
  * прав и с тем же allow-list маршрутов, что в бою.
  *
- * Служебные маршруты RD и сортировки (`always`, matrixOnly: NO) страницы в
- * матрице не имеют: их закрывает только authorize('admin'), а галочка любой
- * другой страницы их не открывает.
+ * Служебные маршруты RD и сортировки строк (`always`, matrixOnly: NO) страницы в
+ * матрице не имеют: их открывает только authorize('admin', 'manager') (решение
+ * владельца 03.12), а галочка любой другой страницы их не открывает прочим ролям.
  *
  * Контроль: та же принудительная строка для расширяемой страницы (почта)
  * маршрут ОТКРЫВАЕТ — значит 403 ниже даёт именно запрет страницы, а не
@@ -31,8 +31,8 @@ type Row = {
   canReparse: boolean;
 };
 
-const forced = (page: PageId): Row => ({
-  role: 'manager',
+const forced = (page: PageId, role: UserRole = 'manager'): Row => ({
+  role,
   pageId: page,
   canView: true,
   canCreate: true,
@@ -56,12 +56,12 @@ const RD_ROUTES: [string, string][] = [
   ['POST', '/api/v1/admin/rd/runs/:id/send'],
   ['POST', '/api/v1/admin/rd/runs/:id/cancel'],
   ['POST', '/api/v1/admin/rd/runs/:id/extract'],
-  ['POST', '/api/v1/admin/sorting/run'],
+  ['POST', '/api/v1/sorting/run'],
 ];
 
 const ROUTES = [...SORT_CATEGORY_ROUTES, ...RD_ROUTES];
 
-async function buildApp(overrides: Row[]): Promise<FastifyInstance> {
+async function buildApp(overrides: Row[], role: UserRole = 'manager'): Promise<FastifyInstance> {
   process.env.PERMISSIONS_ENFORCE = '1';
   process.env.REDIS_URL = 'redis://127.0.0.1:6399';
   vi.resetModules();
@@ -90,7 +90,7 @@ async function buildApp(overrides: Row[]): Promise<FastifyInstance> {
   instance.addHook('onRequest', async (req) => {
     req.user = {
       id: '11111111-1111-1111-1111-111111111111',
-      role: 'manager',
+      role,
       siteId: null,
       contractorCustomerId: null,
       sessionId: 'sess',
@@ -105,7 +105,12 @@ async function buildApp(overrides: Row[]): Promise<FastifyInstance> {
     instance.route({
       method: method as 'GET',
       url,
-      preHandler: [authorize('admin')] as never,
+      // Как в бою: окно RD и сортировка — admin и manager, справочник и почта — admin.
+      preHandler: [
+        RD_ROUTES.some(([m, u]) => m === method && u === url)
+          ? authorize('admin', 'manager')
+          : authorize('admin'),
+      ] as never,
       handler: async () => ({ ok: true }),
     });
   }
@@ -142,11 +147,14 @@ describe('Категории сортировки не выдаются мене
   );
 });
 
-describe('служебные маршруты RD и сортировки закрыты всем, кроме admin', () => {
+describe('служебные маршруты RD и сортировки закрыты всем, кроме admin и manager', () => {
   it.each(RD_ROUTES)(
-    '%s %s — 403 даже при выданных документах и категориях сортировки',
+    '%s %s — monitor 403 даже при выданных документах и категориях сортировки',
     async (method, url) => {
-      app = await buildApp([forced('admin.sort_categories'), forced('documents.list')]);
+      app = await buildApp(
+        [forced('admin.sort_categories', 'monitor'), forced('documents.list', 'monitor')],
+        'monitor',
+      );
       const res = await app.inject({
         method: method as 'GET',
         url: url.replace(':id', ID),

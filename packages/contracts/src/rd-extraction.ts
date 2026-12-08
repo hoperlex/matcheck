@@ -12,6 +12,7 @@
  * которую браузер разбирает сам, терпимо к незнакомым полям.
  */
 import { z } from 'zod';
+import { ClassificationSchema } from './sorting-classification.js';
 
 /** Жизненный цикл прогона: черновик (превью) → отправлен → завершён (результат или ошибка). */
 export const RdRunPhaseSchema = z.enum(['draft', 'submitted', 'finished']);
@@ -289,6 +290,11 @@ export const RdRunResultResponseSchema = z.object({
   extractionRaws: z.array(
     z.object({ attemptNo: z.number().int().min(1), responseRaw: z.string().nullable() }),
   ),
+  /**
+   * Сортировка позиций извлечения (последняя завершённая попытка с результатом) — только с
+   * `?classify=1` и при включённой сортировке; без флага поля нет.
+   */
+  classification: ClassificationSchema.optional(),
 });
 export type RdRunResultResponse = z.infer<typeof RdRunResultResponseSchema>;
 
