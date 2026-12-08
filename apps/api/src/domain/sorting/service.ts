@@ -1,18 +1,20 @@
 /**
  * Сортировка строк по запросу маршрута (бета, план `temp/material-groups/plan.md`, ред. 7,
- * раздел 8): настройки → справочник → боевой ключ OpenRouter → `classifyRows`.
+ * раздел 8; два захода — `plan-two-pass.md`, ред. 3): настройки → справочник → боевой ключ
+ * OpenRouter → `classifyRows`.
  *
- * Ничего не сохраняется. В журнал — только учёт вызова: откуда строки, модели, число строк,
- * вызовы, токены, стоимость, время, код ошибки. Наименований, ответов и `debug` в журнале нет.
+ * Ничего не сохраняется. В журнал — только учёт вызова: откуда строки, модель, пороги, число
+ * строк, вызовы (всего и по заходам), токены, стоимость, время, код ошибки. Наименований,
+ * ответов и `debug` в журнале нет.
  *
- * Вызовы OpenRouter идут в обработчике API (не в цикле воркера). Векторы справочника — в
- * кэше процесса по версии справочника и модели (`OptionVectorCache`).
+ * Вызовы OpenRouter идут в обработчике API (не в цикле воркера).
  */
 import type { FastifyBaseLogger } from 'fastify';
 import {
   SORTING_MAX_ROWS,
   type Classification,
   type ClassificationItem,
+  type ClassificationThresholds,
   type SortingReadQuery,
 } from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
@@ -21,29 +23,28 @@ import { listSortCategories } from '../sort-categories/service.js';
 import { loadOpenRouterEndpoint } from './credentials.js';
 import { createDecisionsClient } from './decisions.client.js';
 import { buildSortDirectory, type SortDirectory } from './directory.js';
-import { createEmbeddingsClient } from './embeddings.client.js';
 import type { OpenRouterEndpoint } from './openrouter-endpoint.js';
-import { OptionVectorCache } from './shortlist.js';
 import { classifyRows, SORTER_DEFAULTS, type SortRowInput } from './sorter.js';
 
 /** Откуда строки — для учёта в журнале. */
 export type SortingSource = 'source_document' | 'rd_run' | 'rows';
 
-/** Векторы справочника на процесс: пересчитываются при смене версии справочника или модели. */
-let vectorCache = new OptionVectorCache();
-
-/** Только для тестов: пустой кэш векторов (иначе число вызовов зависит от порядка тестов). */
-export function resetSortingVectorCacheForTests(): void {
-  vectorCache = new OptionVectorCache();
-}
-
 export async function isSortingEnabled(): Promise<boolean> {
   return (await getSortingSettings()).enabled;
 }
 
+/** Отсечки и пороги двух заходов из действующих настроек. */
+export function sortingThresholds(settings: SortingSettings): ClassificationThresholds {
+  return {
+    category: { floor: settings.categoryFloor, lowConfidence: settings.categoryThreshold },
+    subcategory: { floor: settings.subcategoryFloor, lowConfidence: settings.subcategoryThreshold },
+  };
+}
+
 /**
  * Строки никуда не ушли (нет ключа, слишком много строк): блок `error` без вызовов —
- * пустые наименования `unclassified`, остальные `error`/`call_failed`.
+ * пустые наименования `unclassified`/`empty_name`, остальные `error`/`call_failed`; шагов
+ * заходов нет (план, раздел 6, таблица исходов).
  */
 function notSent(
   rows: readonly SortRowInput[],
@@ -55,31 +56,20 @@ function notSent(
   const items: ClassificationItem[] = rows.map((r, i) => {
     const text = r.name.trim();
     const unit = r.unit?.trim() ? r.unit.trim() : null;
-    return text === ''
-      ? {
-          rowKey: r.rowKey,
-          n: i + 1,
-          text,
-          unit,
-          status: 'unclassified',
-          group: null,
-          subgroup: null,
-          confidence: null,
-          alternatives: [],
-          reason: 'empty_name',
-        }
-      : {
-          rowKey: r.rowKey,
-          n: i + 1,
-          text,
-          unit,
-          status: 'error',
-          group: null,
-          subgroup: null,
-          confidence: null,
-          alternatives: [],
-          reason: 'call_failed',
-        };
+    return {
+      rowKey: r.rowKey,
+      n: i + 1,
+      text,
+      unit,
+      ...(text === ''
+        ? { status: 'unclassified' as const, reason: 'empty_name' as const }
+        : { status: 'error' as const, reason: 'call_failed' as const }),
+      group: null,
+      subgroup: null,
+      category: null,
+      subcategory: null,
+      subcategorySkipped: null,
+    };
   });
   const errors = items.filter((i) => i.status === 'error').length;
   return {
@@ -87,11 +77,10 @@ function notSent(
     classifier: {
       service: 'openrouter_decisions',
       decisionModel: settings.decisionModel,
-      embeddingModel: settings.embeddingModel,
-      shortlistK: Math.min(settings.shortlistK, directory.options.length),
       directoryVersion: directory.version,
-      activeOptions: directory.options.length,
-      thresholdLowConfidence: settings.threshold,
+      categories: directory.categories.length,
+      subcategories: directory.subcategoryCount,
+      thresholds: sortingThresholds(settings),
     },
     summary: {
       total: items.length,
@@ -101,7 +90,12 @@ function notSent(
       errors,
     },
     items,
-    usage: { calls: 0, inputTokens: 0, costUsd: 0 },
+    usage: {
+      calls: 0,
+      inputTokens: 0,
+      costUsd: 0,
+      callsByPass: { category: 0, subcategory: 0 },
+    },
     durationMs: Math.max(0, Date.now() - startedAt),
     error: errors > 0 ? error : null,
   };
@@ -152,18 +146,12 @@ export async function runSorting(args: {
           directory,
           {
             decisionModel: settings.decisionModel,
-            embeddingModel: settings.embeddingModel,
-            shortlistK: settings.shortlistK,
-            threshold: settings.threshold,
+            thresholds: sortingThresholds(settings),
             concurrency: settings.concurrency,
             rowsPerCall: SORTER_DEFAULTS.rowsPerCall,
             debug: args.debug,
           },
-          {
-            decisions: createDecisionsClient(endpoint),
-            embeddings: createEmbeddingsClient(endpoint),
-            cache: vectorCache,
-          },
+          { decisions: createDecisionsClient(endpoint) },
         );
 
   args.log.info(
@@ -171,12 +159,12 @@ export async function runSorting(args: {
       sorting: {
         source: args.source,
         decisionModel: classification.classifier.decisionModel,
-        embeddingModel: classification.classifier.embeddingModel,
-        shortlistK: classification.classifier.shortlistK,
+        thresholds: classification.classifier.thresholds,
         rows: classification.summary.total,
         status: classification.status,
         summary: classification.summary,
         calls: classification.usage.calls,
+        callsByPass: classification.usage.callsByPass,
         inputTokens: classification.usage.inputTokens,
         costUsd: classification.usage.costUsd,
         durationMs: classification.durationMs,

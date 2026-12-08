@@ -15,6 +15,8 @@ import {
   getSortingSettings,
   getUpdParseMode,
   isSortingModelId,
+  SORTING_THRESHOLD_PAIRS,
+  type SortingSettings,
   setExternalService,
   setRdOrModel,
   setSortingSettings,
@@ -30,9 +32,10 @@ async function readSettings(): Promise<AppSettings> {
     rdOrModelDefault: RD_OR_DEFAULT_MODEL,
     sortingEnabled: sorting.enabled,
     sortingDecisionModel: sorting.decisionModel,
-    sortingEmbeddingModel: sorting.embeddingModel,
-    sortingShortlistK: sorting.shortlistK,
-    sortingThreshold: sorting.threshold,
+    sortingCategoryFloor: sorting.categoryFloor,
+    sortingCategoryThreshold: sorting.categoryThreshold,
+    sortingSubcategoryFloor: sorting.subcategoryFloor,
+    sortingSubcategoryThreshold: sorting.subcategoryThreshold,
     sortingConcurrency: sorting.concurrency,
   };
 }
@@ -95,24 +98,46 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
         }
       }
 
-      // Модели сортировки строк: id OpenRouter `vendor/model` (пробелы по краям срезаются).
-      // Числа (K, порог, параллельность) проверила схема.
-      const sortingModels: { decisionModel?: string; embeddingModel?: string } = {};
-      for (const [field, key] of [
-        ['sortingDecisionModel', 'decisionModel'],
-        ['sortingEmbeddingModel', 'embeddingModel'],
-      ] as const) {
-        const raw = body[field];
-        if (raw === undefined) continue;
-        const model = raw.trim();
-        if (!isSortingModelId(model)) {
+      // Модель сортировки строк: id OpenRouter `vendor/model` (пробелы по краям срезаются).
+      // Числа (пороги, параллельность) по одному проверила схема.
+      let sortingDecisionModel: string | undefined;
+      if (body.sortingDecisionModel !== undefined) {
+        sortingDecisionModel = body.sortingDecisionModel.trim();
+        if (!isSortingModelId(sortingDecisionModel)) {
           return reply.code(400).send({
             error: 'sorting_model_invalid',
             message:
               'Id модели OpenRouter должен быть вида vendor/model, например perplexity/pplx-decider-v1.2',
           });
         }
-        sortingModels[key] = model;
+      }
+
+      // Пары «отсечка + порог» заходов сортировки (план two-pass, ред. 3, раздел 5). Тело
+      // частичное, поэтому пара проверяется, только если в теле есть хоть одно её поле;
+      // недостающее — действующее значение (как отдаёт GET). Проходит — пишутся оба значения,
+      // и БД становится согласованной. Тело без полей пары её не проверяет: несогласованная
+      // пара в БД не блокирует остальные настройки.
+      const sortingPairs: Partial<SortingSettings> = {};
+      const touchesPair = SORTING_THRESHOLD_PAIRS.some(
+        (p) => body[p.floorField] !== undefined || body[p.thresholdField] !== undefined,
+      );
+      if (touchesPair) {
+        const current = await getSortingSettings();
+        for (const pair of SORTING_THRESHOLD_PAIRS) {
+          const floorIn = body[pair.floorField];
+          const thresholdIn = body[pair.thresholdField];
+          if (floorIn === undefined && thresholdIn === undefined) continue;
+          const floor = floorIn ?? current[pair.floor];
+          const threshold = thresholdIn ?? current[pair.threshold];
+          if (!(floor >= 0 && floor <= threshold && threshold <= 1)) {
+            return reply.code(400).send({
+              error: 'sorting_threshold_invalid',
+              message: `Отсечка (${floor}) должна быть не выше порога уверенности (${threshold}), оба — от 0 до 1`,
+            });
+          }
+          sortingPairs[pair.floor] = floor;
+          sortingPairs[pair.threshold] = threshold;
+        }
       }
 
       // Поля независимы: записывается только то, что пришло в теле.
@@ -127,9 +152,8 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
       }
       await setSortingSettings({
         enabled: body.sortingEnabled,
-        ...sortingModels,
-        shortlistK: body.sortingShortlistK,
-        threshold: body.sortingThreshold,
+        decisionModel: sortingDecisionModel,
+        ...sortingPairs,
         concurrency: body.sortingConcurrency,
       });
       return readSettings();

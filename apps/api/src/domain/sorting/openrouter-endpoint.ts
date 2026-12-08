@@ -1,5 +1,5 @@
 /**
- * Адрес и ключ OpenRouter для сортировки строк — и общая ошибка вызова.
+ * Адрес и ключ OpenRouter для сортировки строк (Decisions API) — и ошибка вызова.
  *
  * Адрес и ключ — те же, что у провайдера распознавания: запись
  * `llm_provider_credentials` вида `openrouter` (см. `credentials.ts`). Живые
@@ -7,12 +7,12 @@
  * ни скрипт замера, ни тесты ключа из env не берут.
  *
  * Базовый адрес хранится как `…/api/v1` (у боя — прокси оператора
- * `https://proxyllm.fvds.ru/api/v1`). Эмбеддинги — `…/api/v1/embeddings`.
- * Decisions — альфа-путь `…/api/alpha/decisions`, поэтому хвост `/v1` базового
- * адреса заменяется на `/alpha/decisions`.
+ * `https://proxyllm.fvds.ru/api/v1`). Decisions — альфа-путь `…/api/alpha/decisions`,
+ * поэтому хвост `/v1` базового адреса заменяется на `/alpha/decisions`.
  *
- * До 08.12.2026 прокси отвечал на оба пути 404 «Route … not found»; 08.12 оператор
- * их открыл (проба на бою: 200). Ответ прокси ограничен ≈2 МБ — см. `embeddings.client.ts`.
+ * До 08.12.2026 прокси отвечал на этот путь 404 «Route … not found»; 08.12 оператор
+ * его открыл (проба на бою: 200). Эмбеддинги сортировщик больше не вызывает (два захода
+ * Decisions, план `temp/material-groups/plan-two-pass.md`, ред. 3).
  */
 
 export interface OpenRouterEndpoint {
@@ -23,11 +23,6 @@ export interface OpenRouterEndpoint {
 
 function trimSlash(url: string): string {
   return url.replace(/\/+$/, '');
-}
-
-/** `…/api/v1` → `…/api/v1/embeddings`. */
-export function embeddingsUrl(apiBaseUrl: string): string {
-  return `${trimSlash(apiBaseUrl)}/embeddings`;
 }
 
 /**
@@ -44,7 +39,7 @@ export function decisionsUrl(apiBaseUrl: string): string {
   return `${base.slice(0, -'/v1'.length)}/alpha/decisions`;
 }
 
-export type OpenRouterCallKind = 'embeddings' | 'decisions';
+export type OpenRouterCallKind = 'decisions';
 
 /**
  * Вызов OpenRouter не удался: HTTP-ошибка (после повторов), обрыв, таймаут или

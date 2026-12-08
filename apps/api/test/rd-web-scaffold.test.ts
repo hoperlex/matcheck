@@ -206,20 +206,50 @@ describe('схемы запросов маршрутов', () => {
   });
 
   it('ответ /result: блок сортировки classification схема сохраняет (сериализатор его не срежет)', () => {
+    const step = (code: string, name: string) => ({
+      status: 'classified',
+      choice: { code, name },
+      confidence: 0.9,
+      candidate: null,
+      alternatives: [{ code: 'other', confidence: 0.05 }],
+      noneConfidence: 0.05,
+      reason: null,
+    });
     const classification = {
       status: 'ok',
       classifier: {
         service: 'openrouter_decisions',
         decisionModel: 'perplexity/pplx-decider-v1.2',
-        embeddingModel: 'google/gemini-embedding-001',
-        shortlistK: 8,
         directoryVersion: 'sha256:x',
-        activeOptions: 91,
-        thresholdLowConfidence: 0.6,
+        categories: 31,
+        subcategories: 80,
+        thresholds: {
+          category: { floor: 0.02, lowConfidence: 0.6 },
+          subcategory: { floor: 0.02, lowConfidence: 0.6 },
+        },
       },
-      summary: { total: 0, classified: 0, lowConfidence: 0, unclassified: 0, errors: 0 },
-      items: [],
-      usage: { calls: 0, inputTokens: 0, costUsd: 0 },
+      summary: { total: 1, classified: 1, lowConfidence: 0, unclassified: 0, errors: 0 },
+      items: [
+        {
+          rowKey: 'rd:1:0',
+          n: 1,
+          text: 'Кабель ВВГнг 3х2,5',
+          unit: 'м',
+          status: 'classified',
+          reason: null,
+          group: { code: 'elektro', name: 'ЭЛЕКТРОМАТЕРИАЛЫ' },
+          subgroup: { code: 'kabel', name: 'КАБЕЛЬ, ПРОВОД' },
+          category: step('elektro', 'ЭЛЕКТРОМАТЕРИАЛЫ'),
+          subcategory: step('kabel', 'КАБЕЛЬ, ПРОВОД'),
+          subcategorySkipped: null,
+        },
+      ],
+      usage: {
+        calls: 2,
+        inputTokens: 100,
+        costUsd: 0,
+        callsByPass: { category: 1, subcategory: 1 },
+      },
       durationMs: 0,
       error: null,
     };

@@ -15,37 +15,69 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   RD_OR_MODEL_MAX_CHARS,
   SORTING_MAX_CONCURRENCY,
-  SORTING_MAX_SHORTLIST_K,
   SORTING_SETTINGS_DEFAULTS,
   type AppSettings,
   type AppSettingsUpdate,
 } from '@matcheck/contracts';
+import { fmtShare } from '../../components/sorting/sortingLabels';
 import { api } from '../../services/api';
 import { APP_SETTINGS_KEY } from '../../services/sorting';
 
 const D = SORTING_SETTINGS_DEFAULTS;
 
-type ModelField = 'sortingDecisionModel' | 'sortingEmbeddingModel';
-type NumberField = 'sortingShortlistK' | 'sortingThreshold' | 'sortingConcurrency';
+type ModelField = 'sortingDecisionModel';
+type NumberField =
+  | 'sortingCategoryFloor'
+  | 'sortingCategoryThreshold'
+  | 'sortingSubcategoryFloor'
+  | 'sortingSubcategoryThreshold'
+  | 'sortingConcurrency';
 
 /** Черновик: поле есть — его правили; `null` у числа — поле очищено (сохранять нельзя). */
 type Draft = Partial<Record<ModelField, string> & Record<NumberField, number | null>>;
 
-const MODEL_FIELDS: ModelField[] = ['sortingDecisionModel', 'sortingEmbeddingModel'];
+const MODEL_FIELDS: ModelField[] = ['sortingDecisionModel'];
 const NUMBER_FIELDS: NumberField[] = [
-  'sortingShortlistK',
-  'sortingThreshold',
+  'sortingCategoryFloor',
+  'sortingCategoryThreshold',
+  'sortingSubcategoryFloor',
+  'sortingSubcategoryThreshold',
   'sortingConcurrency',
 ];
 
 /**
+ * Пары «отсечка + порог уверенности» двух заходов: сервер требует отсечку не выше порога.
+ * `floorHint` — что значит отсечка на этом заходе.
+ */
+const PAIRS = {
+  category: {
+    level: 'Категория',
+    floor: 'sortingCategoryFloor',
+    threshold: 'sortingCategoryThreshold',
+    floorHint: 'Ниже — категория не назначается',
+  },
+  subcategory: {
+    level: 'Подкатегория',
+    floor: 'sortingSubcategoryFloor',
+    threshold: 'sortingSubcategoryThreshold',
+    floorHint: 'Ниже — подкатегория не назначается, остаётся категория',
+  },
+} as const satisfies Record<
+  string,
+  { level: string; floor: NumberField; threshold: NumberField; floorHint: string }
+>;
+type Pass = keyof typeof PAIRS;
+
+/**
  * Тело PUT из черновика: только изменённые поля. Пустая модель — значение по умолчанию
- * (сервер пустую строку не принимает). `invalid` — очищено числовое поле.
+ * (сервер пустую строку не принимает). `invalid` — очищено числовое поле или у пары отсечка
+ * выше порога (`pairInvalid` — у каких заходов): сервер такое отклонит (400
+ * `sorting_threshold_invalid`), поэтому сохранять нельзя.
  */
 export function sortingSettingsPatch(
   draft: Draft,
   saved: AppSettings,
-): { body: AppSettingsUpdate; invalid: boolean } {
+): { body: AppSettingsUpdate; invalid: boolean; pairInvalid: Record<Pass, boolean> } {
   const body: AppSettingsUpdate = {};
   let invalid = false;
   for (const f of MODEL_FIELDS) {
@@ -60,15 +92,28 @@ export function sortingSettingsPatch(
     if (v === null || v === undefined) invalid = true;
     else if (v !== saved[f]) body[f] = v;
   }
-  return { body, invalid };
+  // Пара — по действующим значениям, как проверяет сервер: правленое поле из черновика,
+  // остальное — из ответа GET. Очищенное поле здесь не считается: оно уже `invalid`.
+  const current = (f: NumberField) => (f in draft ? draft[f] : saved[f]);
+  const pairInvalid = { category: false, subcategory: false };
+  for (const pass of Object.keys(PAIRS) as Pass[]) {
+    const floor = current(PAIRS[pass].floor);
+    const threshold = current(PAIRS[pass].threshold);
+    if (typeof floor === 'number' && typeof threshold === 'number' && floor > threshold) {
+      pairInvalid[pass] = true;
+      invalid = true;
+    }
+  }
+  return { body, invalid, pairInvalid };
 }
 
 /**
- * Блок «Сортировка строк (бета)» страницы «Настройки»: включение, модели OpenRouter
- * (решений и эмбеддингов), K шорт-листа, порог уверенности, параллельность. Значения в
- * ответе GET — действующие (сохранённое или по умолчанию). «Включена» сохраняется сразу,
- * остальное — кнопкой «Сохранить», и в PUT уходят только изменённые поля: соседние
- * настройки страницы запрос не задевает. Править — с правом edit на «Настройки» (как
+ * Блок «Сортировка строк (бета)» страницы «Настройки»: включение, модель решений OpenRouter,
+ * отсечка и порог уверенности для каждого из двух заходов (категория, подкатегория),
+ * параллельность. Значения в ответе GET — действующие (сохранённое или по умолчанию).
+ * «Включена» сохраняется сразу, остальное — кнопкой «Сохранить», и в PUT уходят только
+ * изменённые поля: соседние настройки страницы запрос не задевает. Отсечка выше порога того же
+ * захода — ошибка у поля, «Сохранить» недоступна. Править — с правом edit на «Настройки» (как
  * остальное на странице); сервер пускает PUT только admin.
  */
 export function SortingSettingsCard({
@@ -125,7 +170,7 @@ export function SortingSettingsCard({
 
   const value = <F extends ModelField | NumberField>(f: F) =>
     (f in draft ? draft[f] : settings[f]) as F extends ModelField ? string : number | null;
-  const { body, invalid } = sortingSettingsPatch(draft, settings);
+  const { body, invalid, pairInvalid } = sortingSettingsPatch(draft, settings);
   const dirty = Object.keys(body).length > 0;
   const busy = save.isPending || !canEdit;
   const setField = (f: ModelField | NumberField, v: string | number | null) =>
@@ -164,68 +209,64 @@ export function SortingSettingsCard({
             onChange={(e) => setField('sortingDecisionModel', e.target.value)}
           />
         </Form.Item>
+        {(Object.keys(PAIRS) as Pass[]).map((pass) => {
+          const { level, floor, threshold, floorHint } = PAIRS[pass];
+          return (
+            <Space key={pass} wrap size={[24, 0]} align="start" style={{ display: 'flex' }}>
+              <Form.Item
+                style={{ maxWidth: 260 }}
+                label={`${level}: отсечка`}
+                validateStatus={pairInvalid[pass] ? 'error' : undefined}
+                help={pairInvalid[pass] ? 'Отсечка выше порога уверенности' : undefined}
+                extra={`${floorHint}, 0–1. По умолчанию ${fmtShare(D[floor])}.`}
+              >
+                <InputNumber
+                  aria-label={`${level}: отсечка`}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  precision={2}
+                  decimalSeparator=","
+                  value={value(floor)}
+                  disabled={busy}
+                  onChange={(v) => setField(floor, v)}
+                />
+              </Form.Item>
+              <Form.Item
+                style={{ maxWidth: 260 }}
+                label={`${level}: порог уверенности`}
+                extra={`Ниже — «низкая уверенность», 0–1. По умолчанию ${fmtShare(D[threshold])}.`}
+              >
+                <InputNumber
+                  aria-label={`${level}: порог уверенности`}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  precision={2}
+                  decimalSeparator=","
+                  value={value(threshold)}
+                  disabled={busy}
+                  onChange={(v) => setField(threshold, v)}
+                />
+              </Form.Item>
+            </Space>
+          );
+        })}
         <Form.Item
-          label="Модель эмбеддингов (шорт-лист)"
-          extra={`По умолчанию ${D.sortingEmbeddingModel} (пустое поле — оно же).`}
+          style={{ maxWidth: 260 }}
+          label="Параллельность"
+          extra={`Частей по 25 строк одновременно, 1–${SORTING_MAX_CONCURRENCY}. По умолчанию ${D.sortingConcurrency}.`}
         >
-          <Input
-            aria-label="Модель эмбеддингов"
-            value={value('sortingEmbeddingModel')}
-            placeholder={D.sortingEmbeddingModel}
-            maxLength={RD_OR_MODEL_MAX_CHARS}
+          <InputNumber
+            aria-label="Параллельность"
+            min={1}
+            max={SORTING_MAX_CONCURRENCY}
+            precision={0}
+            value={value('sortingConcurrency')}
             disabled={busy}
-            onChange={(e) => setField('sortingEmbeddingModel', e.target.value)}
+            onChange={(v) => setField('sortingConcurrency', v)}
           />
         </Form.Item>
-        <Space wrap size={[24, 0]} align="start">
-          <Form.Item
-            style={{ maxWidth: 260 }}
-            label="K — вариантов на строку"
-            extra={`Ближайших из справочника, 1–${SORTING_MAX_SHORTLIST_K}. По умолчанию ${D.sortingShortlistK}.`}
-          >
-            <InputNumber
-              aria-label="K — вариантов на строку"
-              min={1}
-              max={SORTING_MAX_SHORTLIST_K}
-              precision={0}
-              value={value('sortingShortlistK')}
-              disabled={busy}
-              onChange={(v) => setField('sortingShortlistK', v)}
-            />
-          </Form.Item>
-          <Form.Item
-            style={{ maxWidth: 260 }}
-            label="Порог уверенности"
-            extra={`Ниже — «низкая уверенность», 0–1. По умолчанию ${String(D.sortingThreshold).replace('.', ',')}.`}
-          >
-            <InputNumber
-              aria-label="Порог уверенности"
-              min={0}
-              max={1}
-              step={0.05}
-              precision={2}
-              decimalSeparator=","
-              value={value('sortingThreshold')}
-              disabled={busy}
-              onChange={(v) => setField('sortingThreshold', v)}
-            />
-          </Form.Item>
-          <Form.Item
-            style={{ maxWidth: 260 }}
-            label="Параллельность"
-            extra={`Частей по 25 строк одновременно, 1–${SORTING_MAX_CONCURRENCY}. По умолчанию ${D.sortingConcurrency}.`}
-          >
-            <InputNumber
-              aria-label="Параллельность"
-              min={1}
-              max={SORTING_MAX_CONCURRENCY}
-              precision={0}
-              value={value('sortingConcurrency')}
-              disabled={busy}
-              onChange={(v) => setField('sortingConcurrency', v)}
-            />
-          </Form.Item>
-        </Space>
         <div>
           <Button
             type="primary"

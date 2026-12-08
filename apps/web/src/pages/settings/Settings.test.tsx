@@ -8,13 +8,18 @@
  * placeholder — модель по умолчанию из ответа; поля «Подсказка для RD» больше нет;
  * без права правки поле и кнопка недоступны.
  *
- * «Сортировка строк (бета)»: «Включена» сохраняется сразу и только своим полем; модели, K,
- * порог и параллельность — кнопкой «Сохранить», в PUT только изменённые поля; пустая
- * модель — по умолчанию; очищенное число не сохраняется; без права правки всё недоступно.
+ * «Сортировка строк (бета)»: «Включена» сохраняется сразу и только своим полем; модель
+ * решений, отсечка и порог уверенности категории и подкатегории, параллельность — кнопкой
+ * «Сохранить», в PUT только изменённые поля; пустая модель — по умолчанию; очищенное число не
+ * сохраняется; отсечка выше порога того же захода не сохраняется; отказ сервера — его текст;
+ * полей эмбеддингов и K нет; без права правки всё недоступно.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Страница целиком и несколько правок полей подряд: под нагрузкой машины 5 с по умолчанию мало.
+vi.setConfig({ testTimeout: 30_000 });
 
 const h = vi.hoisted(() => ({
   canEdit: true,
@@ -54,9 +59,10 @@ const SETTINGS = {
   rdOrModelDefault: DEFAULT_MODEL,
   sortingEnabled: true,
   sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
-  sortingEmbeddingModel: 'google/gemini-embedding-001',
-  sortingShortlistK: 8,
-  sortingThreshold: 0.6,
+  sortingCategoryFloor: 0.02,
+  sortingCategoryThreshold: 0.6,
+  sortingSubcategoryFloor: 0.02,
+  sortingSubcategoryThreshold: 0.6,
   sortingConcurrency: 2,
 };
 const MODEL_LABEL = 'Модель OpenRouter для окна RD';
@@ -243,18 +249,51 @@ describe('Сортировка строк (бета)', () => {
     await waitFor(() => expect(box('Модель решений').value).toBe(SETTINGS.sortingDecisionModel));
   }
 
+  const FLOOR_FIELDS = ['Категория: отсечка', 'Подкатегория: отсечка'];
+  const THRESHOLD_FIELDS = ['Категория: порог уверенности', 'Подкатегория: порог уверенности'];
+
   it('действующие значения в полях, подсказки «по умолчанию …»; «Сохранить» неактивна', async () => {
+    h.get.mockResolvedValue({
+      ...SETTINGS,
+      sortingCategoryFloor: 0.05,
+      sortingSubcategoryThreshold: 0.7,
+    });
     await sortingReady();
     expect(toggle().getAttribute('aria-checked')).toBe('true');
-    expect(box('Модель эмбеддингов').value).toBe('google/gemini-embedding-001');
-    expect(num('K — вариантов на строку').value).toBe('8');
-    expect(num('Порог уверенности').value).toBe('0,60');
+    expect(num('Категория: отсечка').value).toBe('0,05');
+    expect(num('Категория: порог уверенности').value).toBe('0,60');
+    expect(num('Подкатегория: отсечка').value).toBe('0,02');
+    expect(num('Подкатегория: порог уверенности').value).toBe('0,70');
     expect(num('Параллельность').value).toBe('2');
-    expect(within(card()).getByText(/По умолчанию perplexity\/pplx-decider-v1\.2/)).toBeTruthy();
-    expect(within(card()).getByText(/По умолчанию google\/gemini-embedding-001/)).toBeTruthy();
-    expect(num('K — вариантов на строку').getAttribute('aria-valuemax')).toBe('50');
+    for (const name of [...FLOOR_FIELDS, ...THRESHOLD_FIELDS]) {
+      expect(num(name).getAttribute('aria-valuemin'), name).toBe('0');
+      expect(num(name).getAttribute('aria-valuemax'), name).toBe('1');
+    }
     expect(num('Параллельность').getAttribute('aria-valuemax')).toBe('4');
+    expect(within(card()).getByText(/По умолчанию perplexity\/pplx-decider-v1\.2/)).toBeTruthy();
+    // подсказки: отсечка — ниже не назначается, порог — ниже «низкая уверенность»
+    expect(
+      within(card()).getByText('Ниже — категория не назначается, 0–1. По умолчанию 0,02.'),
+    ).toBeTruthy();
+    expect(
+      within(card()).getByText(
+        'Ниже — подкатегория не назначается, остаётся категория, 0–1. По умолчанию 0,02.',
+      ),
+    ).toBeTruthy();
+    expect(
+      within(card()).getAllByText('Ниже — «низкая уверенность», 0–1. По умолчанию 0,6.'),
+    ).toHaveLength(2);
     expect(save().disabled).toBe(true);
+  });
+
+  it('полей эмбеддингов, K и единого «Порога уверенности» нет', async () => {
+    await sortingReady();
+    expect(within(card()).queryByRole('textbox', { name: /эмбеддинг/i })).toBeNull();
+    expect(within(card()).queryByText(/эмбеддинг/i)).toBeNull();
+    expect(within(card()).queryByRole('spinbutton', { name: /^K/ })).toBeNull();
+    expect(within(card()).queryByRole('spinbutton', { name: 'Порог уверенности' })).toBeNull();
+    expect(within(card()).getAllByRole('textbox')).toHaveLength(1);
+    expect(within(card()).getAllByRole('spinbutton')).toHaveLength(5);
   });
 
   it('«Включена» сохраняется сразу и шлёт только sortingEnabled; ответ PUT — в кэш', async () => {
@@ -268,38 +307,83 @@ describe('Сортировка строк (бета)', () => {
 
   it('«Сохранить» шлёт только изменённые поля; после ответа — снова неактивна', async () => {
     await sortingReady();
-    fireEvent.change(num('K — вариантов на строку'), { target: { value: '12' } });
-    fireEvent.change(num('Порог уверенности'), { target: { value: '0,7' } });
+    fireEvent.change(num('Категория: отсечка'), { target: { value: '0,05' } });
+    fireEvent.change(num('Подкатегория: порог уверенности'), { target: { value: '0,7' } });
     fireEvent.change(box('Модель решений'), { target: { value: '  typesafe/jev-1.14 ' } });
     expect(save().disabled).toBe(false);
     h.put.mockResolvedValue({
       ...SETTINGS,
-      sortingShortlistK: 12,
-      sortingThreshold: 0.7,
+      sortingCategoryFloor: 0.05,
+      sortingSubcategoryThreshold: 0.7,
       sortingDecisionModel: 'typesafe/jev-1.14',
     });
     fireEvent.click(save());
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
     expect(h.put).toHaveBeenCalledWith('/admin/settings', {
       sortingDecisionModel: 'typesafe/jev-1.14',
-      sortingShortlistK: 12,
-      sortingThreshold: 0.7,
+      sortingCategoryFloor: 0.05,
+      sortingSubcategoryThreshold: 0.7,
     });
     await waitFor(() => expect(save().disabled).toBe(true));
     expect(box('Модель решений').value).toBe('typesafe/jev-1.14');
-    expect(num('K — вариантов на строку').value).toBe('12');
+    expect(num('Категория: отсечка').value).toBe('0,05');
+    expect(num('Подкатегория: порог уверенности').value).toBe('0,70');
   });
 
-  it('пустая модель — значение по умолчанию', async () => {
-    h.get.mockResolvedValue({ ...SETTINGS, sortingEmbeddingModel: 'qwen/qwen3-embedding-8b' });
-    renderPage();
-    await screen.findByText('Сортировка строк (бета)');
-    await waitFor(() => expect(box('Модель эмбеддингов').value).toBe('qwen/qwen3-embedding-8b'));
-    fireEvent.change(box('Модель эмбеддингов'), { target: { value: ' ' } });
+  it('все четыре границы сохраняются', async () => {
+    await sortingReady();
+    fireEvent.change(num('Категория: отсечка'), { target: { value: '0,03' } });
+    fireEvent.change(num('Категория: порог уверенности'), { target: { value: '0,55' } });
+    fireEvent.change(num('Подкатегория: отсечка'), { target: { value: '0,1' } });
+    fireEvent.change(num('Подкатегория: порог уверенности'), { target: { value: '0,65' } });
     fireEvent.click(save());
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
     expect(h.put).toHaveBeenCalledWith('/admin/settings', {
-      sortingEmbeddingModel: 'google/gemini-embedding-001',
+      sortingCategoryFloor: 0.03,
+      sortingCategoryThreshold: 0.55,
+      sortingSubcategoryFloor: 0.1,
+      sortingSubcategoryThreshold: 0.65,
+    });
+  });
+
+  it('отсечка выше порога того же захода — ошибка у поля, «Сохранить» недоступна', async () => {
+    await sortingReady();
+    fireEvent.change(num('Подкатегория: отсечка'), { target: { value: '0,7' } });
+    expect(within(card()).getByText('Отсечка выше порога уверенности')).toBeTruthy();
+    expect(save().disabled).toBe(true);
+    // другой заход не задет: ошибка одна
+    expect(within(card()).getAllByText('Отсечка выше порога уверенности')).toHaveLength(1);
+    // порог подняли — пара согласована, сохраняется
+    fireEvent.change(num('Подкатегория: порог уверенности'), { target: { value: '0,8' } });
+    await waitFor(() =>
+      expect(within(card()).queryByText('Отсечка выше порога уверенности')).toBeNull(),
+    );
+    expect(save().disabled).toBe(false);
+    fireEvent.click(save());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', {
+      sortingSubcategoryFloor: 0.7,
+      sortingSubcategoryThreshold: 0.8,
+    });
+  });
+
+  it('отсечка, равная порогу, — допустима', async () => {
+    await sortingReady();
+    fireEvent.change(num('Категория: отсечка'), { target: { value: '0,6' } });
+    expect(within(card()).queryByText('Отсечка выше порога уверенности')).toBeNull();
+    expect(save().disabled).toBe(false);
+  });
+
+  it('пустая модель — значение по умолчанию', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, sortingDecisionModel: 'qwen/qwen3-decider' });
+    renderPage();
+    await screen.findByText('Сортировка строк (бета)');
+    await waitFor(() => expect(box('Модель решений').value).toBe('qwen/qwen3-decider'));
+    fireEvent.change(box('Модель решений'), { target: { value: ' ' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', {
+      sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
     });
   });
 
@@ -309,18 +393,21 @@ describe('Сортировка строк (бета)', () => {
     expect(save().disabled).toBe(false);
     fireEvent.change(num('Параллельность'), { target: { value: '2' } });
     expect(save().disabled).toBe(true);
-    fireEvent.change(num('K — вариантов на строку'), { target: { value: '' } });
+    fireEvent.change(num('Категория: отсечка'), { target: { value: '' } });
     expect(save().disabled).toBe(true);
   });
 
-  it('отказ сервера: набранное остаётся, можно повторить', async () => {
-    h.put.mockRejectedValue(new Error('Id модели OpenRouter должен быть вида vendor/model'));
+  it('отказ сервера (пара не сошлась по действующим значениям): его текст, набранное остаётся, можно повторить', async () => {
+    const serverText =
+      'Отсечка (0.5) должна быть не выше порога уверенности (0.4), оба — от 0 до 1';
+    h.put.mockRejectedValue(new Error(serverText));
     await sortingReady();
-    fireEvent.change(box('Модель решений'), { target: { value: 'без-слэша' } });
+    fireEvent.change(num('Категория: отсечка'), { target: { value: '0,5' } });
     fireEvent.click(save());
     await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(serverText)).toBeTruthy();
     await waitFor(() => expect(save().disabled).toBe(false));
-    expect(box('Модель решений').value).toBe('без-слэша');
+    expect(num('Категория: отсечка').value).toBe('0,50');
   });
 
   it('без права правки — переключатель, поля и «Сохранить» недоступны', async () => {
@@ -328,7 +415,9 @@ describe('Сортировка строк (бета)', () => {
     await sortingReady();
     expect(toggle().disabled).toBe(true);
     expect(box('Модель решений').disabled).toBe(true);
-    expect(num('K — вариантов на строку').disabled).toBe(true);
+    for (const name of [...FLOOR_FIELDS, ...THRESHOLD_FIELDS, 'Параллельность']) {
+      expect(num(name).disabled, name).toBe(true);
+    }
     expect(save().disabled).toBe(true);
   });
 });

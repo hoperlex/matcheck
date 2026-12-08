@@ -25,23 +25,27 @@ export const RD_OR_MODEL_MAX_CHARS = 200;
 export const RD_OR_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 /**
- * Сортировка строк по «Категориям материалов» (бета, план `temp/material-groups/plan.md`,
- * ред. 7, раздел 8). Замер моделей отменён владельцем 08.12.2026: работают значения по
+ * Сортировка строк по «Категориям материалов» (бета, план `temp/material-groups/plan-two-pass.md`,
+ * ред. 3, раздел 5): два захода — категория, затем подкатегория. Работают значения по
  * умолчанию, их меняют здесь без выката. `sortingEnabled: false` — кнопки сортировки
  * не показываются, `POST /sorting/run` отвечает 409, флаг `classify` не действует.
- * Модели — id OpenRouter (`RD_OR_MODEL_PATTERN`), проверяет обработчик PUT
+ * Модель — id OpenRouter (`RD_OR_MODEL_PATTERN`), проверяет обработчик PUT
  * (400 `sorting_model_invalid`).
+ *
+ * На каждом заходе своя пара: отсечка (`…Floor`: вероятность ниже — вариант не
+ * назначается) и порог уверенности (`…Threshold`: ниже — «низкая уверенность»).
+ * 0 ≤ отсечка ≤ порог ≤ 1 — проверяет обработчик PUT по действующим значениям
+ * (400 `sorting_threshold_invalid`).
  */
 export const SORTING_SETTINGS_DEFAULTS = {
   sortingEnabled: true,
   sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
-  sortingEmbeddingModel: 'google/gemini-embedding-001',
-  sortingShortlistK: 8,
-  sortingThreshold: 0.6,
+  sortingCategoryFloor: 0.02,
+  sortingCategoryThreshold: 0.6,
+  sortingSubcategoryFloor: 0.02,
+  sortingSubcategoryThreshold: 0.6,
   sortingConcurrency: 2,
 } as const;
-/** Вариантов в вопросе: шорт-лист длиннее 50 теряет смысл (весь справочник — 91). */
-export const SORTING_MAX_SHORTLIST_K = 50;
 /** Одновременных частей документа: больше — упираемся в 429 и очередь прокси. */
 export const SORTING_MAX_CONCURRENCY = 4;
 
@@ -55,14 +59,17 @@ export const AppSettingsSchema = z.object({
   // Сортировка строк — действующие значения (сохранённое или SORTING_SETTINGS_DEFAULTS).
   sortingEnabled: z.boolean(),
   sortingDecisionModel: z.string(),
-  sortingEmbeddingModel: z.string(),
-  sortingShortlistK: z.number().int().min(1).max(SORTING_MAX_SHORTLIST_K),
-  sortingThreshold: z.number().min(0).max(1),
+  sortingCategoryFloor: z.number().min(0).max(1),
+  sortingCategoryThreshold: z.number().min(0).max(1),
+  sortingSubcategoryFloor: z.number().min(0).max(1),
+  sortingSubcategoryThreshold: z.number().min(0).max(1),
   sortingConcurrency: z.number().int().min(1).max(SORTING_MAX_CONCURRENCY),
 });
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 
-// Тело PUT — частичное: каждое поле обрабатывается независимо от остальных.
+// Тело PUT — частичное: каждое поле обрабатывается независимо от остальных, кроме пар
+// сортировки «отсечка + порог» одного захода: есть в теле хоть одно поле пары — пара
+// проверяется по действующим значениям и записывается целиком.
 // `rdOrModelDefault` — только для чтения, в теле его нет.
 export const AppSettingsUpdateSchema = AppSettingsSchema.omit({ rdOrModelDefault: true }).partial();
 export type AppSettingsUpdate = z.infer<typeof AppSettingsUpdateSchema>;

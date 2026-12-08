@@ -1,29 +1,14 @@
-import { useMemo } from 'react';
-import { Alert, Collapse, Descriptions, Space, Table, Tag, Typography } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
-import type {
-  Classification,
-  ClassificationDebugCall,
-  ClassificationDebugShortlist,
-} from '@matcheck/contracts';
+import { Alert, Collapse, Descriptions, Space, Tag, Typography } from 'antd';
+import type { Classification, ClassificationDebugCall } from '@matcheck/contracts';
 import { JsonBlock } from './JsonBlock';
-import {
-  DASH,
-  callTitle,
-  fmtDuration,
-  fmtInt,
-  fmtShare,
-  fmtUsd,
-  knownNames,
-} from './sortingLabels';
+import { DASH, callTitle, fmtCalls, fmtDuration, fmtInt, fmtShare, fmtUsd } from './sortingLabels';
 
 const isOk = (status: number | null) => status !== null && status >= 200 && status < 300;
 
 /**
- * Вкладка «Отладка» (только admin): учёт вызова, сырые запросы и ответы OpenRouter по каждому
- * вызову (без ключа; у эмбеддингов вместо векторов — модель, размерность и число строк — так
- * их отдаёт сервер) и шорт-листы строк с расстояниями. Тела вызовов рисуются только при
- * раскрытии панели. Ничего не сохраняется.
+ * Вкладка «Отладка» (только admin): учёт вызова и сырые запросы и ответы Decisions по каждому
+ * вызову (без ключа): заход 1 — «категории», заход 2 — «подкатегории», по частям строк. Тела
+ * вызовов рисуются только при раскрытии панели. Ничего не сохраняется.
  */
 export function SortingDebugView({ classification: c }: { classification: Classification }) {
   const debug = c.debug;
@@ -35,26 +20,36 @@ export function SortingDebugView({ classification: c }: { classification: Classi
         column={{ xs: 1, md: 2, xl: 3 }}
         title="Учёт вызова"
         items={[
-          { key: 'calls', label: 'Вызовов OpenRouter', children: fmtInt(c.usage.calls) },
+          { key: 'calls', label: 'Вызовов Decisions', children: fmtCalls(c.usage) },
           { key: 'tokens', label: 'Токенов на входе', children: fmtInt(c.usage.inputTokens) },
           { key: 'cost', label: 'Стоимость', children: fmtUsd(c.usage.costUsd) },
           { key: 'time', label: 'Время', children: fmtDuration(c.durationMs) },
           { key: 'decision', label: 'Модель решений', children: c.classifier.decisionModel },
+          { key: 'categories', label: 'Категорий', children: fmtInt(c.classifier.categories) },
           {
-            key: 'embedding',
-            label: 'Модель эмбеддингов',
-            children: c.classifier.embeddingModel ?? 'без шорт-листа',
-          },
-          { key: 'k', label: 'K (вариантов в вопросе)', children: c.classifier.shortlistK },
-          {
-            key: 'threshold',
-            label: 'Порог уверенности',
-            children: fmtShare(c.classifier.thresholdLowConfidence),
+            key: 'subcategories',
+            label: 'Подкатегорий',
+            children: fmtInt(c.classifier.subcategories),
           },
           {
-            key: 'options',
-            label: 'Действующих вариантов',
-            children: c.classifier.activeOptions,
+            key: 'categoryFloor',
+            label: 'Категория: отсечка',
+            children: fmtShare(c.classifier.thresholds.category.floor),
+          },
+          {
+            key: 'categoryThreshold',
+            label: 'Категория: порог уверенности',
+            children: fmtShare(c.classifier.thresholds.category.lowConfidence),
+          },
+          {
+            key: 'subcategoryFloor',
+            label: 'Подкатегория: отсечка',
+            children: fmtShare(c.classifier.thresholds.subcategory.floor),
+          },
+          {
+            key: 'subcategoryThreshold',
+            label: 'Подкатегория: порог уверенности',
+            children: fmtShare(c.classifier.thresholds.subcategory.lowConfidence),
           },
           {
             key: 'version',
@@ -93,13 +88,6 @@ export function SortingDebugView({ classification: c }: { classification: Classi
                 }))}
               />
             )}
-          </section>
-
-          <section>
-            <Typography.Title level={5} style={{ marginTop: 0 }}>
-              {`Шорт-листы (${debug.shortlists.length})`}
-            </Typography.Title>
-            <ShortlistTable classification={c} shortlists={debug.shortlists} />
           </section>
 
           <JsonBlock
@@ -178,68 +166,5 @@ function CallDetails({ call, index }: { call: ClassificationDebugCall; index: nu
         maxHeight={360}
       />
     </Space>
-  );
-}
-
-function ShortlistTable({
-  classification,
-  shortlists,
-}: {
-  classification: Classification;
-  shortlists: ClassificationDebugShortlist[];
-}) {
-  const names = useMemo(() => knownNames(classification), [classification]);
-  const texts = useMemo(
-    () => new Map(classification.items.map((i) => [i.rowKey, i.text])),
-    [classification],
-  );
-  const columns: ColumnsType<ClassificationDebugShortlist> = [
-    {
-      title: '№',
-      key: 'n',
-      dataIndex: 'n',
-      sorter: (a, b) => a.n - b.n,
-      defaultSortOrder: 'ascend',
-    },
-    {
-      title: 'Ключ строки',
-      key: 'rowKey',
-      render: (_, r) => <Typography.Text code>{r.rowKey}</Typography.Text>,
-    },
-    {
-      title: 'Наименование',
-      key: 'text',
-      render: (_, r) => (
-        <span style={{ display: 'block', minWidth: 160, maxWidth: 280, whiteSpace: 'normal' }}>
-          {texts.get(r.rowKey) || DASH}
-        </span>
-      ),
-    },
-    {
-      title: 'Варианты (ближайший первым), расстояние',
-      key: 'options',
-      render: (_, r) => (
-        <div style={{ minWidth: 220 }}>
-          {r.options.map((o) => (
-            <div key={o.code}>
-              <Typography.Text code>{o.code}</Typography.Text>
-              {names.has(o.code) && <span>{` ${names.get(o.code)}`}</span>}{' '}
-              <Typography.Text type="secondary">{o.distance.toFixed(3)}</Typography.Text>
-            </div>
-          ))}
-        </div>
-      ),
-    },
-  ];
-  return (
-    <Table<ClassificationDebugShortlist>
-      size="small"
-      rowKey="rowKey"
-      columns={columns}
-      dataSource={shortlists}
-      pagination={{ pageSize: 20, hideOnSinglePage: true, showSizeChanger: false }}
-      locale={{ emptyText: 'Шорт-листов нет (строились не для всех строк или не строились вовсе)' }}
-      scroll={{ x: 'max-content' }}
-    />
   );
 }

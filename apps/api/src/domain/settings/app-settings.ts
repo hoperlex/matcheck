@@ -6,7 +6,6 @@ import {
   RD_OR_MODEL_MAX_CHARS,
   RD_OR_MODEL_PATTERN,
   SORTING_MAX_CONCURRENCY,
-  SORTING_MAX_SHORTLIST_K,
   SORTING_SETTINGS_DEFAULTS,
 } from '@matcheck/contracts';
 import type { ExternalService, UpdParseMode } from '@matcheck/contracts';
@@ -109,25 +108,51 @@ export async function resolveExternalService(): Promise<ExternalService> {
 
 // ───────────────────────────── сортировка строк ─────────────────────────────
 
-/** Настройки сортировки строк (бета) — действующие значения. */
+/**
+ * Настройки сортировки строк (бета) — действующие значения. На каждом заходе пара: отсечка
+ * (`…Floor`) и порог уверенности (`…Threshold`), 0 ≤ отсечка ≤ порог ≤ 1 (план
+ * `temp/material-groups/plan-two-pass.md`, ред. 3, раздел 5).
+ */
 export interface SortingSettings {
   enabled: boolean;
   decisionModel: string;
-  embeddingModel: string;
-  shortlistK: number;
-  threshold: number;
+  categoryFloor: number;
+  categoryThreshold: number;
+  subcategoryFloor: number;
+  subcategoryThreshold: number;
   concurrency: number;
 }
 
-/** Ключи таблицы `settings`. Нет строки — значение по умолчанию (`SORTING_SETTINGS_DEFAULTS`). */
+/**
+ * Ключи таблицы `settings`. Нет строки — значение по умолчанию (`SORTING_SETTINGS_DEFAULTS`).
+ * Прежние ключи `sorting.embedding_model`, `sorting.shortlist_k`, `sorting.threshold` никто
+ * не читает (на бою они не записывались).
+ */
 export const SORTING_SETTING_KEYS = {
   enabled: 'sorting.enabled',
   decisionModel: 'sorting.decision_model',
-  embeddingModel: 'sorting.embedding_model',
-  shortlistK: 'sorting.shortlist_k',
-  threshold: 'sorting.threshold',
+  categoryFloor: 'sorting.category_floor',
+  categoryThreshold: 'sorting.category_threshold',
+  subcategoryFloor: 'sorting.subcategory_floor',
+  subcategoryThreshold: 'sorting.subcategory_threshold',
   concurrency: 'sorting.concurrency',
 } as const satisfies Record<keyof SortingSettings, string>;
+
+/** Пары «отсечка + порог» двух заходов: поле настроек → поле тела PUT. */
+export const SORTING_THRESHOLD_PAIRS = [
+  {
+    floor: 'categoryFloor',
+    threshold: 'categoryThreshold',
+    floorField: 'sortingCategoryFloor',
+    thresholdField: 'sortingCategoryThreshold',
+  },
+  {
+    floor: 'subcategoryFloor',
+    threshold: 'subcategoryThreshold',
+    floorField: 'sortingSubcategoryFloor',
+    thresholdField: 'sortingSubcategoryThreshold',
+  },
+] as const;
 
 const D = SORTING_SETTINGS_DEFAULTS;
 
@@ -139,37 +164,49 @@ export function isSortingModelId(v: unknown): v is string {
 const intIn = (v: unknown, min: number, max: number): v is number =>
   typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
 
+const unit01 = (v: unknown, fallback: number): number =>
+  typeof v === 'number' && v >= 0 && v <= 1 ? v : fallback;
+
 /**
- * Действующие настройки сортировки. Сохранённое значение не того вида (ручная правка
- * БД) не роняет сортировку — берётся значение по умолчанию.
+ * Действующие настройки сортировки. Чтение не бросает: сохранённое значение не того вида
+ * (ручная правка БД) заменяется значением по умолчанию, а пара «отсечка выше порога»
+ * (испорченная строка, два одновременных PUT) нормализуется: `floor = min(floor, threshold)`.
  */
 export async function getSortingSettings(): Promise<SortingSettings> {
   const K = SORTING_SETTING_KEYS;
-  const [enabled, decisionModel, embeddingModel, shortlistK, threshold, concurrency] =
-    await Promise.all([
-      getSetting<unknown>(K.enabled, null),
-      getSetting<unknown>(K.decisionModel, null),
-      getSetting<unknown>(K.embeddingModel, null),
-      getSetting<unknown>(K.shortlistK, null),
-      getSetting<unknown>(K.threshold, null),
-      getSetting<unknown>(K.concurrency, null),
-    ]);
+  const [
+    enabled,
+    decisionModel,
+    categoryFloor,
+    categoryThreshold,
+    subcategoryFloor,
+    subcategoryThreshold,
+    concurrency,
+  ] = await Promise.all([
+    getSetting<unknown>(K.enabled, null),
+    getSetting<unknown>(K.decisionModel, null),
+    getSetting<unknown>(K.categoryFloor, null),
+    getSetting<unknown>(K.categoryThreshold, null),
+    getSetting<unknown>(K.subcategoryFloor, null),
+    getSetting<unknown>(K.subcategoryThreshold, null),
+    getSetting<unknown>(K.concurrency, null),
+  ]);
+  const catThreshold = unit01(categoryThreshold, D.sortingCategoryThreshold);
+  const subThreshold = unit01(subcategoryThreshold, D.sortingSubcategoryThreshold);
   return {
     enabled: typeof enabled === 'boolean' ? enabled : D.sortingEnabled,
     decisionModel: isSortingModelId(decisionModel) ? decisionModel : D.sortingDecisionModel,
-    embeddingModel: isSortingModelId(embeddingModel) ? embeddingModel : D.sortingEmbeddingModel,
-    shortlistK: intIn(shortlistK, 1, SORTING_MAX_SHORTLIST_K) ? shortlistK : D.sortingShortlistK,
-    threshold:
-      typeof threshold === 'number' && threshold >= 0 && threshold <= 1
-        ? threshold
-        : D.sortingThreshold,
+    categoryFloor: Math.min(unit01(categoryFloor, D.sortingCategoryFloor), catThreshold),
+    categoryThreshold: catThreshold,
+    subcategoryFloor: Math.min(unit01(subcategoryFloor, D.sortingSubcategoryFloor), subThreshold),
+    subcategoryThreshold: subThreshold,
     concurrency: intIn(concurrency, 1, SORTING_MAX_CONCURRENCY)
       ? concurrency
       : D.sortingConcurrency,
   };
 }
 
-/** Записывает только переданные поля; проверка значений — на вызывающем (маршрут PUT). */
+/** Записывает только переданные поля; проверка значений и пар — на вызывающем (маршрут PUT). */
 export async function setSortingSettings(patch: Partial<SortingSettings>): Promise<void> {
   for (const key of Object.keys(SORTING_SETTING_KEYS) as (keyof SortingSettings)[]) {
     const value = patch[key];

@@ -1,6 +1,6 @@
 /**
- * Клиенты Decisions и эмбеддингов на подставном fetch: адреса от базового
- * `…/api/v1`, заголовки, повтор 429/5xx, ошибки без ключа, разбор ответов.
+ * Клиент Decisions на подставном fetch: адрес от базового `…/api/v1`, заголовки,
+ * повтор 429/5xx, ошибки без ключа, разбор ответов.
  * Контрактные фикстуры — примеры из документации OpenRouter (`*.from-docs.json`):
  * записанных ответов нет, живые вызовы запрещены (решение владельца 07.12.2026).
  */
@@ -14,12 +14,7 @@ import {
   type DecisionsRequest,
 } from '../src/domain/sorting/decisions.client.js';
 import {
-  createEmbeddingsClient,
-  EMBEDDING_DIMENSIONS,
-} from '../src/domain/sorting/embeddings.client.js';
-import {
   decisionsUrl,
-  embeddingsUrl,
   isSortingRetryStatus,
   OpenRouterCallError,
   type OpenRouterEndpoint,
@@ -72,15 +67,12 @@ beforeEach(() => {
 });
 
 describe('адреса', () => {
-  it('Decisions — альфа-путь от базового …/api/v1, эмбеддинги — …/api/v1/embeddings', () => {
+  it('Decisions — альфа-путь от базового …/api/v1', () => {
     expect(decisionsUrl('https://proxyllm.fvds.ru/api/v1')).toBe(
       'https://proxyllm.fvds.ru/api/alpha/decisions',
     );
     expect(decisionsUrl('https://openrouter.ai/api/v1/')).toBe(
       'https://openrouter.ai/api/alpha/decisions',
-    );
-    expect(embeddingsUrl('https://proxyllm.fvds.ru/api/v1/')).toBe(
-      'https://proxyllm.fvds.ru/api/v1/embeddings',
     );
   });
 
@@ -228,76 +220,5 @@ describe('Decisions-клиент', () => {
       code: 'network_error',
       attempts: 3,
     });
-  });
-});
-
-describe('клиент эмбеддингов', () => {
-  it('массив строк за один вызов; векторы — по index; usage из ответа', async () => {
-    const { fetchImpl, seen } = fakeFetch([json(fixture('embeddings-response.from-docs.json'))]);
-    const client = createEmbeddingsClient(ENDPOINT, { fetchImpl, retry: noSleep });
-    const res = await client.embed({
-      model: 'google/gemini-embedding-001',
-      input: ['a', 'b', 'c'],
-    });
-    expect(seen[0]!.url).toBe('https://proxy.example/api/v1/embeddings');
-    // Короткие векторы по умолчанию: прокси боя режет ответы больше ≈2 МБ.
-    expect(EMBEDDING_DIMENSIONS).toBe(768);
-    expect(client.dimensions).toBe(768);
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({
-      model: 'google/gemini-embedding-001',
-      input: ['a', 'b', 'c'],
-      dimensions: 768,
-    });
-    expect(res.vectors).toEqual([
-      [1, 0, 0, 0],
-      [0, 1, 0, 0],
-      [0, 0, 0.6, 0.8],
-    ]);
-    expect(res).toMatchObject({
-      dimensions: 4,
-      servedModel: 'google/gemini-embedding-001',
-      inputTokens: 21,
-      costUsd: 0.00000315,
-    });
-  });
-
-  it('dimensions: своя длина или null — без параметра (длина модели)', async () => {
-    const answer = { data: [{ index: 0, embedding: [1, 0] }] };
-    const { fetchImpl, seen } = fakeFetch([json(answer), json(answer)]);
-    const short = createEmbeddingsClient(ENDPOINT, { fetchImpl, retry: noSleep, dimensions: 256 });
-    const full = createEmbeddingsClient(ENDPOINT, { fetchImpl, retry: noSleep, dimensions: null });
-    await short.embed({ model: 'm', input: ['a'] });
-    await full.embed({ model: 'm', input: ['a'] });
-    expect(JSON.parse(seen[0]!.init.body as string)).toEqual({
-      model: 'm',
-      input: ['a'],
-      dimensions: 256,
-    });
-    expect(JSON.parse(seen[1]!.init.body as string)).toEqual({ model: 'm', input: ['a'] });
-    expect(full.dimensions).toBeNull();
-  });
-
-  it('векторов не столько, сколько строк, повтор индекса, разная размерность — bad_response', async () => {
-    const one = { data: [{ index: 0, embedding: [1, 0] }] };
-    const dup = {
-      data: [
-        { index: 0, embedding: [1, 0] },
-        { index: 0, embedding: [0, 1] },
-      ],
-    };
-    const ragged = {
-      data: [
-        { index: 0, embedding: [1, 0] },
-        { index: 1, embedding: [0, 1, 0] },
-      ],
-    };
-    const { fetchImpl } = fakeFetch([json(one), json(dup), json(ragged)]);
-    const client = createEmbeddingsClient(ENDPOINT, { fetchImpl, retry: noSleep });
-    for (let i = 0; i < 3; i++) {
-      await expect(client.embed({ model: 'm', input: ['a', 'b'] })).rejects.toMatchObject({
-        code: 'bad_response',
-        kind: 'embeddings',
-      });
-    }
   });
 });

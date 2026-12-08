@@ -1,7 +1,13 @@
-import { useMemo } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { Alert, Col, Row, Space, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import type { Classification, ClassificationItem } from '@matcheck/contracts';
+import type {
+  Classification,
+  ClassificationAlternative,
+  ClassificationItem,
+  ClassificationPassThresholds,
+  ClassificationStep,
+} from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
 import { JsonBlock } from './JsonBlock';
 import { SortingDebugView } from './SortingDebugView';
@@ -10,14 +16,17 @@ import {
   STATUS_COLORS,
   STATUS_LABELS,
   STATUS_ORDER,
+  fmtCalls,
   fmtDuration,
   fmtInt,
+  fmtPassThresholds,
   fmtPercent,
-  fmtShare,
   fmtUsd,
   knownNames,
   reasonLabel,
+  rowReasonText,
   statusLabel,
+  stepPercent,
   withoutDebug,
 } from './sortingLabels';
 
@@ -25,9 +34,11 @@ import {
  * Результат сортировки строк (блок `classification` ответа API): сводка и два блока рядом —
  * JSON ответа с «Копировать» и таблица с сортировкой по заголовкам и фильтром по статусу.
  * На узком экране блоки друг под другом. Таблица строится из того же JSON, что показан слева.
+ * Сортировщик идёт в два захода (план `temp/material-groups/plan-two-pass.md`, ред. 3): у
+ * категории и подкатегории — своя уверенность в своей колонке, «Статус» — итог строки.
  *
- * У admin — вкладки «Результат» | «Отладка» (сырые вызовы OpenRouter, шорт-листы); у manager
- * вкладок нет. Ничего не сохраняется: компонент только показывает ответ.
+ * У admin — вкладки «Результат» | «Отладка» (сырые вызовы OpenRouter); у manager вкладок нет.
+ * Ничего не сохраняется: компонент только показывает ответ.
  */
 export function SortingResultView({ classification }: { classification: Classification }) {
   const role = useAuthStore((s) => s.user?.role ?? null);
@@ -60,7 +71,7 @@ function SortingResultBody({ classification }: { classification: Classification 
           message={
             classification.status === 'error'
               ? 'Сортировка не удалась: ни одна строка не получила ответа'
-              : 'Часть строк осталась без ответа'
+              : 'Сортировка завершилась с ошибками. Полученные результаты показаны в таблице.'
           }
           description={
             classification.error ? (
@@ -72,7 +83,7 @@ function SortingResultBody({ classification }: { classification: Classification 
           }
         />
       )}
-      {/* Таблице — больше места: у неё восемь колонок, JSON переносит строки сам. */}
+      {/* Таблице — больше места: у неё семь колонок, JSON переносит строки сам. */}
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={10} xl={8}>
           <JsonBlock
@@ -95,7 +106,10 @@ function SortingResultBody({ classification }: { classification: Classification 
 
 // ───────────────────────────── сводка ─────────────────────────────
 
-/** Строка-сводка: счёт по статусам и чем сортировали (модели, K, порог, вызовы, цена, время). */
+/**
+ * Строка-сводка: счёт по итогам строк и чем сортировали (модель, размер справочника, отсечка
+ * и порог двух заходов, вызовы по заходам, токены, цена, время).
+ */
 function SortingSummary({ classification: c }: { classification: Classification }) {
   const s = c.summary;
   const counts: { label: string; value: number; color?: string }[] = [
@@ -111,10 +125,13 @@ function SortingSummary({ classification: c }: { classification: Classification 
   ];
   const facts: [string, string][] = [
     ['модель решений', c.classifier.decisionModel],
-    ['эмбеддинги', c.classifier.embeddingModel ?? 'без шорт-листа'],
-    ['K', String(c.classifier.shortlistK)],
-    ['порог', fmtShare(c.classifier.thresholdLowConfidence)],
-    ['вызовов', fmtInt(c.usage.calls)],
+    [
+      'категорий / подкатегорий',
+      `${fmtInt(c.classifier.categories)} / ${fmtInt(c.classifier.subcategories)}`,
+    ],
+    ['категория', fmtPassThresholds(c.classifier.thresholds.category)],
+    ['подкатегория', fmtPassThresholds(c.classifier.thresholds.subcategory)],
+    ['вызовов', fmtCalls(c.usage)],
     ['токенов', fmtInt(c.usage.inputTokens)],
     ['стоимость', fmtUsd(c.usage.costUsd)],
     ['время', fmtDuration(c.durationMs)],
@@ -134,7 +151,7 @@ function SortingSummary({ classification: c }: { classification: Classification 
             <span key={k}>
               {/* Точка держится за предыдущий факт (неразрывный пробел перед ней): на узком
                   экране строка не начинается с «·». */}
-              {i > 0 && '\u00a0· '}
+              {i > 0 && ' · '}
               <span style={{ whiteSpace: 'nowrap' }}>
                 {`${k}: `}
                 <Typography.Text style={{ fontSize: 12 }}>{v}</Typography.Text>
@@ -162,20 +179,111 @@ const byNumber = (a: number | null | undefined, b: number | null | undefined): n
   return x - y;
 };
 
-/** У категории без подкатегорий `group` и `subgroup` — одна запись: подкатегории нет. */
-const ownSubgroup = (r: ClassificationItem) =>
-  r.subgroup && r.group && r.subgroup.code === r.group.code ? null : r.subgroup;
-
 /** Длинный текст ячейки переносится, но не уже `minWidth`: на узком экране таблица прокручивается. */
 const CELL_TEXT = { display: 'block', minWidth: 140, maxWidth: 280, whiteSpace: 'normal' } as const;
+const STEP_CELL = { ...CELL_TEXT, minWidth: 120, maxWidth: 240 } as const;
 
-function RefCell({ value }: { value: { code: string; name: string } | null }) {
-  if (!value) return <>{DASH}</>;
+/** Не назначено на заходе — что показать в ячейке вместо названия. */
+function unassignedText(step: ClassificationStep): string {
+  if (step.status === 'error') return 'ошибка';
+  switch (step.reason) {
+    case 'none':
+      return 'нет подходящей';
+    case 'refusal':
+      return 'модель отказалась';
+    case 'below_floor': {
+      const c = step.candidate;
+      return c ? `ниже отсечки: ${c.name} ${fmtPercent(c.confidence)}` : 'ниже отсечки';
+    }
+    default:
+      return reasonLabel(step.reason) ?? DASH;
+  }
+}
+
+/** Варианты с процентом: название из ответа, если оно известно, иначе код. */
+function AlternativesList({
+  alternatives,
+  names,
+}: {
+  alternatives: ClassificationAlternative[];
+  names: Map<string, string>;
+}) {
   return (
-    <Tooltip title={`Код: ${value.code}`}>
-      <span style={{ ...CELL_TEXT, minWidth: 100, maxWidth: 220 }}>{value.name}</span>
-    </Tooltip>
+    <>
+      {alternatives.map((alt) => {
+        const name = names.get(alt.code);
+        return (
+          <div key={alt.code}>
+            <Tooltip title={name ? `Код: ${alt.code}` : undefined}>
+              <span>{name ?? alt.code}</span>
+            </Tooltip>{' '}
+            <Typography.Text type="secondary">{fmtPercent(alt.confidence)}</Typography.Text>
+          </div>
+        );
+      })}
+    </>
   );
+}
+
+/**
+ * Ячейка одного захода: назначенное — название и процент (у «низкой уверенности» процент —
+ * жёлтой меткой); не назначенное — по причине шага. Подсказка — код, причина шага с границей
+ * этого захода, вероятность «нет подходящего» и (у подкатегории) альтернативы захода 2.
+ */
+function StepCell({
+  step,
+  limits,
+  names,
+  showAlternatives,
+}: {
+  step: ClassificationStep;
+  limits: ClassificationPassThresholds;
+  names: Map<string, string>;
+  showAlternatives: boolean;
+}) {
+  const ref = step.choice ?? step.candidate;
+  const reason = reasonLabel(step.reason, limits);
+  const tip: ReactNode[] = [];
+  if (ref) tip.push(<div key="code">{`Код: ${ref.code}`}</div>);
+  if (reason) tip.push(<div key="reason">{reason}</div>);
+  if (step.noneConfidence !== null) {
+    tip.push(<div key="none">{`«нет подходящего»: ${fmtPercent(step.noneConfidence)}`}</div>);
+  }
+  if (showAlternatives && step.alternatives.length > 0) {
+    // В подсказке — текстом, без вложенных подсказок: название из ответа или код.
+    tip.push(
+      <div key="alts">
+        {`Альтернативы: ${step.alternatives
+          .map((alt) => `${names.get(alt.code) ?? alt.code} ${fmtPercent(alt.confidence)}`)
+          .join(', ')}`}
+      </div>,
+    );
+  }
+
+  let content: ReactNode;
+  if (step.choice) {
+    const percent = fmtPercent(step.confidence);
+    content = (
+      <>
+        {step.choice.name}{' '}
+        {step.status === 'low_confidence' ? (
+          <Tag color={STATUS_COLORS.low_confidence} style={{ marginInlineEnd: 0 }}>
+            {percent}
+          </Tag>
+        ) : (
+          <Typography.Text type="secondary">{percent}</Typography.Text>
+        )}
+      </>
+    );
+  } else {
+    content = (
+      <Typography.Text type={step.status === 'error' ? 'danger' : 'secondary'}>
+        {unassignedText(step)}
+      </Typography.Text>
+    );
+  }
+  const cell = <span style={STEP_CELL}>{content}</span>;
+  return tip.length > 0 ? <Tooltip title={tip}>{cell}</Tooltip> : cell;
 }
 
 function SortingTable({ classification }: { classification: Classification }) {
@@ -184,6 +292,7 @@ function SortingTable({ classification }: { classification: Classification }) {
     () => new Set(classification.items.map((i) => i.status)),
     [classification],
   );
+  const { thresholds } = classification.classifier;
 
   const columns: ColumnsType<ClassificationItem> = [
     {
@@ -207,22 +316,39 @@ function SortingTable({ classification }: { classification: Classification }) {
     },
     {
       title: 'Категория',
-      key: 'group',
-      sorter: (a, b) => byText(a.group?.name, b.group?.name),
-      render: (_, r) => <RefCell value={r.group} />,
+      key: 'category',
+      // По проценту шага (у «ниже отсечки» — кандидата); строки без процента — ниже любой.
+      sorter: (a, b) => byNumber(stepPercent(a.category), stepPercent(b.category)),
+      render: (_, r) =>
+        r.category ? (
+          <StepCell
+            step={r.category}
+            limits={thresholds.category}
+            names={names}
+            showAlternatives={false}
+          />
+        ) : (
+          DASH
+        ),
     },
     {
       title: 'Подкатегория',
-      key: 'subgroup',
-      sorter: (a, b) => byText(ownSubgroup(a)?.name, ownSubgroup(b)?.name),
-      render: (_, r) => <RefCell value={ownSubgroup(r)} />,
-    },
-    {
-      title: 'Уверенность',
-      key: 'confidence',
-      align: 'right',
-      sorter: (a, b) => byNumber(a.confidence, b.confidence),
-      render: (_, r) => fmtPercent(r.confidence),
+      key: 'subcategory',
+      sorter: (a, b) => byNumber(stepPercent(a.subcategory), stepPercent(b.subcategory)),
+      render: (_, r) => {
+        if (r.subcategorySkipped === 'no_subcategories') {
+          return <Typography.Text type="secondary">— подкатегорий нет</Typography.Text>;
+        }
+        if (!r.subcategory) return DASH;
+        return (
+          <StepCell
+            step={r.subcategory}
+            limits={thresholds.subcategory}
+            names={names}
+            showAlternatives
+          />
+        );
+      },
     },
     {
       title: 'Статус',
@@ -240,33 +366,26 @@ function SortingTable({ classification }: { classification: Classification }) {
             {statusLabel(r.status)}
           </Tag>
         );
-        const reason = reasonLabel(r.reason);
+        const reason = rowReasonText(r, thresholds);
         return reason ? <Tooltip title={reason}>{tag}</Tooltip> : tag;
       },
     },
     {
       title: 'Альтернативы',
       key: 'alternatives',
+      // Альтернативы захода 1 (категории); захода 2 — в подсказке ячейки подкатегории.
       // По самой вероятной альтернативе; строки без альтернатив — в конце.
-      sorter: (a, b) => byNumber(a.alternatives[0]?.confidence, b.alternatives[0]?.confidence),
-      render: (_, r) =>
-        r.alternatives.length === 0 ? (
-          DASH
-        ) : (
+      sorter: (a, b) =>
+        byNumber(a.category?.alternatives[0]?.confidence, b.category?.alternatives[0]?.confidence),
+      render: (_, r) => {
+        const alternatives = r.category?.alternatives ?? [];
+        if (alternatives.length === 0) return DASH;
+        return (
           <div style={{ minWidth: 120, maxWidth: 240 }}>
-            {r.alternatives.map((alt) => {
-              const name = names.get(alt.subgroupCode);
-              return (
-                <div key={alt.subgroupCode}>
-                  <Tooltip title={name ? `Код: ${alt.subgroupCode}` : undefined}>
-                    <span>{name ?? alt.subgroupCode}</span>
-                  </Tooltip>{' '}
-                  <Typography.Text type="secondary">{fmtPercent(alt.confidence)}</Typography.Text>
-                </div>
-              );
-            })}
+            <AlternativesList alternatives={alternatives} names={names} />
           </div>
-        ),
+        );
+      },
     },
   ];
 

@@ -34,9 +34,10 @@ const suite = TEST_DATABASE_URL ? describe : describe.skip;
 const SORTING_KEYS = [
   'sorting.enabled',
   'sorting.decision_model',
-  'sorting.embedding_model',
-  'sorting.shortlist_k',
-  'sorting.threshold',
+  'sorting.category_floor',
+  'sorting.category_threshold',
+  'sorting.subcategory_floor',
+  'sorting.subcategory_threshold',
   'sorting.concurrency',
 ] as const;
 const KEYS = ['upd.parse_mode', 'external_service', 'rd.or_model', ...SORTING_KEYS] as const;
@@ -44,9 +45,10 @@ const KEYS = ['upd.parse_mode', 'external_service', 'rd.or_model', ...SORTING_KE
 const SORTING_DEFAULTS = {
   sortingEnabled: true,
   sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
-  sortingEmbeddingModel: 'google/gemini-embedding-001',
-  sortingShortlistK: 8,
-  sortingThreshold: 0.6,
+  sortingCategoryFloor: 0.02,
+  sortingCategoryThreshold: 0.6,
+  sortingSubcategoryFloor: 0.02,
+  sortingSubcategoryThreshold: 0.6,
   sortingConcurrency: 2,
 };
 const DEFAULT_MODEL = 'google/gemini-3-flash-preview';
@@ -355,54 +357,138 @@ suite('/admin/settings — внешний сервис и модель окна 
   });
 
   describe('сортировка строк (бета)', () => {
+    it('по умолчанию — четыре порога двух заходов, полей эмбеддингов и K нет', async () => {
+      const body = (await get()).json();
+      expect(body).toMatchObject(SORTING_DEFAULTS);
+      for (const gone of ['sortingEmbeddingModel', 'sortingShortlistK', 'sortingThreshold']) {
+        expect(body).not.toHaveProperty(gone);
+      }
+    });
+
     it('PUT пишет поля сортировки, GET отдаёт их; лишних строк нет', async () => {
       const res = await put({
         sortingEnabled: false,
         sortingDecisionModel: '  typesafe/jev-1.14 ',
-        sortingEmbeddingModel: 'qwen/qwen3-embedding-8b',
-        sortingShortlistK: 12,
-        sortingThreshold: 0.45,
+        sortingCategoryFloor: 0.05,
+        sortingCategoryThreshold: 0.7,
+        sortingSubcategoryFloor: 0.1,
+        sortingSubcategoryThreshold: 0.8,
         sortingConcurrency: 3,
       });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toMatchObject({
+      const expected = {
         sortingEnabled: false,
         sortingDecisionModel: 'typesafe/jev-1.14',
-        sortingEmbeddingModel: 'qwen/qwen3-embedding-8b',
-        sortingShortlistK: 12,
-        sortingThreshold: 0.45,
+        sortingCategoryFloor: 0.05,
+        sortingCategoryThreshold: 0.7,
+        sortingSubcategoryFloor: 0.1,
+        sortingSubcategoryThreshold: 0.8,
         sortingConcurrency: 3,
-      });
+      };
+      expect(res.json()).toMatchObject(expected);
       expect((await row('sorting.enabled'))?.value).toBe(false);
       expect((await row('sorting.decision_model'))?.value).toBe('typesafe/jev-1.14');
-      expect((await row('sorting.shortlist_k'))?.value).toBe(12);
+      expect((await row('sorting.category_floor'))?.value).toBe(0.05);
+      expect((await row('sorting.subcategory_threshold'))?.value).toBe(0.8);
       expect(await row('upd.parse_mode')).toBeNull();
-      expect((await get()).json()).toMatchObject({ sortingEnabled: false, sortingShortlistK: 12 });
+      expect((await get()).json()).toMatchObject(expected);
     });
 
-    it('частичное тело: пишется только пришедшее поле', async () => {
-      const res = await put({ sortingThreshold: 0.7 });
+    it('частичное тело без полей пар: пишется только пришедшее поле', async () => {
+      const res = await put({ sortingConcurrency: 1 });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toMatchObject({ ...SORTING_DEFAULTS, sortingThreshold: 0.7 });
-      for (const key of SORTING_KEYS.filter((k) => k !== 'sorting.threshold')) {
+      expect(res.json()).toMatchObject({ ...SORTING_DEFAULTS, sortingConcurrency: 1 });
+      for (const key of SORTING_KEYS.filter((k) => k !== 'sorting.concurrency')) {
         expect(await row(key)).toBeNull();
       }
     });
 
+    it('поле пары в теле — записываются оба значения пары (второе — действующее), другая пара не трогается', async () => {
+      const res = await put({ sortingCategoryThreshold: 0.7 });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        ...SORTING_DEFAULTS,
+        sortingCategoryFloor: 0.02,
+        sortingCategoryThreshold: 0.7,
+      });
+      expect((await row('sorting.category_floor'))?.value).toBe(0.02);
+      expect((await row('sorting.category_threshold'))?.value).toBe(0.7);
+      expect(await row('sorting.subcategory_floor')).toBeNull();
+      expect(await row('sorting.subcategory_threshold')).toBeNull();
+    });
+
+    it('отсечка выше порога в одном теле — 400 sorting_threshold_invalid, ничего не записано', async () => {
+      const res = await put({
+        sortingEnabled: false,
+        sortingSubcategoryFloor: 0.5,
+        sortingSubcategoryThreshold: 0.4,
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe('sorting_threshold_invalid');
+      for (const key of SORTING_KEYS) expect(await row(key)).toBeNull();
+    });
+
+    it('частичный PUT проверяется по действующим значениям; при отказе соседние поля тела не записаны', async () => {
+      await putRow('sorting.category_threshold', 0.3);
+      const floorUp = await put({ sortingCategoryFloor: 0.4, sortingEnabled: false });
+      expect(floorUp.statusCode).toBe(400);
+      expect(floorUp.json().error).toBe('sorting_threshold_invalid');
+      expect(await row('sorting.category_floor')).toBeNull();
+      expect(await row('sorting.enabled')).toBeNull();
+
+      await putRow('sorting.subcategory_floor', 0.02);
+      const thresholdDown = await put({ sortingSubcategoryThreshold: 0.01, sortingConcurrency: 1 });
+      expect(thresholdDown.statusCode).toBe(400);
+      expect(thresholdDown.json().error).toBe('sorting_threshold_invalid');
+      expect(await row('sorting.subcategory_threshold')).toBeNull();
+      expect(await row('sorting.concurrency')).toBeNull();
+    });
+
+    it('несогласованная пара в БД не блокирует остальные настройки; правка пары её согласует', async () => {
+      await putRow('sorting.category_floor', 0.7);
+      await putRow('sorting.category_threshold', 0.3);
+      expect((await put({ updParseMode: 'local' })).statusCode).toBe(200);
+      expect((await put({ sortingEnabled: false })).statusCode).toBe(200);
+      // GET нормализует: отсечка не выше порога.
+      expect((await get()).json()).toMatchObject({
+        sortingCategoryFloor: 0.3,
+        sortingCategoryThreshold: 0.3,
+      });
+      const res = await put({ sortingCategoryThreshold: 0.4 });
+      expect(res.statusCode).toBe(200);
+      expect((await row('sorting.category_floor'))?.value).toBe(0.3);
+      expect((await row('sorting.category_threshold'))?.value).toBe(0.4);
+      // Отсечка не «прыгнула» обратно к 0,7.
+      expect((await get()).json()).toMatchObject({
+        sortingCategoryFloor: 0.3,
+        sortingCategoryThreshold: 0.4,
+      });
+    });
+
+    it('испорченный порог при сохранённой отсечке 0,7 — GET отдаёт нормализованную пару', async () => {
+      await putRow('sorting.subcategory_floor', 0.7);
+      await putRow('sorting.subcategory_threshold', 'шестьдесят');
+      const res = await get();
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        sortingSubcategoryFloor: 0.6,
+        sortingSubcategoryThreshold: 0.6,
+      });
+    });
+
     it('id модели не вида vendor/model — 400 sorting_model_invalid, соседние поля не записаны', async () => {
-      const res = await put({ sortingEnabled: false, sortingEmbeddingModel: 'без слэша' });
+      const res = await put({ sortingEnabled: false, sortingDecisionModel: 'без слэша' });
       expect(res.statusCode).toBe(400);
       expect(res.json().error).toBe('sorting_model_invalid');
       expect(await row('sorting.enabled')).toBeNull();
-      expect(await row('sorting.embedding_model')).toBeNull();
+      expect(await row('sorting.decision_model')).toBeNull();
     });
 
     it.each([
-      { sortingShortlistK: 0 },
-      { sortingShortlistK: 51 },
-      { sortingShortlistK: 2.5 },
-      { sortingThreshold: 1.1 },
-      { sortingThreshold: -0.1 },
+      { sortingCategoryFloor: -0.1 },
+      { sortingCategoryThreshold: 1.1 },
+      { sortingSubcategoryFloor: 'много' },
+      { sortingSubcategoryThreshold: -1 },
       { sortingConcurrency: 5 },
       { sortingEnabled: 'да' },
     ])('вне допустимого %o — 400, ничего не записано', async (body) => {
@@ -419,7 +505,7 @@ suite('/admin/settings — внешний сервис и модель окна 
     });
 
     it('кривое значение в БД (ручная правка) — GET отдаёт значение по умолчанию', async () => {
-      await putRow('sorting.shortlist_k', 'восемь');
+      await putRow('sorting.category_floor', 'две сотых');
       await putRow('sorting.decision_model', 'без слэша');
       await putRow('sorting.enabled', 'yes');
       const res = await get();

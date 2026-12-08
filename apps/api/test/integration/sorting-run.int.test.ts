@@ -1,6 +1,7 @@
 /**
- * Сортировка строк (бета, план `temp/material-groups/plan.md`, ред. 7, этап Э3) на настоящем
- * PostgreSQL со справочником из миграции 0167: `POST /api/v1/sorting/run` и флаг `classify=1`
+ * Сортировка строк в два захода (бета, план `temp/material-groups/plan-two-pass.md`, ред. 3;
+ * основа — `plan.md`, ред. 7, этап Э3) на настоящем PostgreSQL со справочником из миграции 0167
+ * (31 категория, 80 включённых подкатегорий): `POST /api/v1/sorting/run` и флаг `classify=1`
  * на `GET /api/v1/source-documents/:id` и `GET /api/v1/admin/rd/runs/:id/result`.
  *
  * Живых вызовов нет (решение владельца 07.12.2026): ключ подменён (`credentials.js`), глобальный
@@ -24,7 +25,6 @@ vi.hoisted(() => {
 
 const creds = vi.hoisted(() => ({ ok: true }));
 const KEY = 'sk-or-test-SORTING-SECRET-42';
-const BASE = 'https://openrouter.test/api/v1';
 
 vi.mock('../../src/instrument.js', () => ({}));
 vi.mock('../../src/domain/storage/s3.signer.js', () => ({
@@ -56,18 +56,16 @@ const suite = TEST_DATABASE_URL ? describe : describe.skip;
 const SORTING_KEYS = [
   'sorting.enabled',
   'sorting.decision_model',
-  'sorting.embedding_model',
-  'sorting.shortlist_k',
-  'sorting.threshold',
+  'sorting.category_floor',
+  'sorting.category_threshold',
+  'sorting.subcategory_floor',
+  'sorting.subcategory_threshold',
   'sorting.concurrency',
 ];
 
-/** Вектор строки без сети: гистограмма символов по 16 корзинам (детерминированно, не нулевой). */
-function vec(text: string): number[] {
-  const v = Array.from({ length: 16 }, () => 0.01);
-  for (const ch of text.toLowerCase()) v[ch.codePointAt(0)! % 16]! += 1;
-  return v;
-}
+/** Категория из 0167 с подкатегориями — для «Бетона»; прочие строки — первая категория (АРМАТУРА, без подкатегорий). */
+const BETON = 'beton_rastvor_puskovaya_smes';
+const DECISIONS_URL = 'https://openrouter.test/api/alpha/decisions';
 
 type Call = { url: string; body: Record<string, unknown>; auth: string | null };
 
@@ -81,7 +79,6 @@ suite(
     let logLines: string[] = [];
     let calls: Call[] = [];
     let saved: { key: string; value: unknown }[] = [];
-    let resetCache: () => void;
 
     const siteId = randomUUID();
     const docId = randomUUID();
@@ -115,35 +112,28 @@ suite(
     /** Тело без времени проверки сумм (`validation.checkedAt` считается на каждый запрос). */
     const stable = (body: string) => body.replace(/"checkedAt":"[^"]*"/g, '"checkedAt":"…"');
 
-    /** Подставной OpenRouter: эмбеддинги и Decisions (первый вариант вопроса, 0,9). */
+    /**
+     * Подставной OpenRouter Decisions, вероятность выбора 0,9. Заход 1: строка с «Бетон» —
+     * категория `BETON` (есть подкатегории), прочие — первая категория вопроса (АРМАТУРА,
+     * подкатегорий нет). Заход 2: первая подкатегория вопроса.
+     */
     const fakeFetch = vi.fn(async (input: unknown, init?: RequestInit): Promise<Response> => {
       const url = String(input);
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       const headers = new Headers(init?.headers);
       calls.push({ url, body, auth: headers.get('authorization') });
-      if (url === `${BASE}/embeddings`) {
-        const input = body.input as string[];
-        return Response.json({
-          object: 'list',
-          model: body.model,
-          data: input.map((t, index) => ({ object: 'embedding', index, embedding: vec(t) })),
-          usage: {
-            prompt_tokens: input.length * 5,
-            total_tokens: input.length * 5,
-            cost: 0.000001,
-          },
-        });
-      }
-      if (url === 'https://openrouter.test/api/alpha/decisions') {
+      if (url === DECISIONS_URL) {
+        const rows = (body.state as { rows: { n: number; name: string }[] }).rows;
         const questions = body.questions as Record<string, { criteria: Record<string, string> }>;
         const answers = Object.fromEntries(
           Object.entries(questions).map(([key, q]) => {
             const codes = Object.keys(q.criteria).filter((c) => c !== CLASSIFICATION_NONE_KEY);
-            const choice = codes[0]!;
+            const name = rows.find((r) => `r${r.n}` === key)?.name ?? '';
+            const choice = codes.includes(BETON) && /Бетон/.test(name) ? BETON : codes[0]!;
             const probabilities = Object.fromEntries(
-              Object.keys(q.criteria).map((c) => [c, c === choice ? 0.9 : 0.01]),
+              Object.keys(q.criteria).map((c) => [c, c === choice ? 0.9 : 0.001]),
             );
-            return [key, { type: 'choice', choice, probabilities, confidence: 0.9 }];
+            return [key, { type: 'choice', choice, probabilities }];
           }),
         );
         return Response.json({
@@ -198,8 +188,6 @@ suite(
       const { sourceDocumentRoutes } = await import('../../src/routes/source-documents.js');
       const { sortingRoutes } = await import('../../src/routes/sorting.js');
       const { rdExtractionRoutes } = await import('../../src/routes/admin/rd-extraction.js');
-      ({ resetSortingVectorCacheForTests: resetCache } =
-        await import('../../src/domain/sorting/service.js'));
 
       const stream = new Writable({
         write(chunk, _enc, cb) {
@@ -239,7 +227,6 @@ suite(
       creds.ok = true;
       calls = [];
       logLines = [];
-      resetCache();
       fakeFetch.mockClear();
       vi.stubGlobal('fetch', fakeFetch);
       await sql`DELETE FROM settings WHERE key IN ${sql(SORTING_KEYS)}`;
@@ -276,35 +263,54 @@ suite(
         expect(c.summary).toMatchObject({ total: 3, classified: 3, errors: 0 });
         expect(c.classifier).toMatchObject({
           decisionModel: 'perplexity/pplx-decider-v1.2',
-          embeddingModel: 'google/gemini-embedding-001',
-          shortlistK: 8,
-          activeOptions: 91,
-          thresholdLowConfidence: 0.6,
+          categories: 31,
+          subcategories: 80,
+          thresholds: {
+            category: { floor: 0.02, lowConfidence: 0.6 },
+            subcategory: { floor: 0.02, lowConfidence: 0.6 },
+          },
         });
-        for (const item of c.items) {
-          expect(item.subgroup).not.toBeNull();
-          expect(item.confidence).toBe(0.9);
+        // Строка «Бетон…» (третья по номеру строки) — категория с подкатегориями, два захода.
+        expect(c.items[2]).toMatchObject({
+          status: 'classified',
+          group: { code: BETON },
+          subgroup: { code: expect.any(String) },
+          category: { status: 'classified', confidence: 0.9 },
+          subcategory: { status: 'classified', confidence: 0.9 },
+          subcategorySkipped: null,
+        });
+        for (const item of c.items.slice(0, 2)) {
+          expect(item).toMatchObject({
+            status: 'classified',
+            group: { code: 'armatura' },
+            subgroup: null,
+            subcategory: null,
+            subcategorySkipped: 'no_subcategories',
+          });
         }
-        // Холодный кэш: векторизация справочника + эмбеддинги строк + Decisions.
-        expect(calls.map((x) => x.url)).toEqual([
-          `${BASE}/embeddings`,
-          `${BASE}/embeddings`,
-          'https://openrouter.test/api/alpha/decisions',
-        ]);
+        // Часть до 25 строк — два вызова Decisions (заход 1 и заход 2), эмбеддингов нет.
+        expect(calls.map((x) => x.url)).toEqual([DECISIONS_URL, DECISIONS_URL]);
+        expect(c.usage).toMatchObject({ calls: 2, callsByPass: { category: 1, subcategory: 1 } });
+        const pass2 = calls[1]!.body as { state: { rows: { n: number }[] } };
+        expect(pass2.state.rows.map((r) => r.n)).toEqual([3]);
         expect(calls.every((x) => x.auth === `Bearer ${KEY}`)).toBe(true);
-        // Короткие векторы: прокси боя режет ответы больше ≈2 МБ (08.12.2026).
-        expect(calls.slice(0, 2).map((x) => x.body.dimensions)).toEqual([768, 768]);
         expect(res.body).not.toContain(KEY);
         expect(c.debug).toBeUndefined();
       });
 
-      it('тёплый кэш: документ до 25 строк — ровно два вызова', async () => {
-        await run({ target: { kind: 'source_document', id: docId } });
-        calls = [];
-        const res = await run({ target: { kind: 'source_document', id: docId } });
+      it('часть, где ни одной строке не нужен заход 2, — один вызов Decisions', async () => {
+        const res = await run({
+          rows: [
+            { rowKey: 'a', name: 'Арматура А500С', unit: 'т' },
+            { rowKey: 'b', name: 'Кирпич М150', unit: 'шт' },
+          ],
+        });
         expect(res.statusCode).toBe(200);
-        expect(calls).toHaveLength(2);
-        expect(res.json().classification.usage.calls).toBe(2);
+        expect(calls).toHaveLength(1);
+        expect(res.json().classification.usage).toMatchObject({
+          calls: 1,
+          callsByPass: { category: 1, subcategory: 0 },
+        });
       });
 
       it('rows: строки клиента в его порядке; пустое наименование — unclassified без вызова по нему', async () => {
@@ -370,12 +376,11 @@ suite(
         currentUser = as('admin');
         const admin = await run({ target: { kind: 'source_document', id: docId } }, '?debug=1');
         const c = admin.json().classification as Classification;
-        expect(c.debug?.calls.map((x) => [x.kind, x.purpose])).toEqual([
-          ['embeddings', 'options'],
-          ['embeddings', 'rows'],
-          ['decisions', 'rows'],
+        expect(c.debug?.calls.map((x) => [x.purpose, x.chunk])).toEqual([
+          ['category', 0],
+          ['subcategory', 0],
         ]);
-        expect(c.debug?.shortlists).toHaveLength(3);
+        expect(Object.keys(c.debug!)).toEqual(['calls']);
         expect(admin.body).not.toContain(KEY);
 
         currentUser = as('manager');
@@ -392,27 +397,42 @@ suite(
         expect(calls).toHaveLength(0);
       });
 
-      it('настройки применяются: модель решений, K и порог', async () => {
+      it('настройки применяются: модель решений, пороги категории и подкатегории — раздельно', async () => {
         await putSetting('sorting.decision_model', 'typesafe/jev-1.14');
-        await putSetting('sorting.shortlist_k', 3);
-        await putSetting('sorting.threshold', 0.95);
+        await putSetting('sorting.category_threshold', 0.95);
+        await putSetting('sorting.subcategory_floor', 0.95);
+        await putSetting('sorting.subcategory_threshold', 0.97);
         const res = await run({ target: { kind: 'source_document', id: docId } });
         const c = res.json().classification as Classification;
         expect(c.classifier).toMatchObject({
           decisionModel: 'typesafe/jev-1.14',
-          shortlistK: 3,
-          thresholdLowConfidence: 0.95,
+          thresholds: {
+            category: { floor: 0.02, lowConfidence: 0.95 },
+            subcategory: { floor: 0.95, lowConfidence: 0.97 },
+          },
         });
-        // 0,9 < 0,95 — низкая уверенность, вариант сохранён.
-        expect(c.items.every((i) => i.status === 'low_confidence' && i.subgroup !== null)).toBe(
-          true,
-        );
-        const decisions = calls.find((x) => x.url.endsWith('/decisions'))!;
-        expect(decisions.body.model).toBe('typesafe/jev-1.14');
+        // 0,9 < 0,95: категория назначена с «низкой уверенностью»; подкатегория ниже отсечки.
+        expect(c.items.every((i) => i.status === 'low_confidence' && i.group !== null)).toBe(true);
+        expect(c.items[2]).toMatchObject({
+          subgroup: null,
+          subcategory: { reason: 'below_floor', candidate: { confidence: 0.9 } },
+        });
+        expect(calls.every((x) => x.body.model === 'typesafe/jev-1.14')).toBe(true);
         const criteria = Object.values(
-          decisions.body.questions as Record<string, { criteria: Record<string, string> }>,
+          calls[0]!.body.questions as Record<string, { criteria: Record<string, string> }>,
         )[0]!.criteria;
-        expect(Object.keys(criteria)).toHaveLength(3 + 1);
+        expect(Object.keys(criteria)).toHaveLength(31 + 1);
+      });
+
+      it('испорченный порог при отсечке выше значения по умолчанию — пара нормализована, сортировка работает', async () => {
+        await putSetting('sorting.category_floor', 0.99);
+        await putSetting('sorting.category_threshold', 'испорчено');
+        const res = await run({ target: { kind: 'source_document', id: docId } });
+        expect(res.statusCode).toBe(200);
+        const c = res.json().classification as Classification;
+        expect(c.classifier.thresholds.category).toEqual({ floor: 0.6, lowConfidence: 0.6 });
+        expect(c.status).toBe('ok');
+        expect(c.summary.classified).toBe(3);
       });
 
       it('нет ключа OpenRouter — 200, блок error/sorting_not_configured, ни одного вызова', async () => {
@@ -423,13 +443,31 @@ suite(
         expect(c.status).toBe('error');
         expect(c.error?.code).toBe('sorting_not_configured');
         expect(c.summary).toMatchObject({ total: 3, errors: 3 });
+        for (const item of c.items) {
+          expect(item).toMatchObject({
+            status: 'error',
+            reason: 'call_failed',
+            group: null,
+            subgroup: null,
+            category: null,
+            subcategory: null,
+            subcategorySkipped: null,
+          });
+        }
+        expect(c.usage).toEqual({
+          calls: 0,
+          inputTokens: 0,
+          costUsd: 0,
+          callsByPass: { category: 0, subcategory: 0 },
+        });
+        expect(c.classifier).toMatchObject({ categories: 31, subcategories: 80 });
         expect(calls).toHaveLength(0);
       });
 
       it('сбой OpenRouter — 200, блок error с причиной, основной ответ цел', async () => {
         fakeFetch.mockImplementationOnce(async (input) => {
           calls.push({ url: String(input), body: {}, auth: null });
-          return new Response('{"error":{"message":"Route POST:/api/v1/embeddings not found"}}', {
+          return new Response('{"error":{"message":"Route POST:/api/alpha/decisions not found"}}', {
             status: 404,
           });
         });
@@ -438,6 +476,7 @@ suite(
         const c = res.json().classification as Classification;
         expect(c.status).toBe('error');
         expect(c.items.every((i) => i.status === 'error' && i.reason === 'call_failed')).toBe(true);
+        expect(c.items.every((i) => i.subcategorySkipped === 'category_not_assigned')).toBe(true);
       });
 
       it('журнал: учёт вызова без наименований, ответов и ключа', async () => {
@@ -449,9 +488,15 @@ suite(
           source: 'source_document',
           rows: 3,
           status: 'ok',
-          calls: 3,
+          calls: 2,
+          callsByPass: { category: 1, subcategory: 1 },
           decisionModel: 'perplexity/pplx-decider-v1.2',
+          thresholds: {
+            category: { floor: 0.02, lowConfidence: 0.6 },
+            subcategory: { floor: 0.02, lowConfidence: 0.6 },
+          },
         });
+        expect(entry.sorting).not.toHaveProperty('embeddingModel');
         const all = logLines.join('\n');
         for (const name of NAMES) expect(all).not.toContain(name);
         expect(all).not.toContain(KEY);

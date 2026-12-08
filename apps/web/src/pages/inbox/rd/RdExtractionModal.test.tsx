@@ -134,9 +134,10 @@ beforeEach(() => {
         rdOrModelDefault: 'google/gemini-3-flash-preview',
         sortingEnabled: true,
         sortingDecisionModel: 'perplexity/pplx-decider-v1.2',
-        sortingEmbeddingModel: 'google/gemini-embedding-001',
-        sortingShortlistK: 8,
-        sortingThreshold: 0.6,
+        sortingCategoryFloor: 0.02,
+        sortingCategoryThreshold: 0.6,
+        sortingSubcategoryFloor: 0.02,
+        sortingSubcategoryThreshold: 0.6,
         sortingConcurrency: 2,
       };
     }
