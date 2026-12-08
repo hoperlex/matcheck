@@ -26,7 +26,7 @@ import { runDetectionPass } from '../domain/onec/detection.js';
 import { readEdoXml } from '../domain/onec/edo-xml.js';
 import { deliveryIdByDisplayId, readDeliveries } from '../domain/onec/export-read.js';
 import { listQueue, parseExportSince, QueueCursorError } from '../domain/onec/queue.js';
-import { listQueueV3, readDeliveriesV3 } from '../domain/onec/v3.js';
+import { listQueueV3, onecVisibilityV3, readDeliveriesV3 } from '../domain/onec/v3.js';
 import { sql as drSql } from 'drizzle-orm';
 import { resolveEdoMatchFile } from '../domain/edo/edo-match-file.js';
 import { getObject } from '../domain/storage/s3.signer.js';
@@ -147,6 +147,10 @@ export async function integrationOnecRoutes(
     return { item: result.items[0] ?? null, state: result.missing[0]?.state ?? 'not_found' };
   };
 
+  /** Версия 3: файлы УПД — только у приёмок, видных 1С (② или ack; onecVisibilityV3). */
+  const hiddenV3 = async (id: string): Promise<boolean> =>
+    payloadVersion() === 3 && (await onecVisibilityV3(app.db, [id])).get(id) === false;
+
   app.get(
     '/api/v1/integration/1c/deliveries/:id',
     {
@@ -202,6 +206,7 @@ export async function integrationOnecRoutes(
       },
     },
     async (req, reply) => {
+      if (await hiddenV3(req.params.id)) return reply.code(404).send({ error: 'not_verified' });
       const [legal] = [
         ...(await app.db.execute(drSql`
           select 1 as ok from delivery_edo_matches m
@@ -253,6 +258,7 @@ export async function integrationOnecRoutes(
       },
     },
     async (req, reply) => {
+      if (await hiddenV3(req.params.id)) return reply.code(404).send({ error: 'not_verified' });
       const result = await readEdoXml(app.db, req.params.id, req.params.matchId, {
         read: opts.readObject,
       });

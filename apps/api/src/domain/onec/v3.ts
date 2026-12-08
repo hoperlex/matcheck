@@ -12,7 +12,9 @@
  *     держится равным хешу проверки: иначе changed от фазы A2 не снялся бы ack;
  *   - при выдаче любая причина, кроме deleted, проходит только со свежей ②;
  *     отсеянные строки курсор проходит;
- *   - тело — снимок плюс живые состояние выгрузки, корзина и пути файлов.
+ *   - тело — снимок плюс живые состояние выгрузки, корзина и пути файлов;
+ *   - по id, номеру, пачкой и файлами отдаётся только приёмка, видная 1С
+ *     (onecVisibilityV3): без ② и без ack — `not_verified`.
  */
 import { sql } from 'drizzle-orm';
 import type { OnecDeliveryV3, OnecExportState, OnecQueueItem, OnecVerifiedBody } from '@matcheck/contracts';
@@ -222,12 +224,34 @@ function withPaths(body: OnecVerifiedBody, deliveryId: string): OnecVerifiedBody
 export type DeliveriesReadV3Result = {
   snapshotAt: string;
   items: OnecDeliveryV3[];
-  missing: { id: string; state: 'deleted' | 'not_found' }[];
+  missing: { id: string; state: 'deleted' | 'not_found' | 'not_verified' }[];
 };
 
 /**
- * Приёмки версии 3 по id. Проверенная — снимок ② (что видел диспетчер);
- * непроверенная — предпросмотр по базе без строк XML реестра, `contentHash: null`.
+ * Видна ли приёмка 1С в версии 3: id → true/false; несуществующих нет в ответе.
+ * Видна — стоит ② (свежая или устаревшая: снимок проверенного) или 1С уже
+ * подтвердила её версию (ack) — тогда удаление и восстановление читаются и
+ * после снятой ②. Приёмку без ② и без ack (без УПД, без ① и ②) 1С не получает
+ * ни очередью, ни по id и номеру, ни пачкой, ни файлами.
+ */
+export async function onecVisibilityV3(ex: Executor, ids: readonly string[]): Promise<Map<string, boolean>> {
+  if (ids.length === 0) return new Map();
+  const rows = [
+    ...(await ex.execute(sql`
+      select d.id::text as id,
+             (d.dispatcher_verification_id is not null
+              or exists (select 1 from delivery_onec_exports e
+                          where e.delivery_id = d.id and e.content_hash is not null)) as visible
+        from deliveries d
+       where d.id = any(${uuidList(ids)})`)),
+  ] as { id: string; visible: boolean }[];
+  return new Map(rows.map((r) => [r.id, r.visible === true]));
+}
+
+/**
+ * Приёмки версии 3 по id. Проверенная — снимок ② (что видел диспетчер). Без ②,
+ * но с ack — предпросмотр по базе без строк XML реестра, `contentHash: null`.
+ * Без ② и без ack — в `missing` с `not_verified`.
  */
 export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): Promise<DeliveriesReadV3Result> {
   const unique = [...new Set(deliveryIds)];
@@ -247,8 +271,11 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
          where d.id = any(${uuidList(unique)})`)),
     ] as HeaderRow[];
     const byId = new Map(headers.map((h) => [h.id, h]));
-    const unverified = headers.filter((h) => !h.snapshot).map((h) => h.id);
-    const previews = unverified.length ? await buildVerifiedBodies(tx, unverified) : new Map();
+    const visibility = await onecVisibilityV3(tx, [...byId.keys()]);
+    // Без ② и без ack — не отдаётся (onecVisibilityV3).
+    const hidden = new Set(headers.filter((h) => visibility.get(h.id) !== true).map((h) => h.id));
+    const previewIds = headers.filter((h) => !h.snapshot && visibility.get(h.id) === true).map((h) => h.id);
+    const previews = previewIds.length ? await buildVerifiedBodies(tx, previewIds) : new Map();
     const stale = await verificationStaleness(
       tx,
       headers.filter((h) => h.snapshot).map((h) => h.id),
@@ -269,8 +296,8 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
     const items: OnecDeliveryV3[] = [];
     for (const id of unique) {
       const h = byId.get(id);
-      if (!h) continue;
-      // Снимок уже без исключённых УПД; предпросмотр без ② — через то же правило.
+      if (!h || hidden.has(id)) continue;
+      // Снимок уже без исключённых УПД; предпросмотр (без ②, но с ack) — через то же правило.
       // forOnec — и к сохранённому снимку: снимки до 07.12 хранят ФИО МОЛ и
       // цену с НДС по ставке; хеш от этого не зависит (contentHash тот же).
       const preview = previews.get(id)?.body;
@@ -297,7 +324,10 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
     return {
       snapshotAt,
       items,
-      missing: absent.map((id) => ({ id, state: deleted.has(id) ? 'deleted' : 'not_found' })),
+      missing: [
+        ...absent.map((id) => ({ id, state: deleted.has(id) ? ('deleted' as const) : ('not_found' as const) })),
+        ...[...hidden].map((id) => ({ id, state: 'not_verified' as const })),
+      ],
     };
   });
 }

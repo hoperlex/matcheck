@@ -4,6 +4,8 @@
  *
  * Обещания:
  *   - без ② приёмки в очереди нет; с ② — new, хеш = хеш снимка;
+ *   - без ② (и без ack) не отдаётся и по id, номеру, пачкой, файлами —
+ *     not_verified; без УПД ② не ставится; после ack — читается и без ②;
  *   - строки — из юридической УПД, признак кодом и названием; факт не уходит;
  *   - правка после ② в 1С не уходит, пока ② не поставлена снова; повторная ②
  *     с другим содержимым — changed, ack его снимает; с тем же — ничего;
@@ -208,13 +210,50 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     expect(res.json().results[0].result).toBe('ok');
   }
 
-  it('без ② — нет в очереди; по номеру — предпросмотр без хеша', async () => {
+  it('без ② — ни в очереди, ни по id, номеру, пачкой и файлом: not_verified', async () => {
     const tok = await token();
     const id = await delivery();
-    await manualUpd(id);
+    const { matchId } = await manualUpd(id);
+    const fileUrl = `/api/v1/integration/1c/deliveries/${id}/legal-upd/${matchId}/file`;
     expect(reasonOf(await queue(tok), id)).toBeNull();
-    const body = await one(tok, id);
-    expect(body).toMatchObject({ hashVersion: 3, contentHash: null, dispatcher: { verifiedAt: null } });
+    const byId = await get(`/api/v1/integration/1c/deliveries/${id}`, tok);
+    expect(byId.statusCode).toBe(404);
+    expect(byId.json()).toEqual({ error: 'not_verified' });
+    const [row] = await sql<{ n: string }[]>`SELECT display_id::text AS n FROM deliveries WHERE id = ${id}`;
+    const byNumber = await get(`/api/v1/integration/1c/deliveries/by-number/${row!.n}`, tok);
+    expect(byNumber.statusCode).toBe(404);
+    expect(byNumber.json()).toEqual({ error: 'not_verified' });
+    const batch = await get(`/api/v1/integration/1c/deliveries?ids=${id}`, tok);
+    expect(batch.statusCode, batch.body).toBe(200);
+    expect(batch.json()).toMatchObject({ items: [], missing: [{ id, state: 'not_verified' }] });
+    const file = await get(fileUrl, tok);
+    expect(file.statusCode).toBe(404);
+    expect(file.json()).toEqual({ error: 'not_verified' });
+    const xml = await get(`/api/v1/integration/1c/deliveries/${id}/edo/${matchId}/xml`, tok);
+    expect(xml.statusCode).toBe(404);
+    expect(xml.json()).toEqual({ error: 'not_verified' });
+
+    // С ② — те же пути отдают приёмку и файл; непроверенная соседка в пачке — not_verified.
+    await verify(id);
+    expect((await one(tok, id)).contentHash).toMatch(/^[0-9a-f]{64}$/);
+    expect((await get(fileUrl, tok)).statusCode).toBe(200);
+    const other = await delivery();
+    await manualUpd(other);
+    const mixed = await get(`/api/v1/integration/1c/deliveries?ids=${id},${other}`, tok);
+    expect(mixed.statusCode, mixed.body).toBe(200);
+    const json = mixed.json() as { items: { id: string }[]; missing: unknown[] };
+    expect(json.items.map((i) => i.id)).toEqual([id]);
+    expect(json.missing).toEqual([{ id: other, state: 'not_verified' }]);
+  });
+
+  it('без УПД: ② не ставится (no_legal_upd), по id — not_verified', async () => {
+    const tok = await token();
+    const id = await delivery();
+    const state = await dispatcherState(db, id);
+    expect(state!.blockers.map((b) => b.code)).toContain('no_legal_upd');
+    const res = await get(`/api/v1/integration/1c/deliveries/${id}`, tok);
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: 'not_verified' });
   });
 
   it('② — new; тело: строки УПД, признак кодом и названием, путь файла; факта нет', async () => {
@@ -292,6 +331,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     const blank = await delivery();
     await sql`UPDATE deliveries SET vehicle_plate = '   ' WHERE id = ${blank}`;
     await manualUpd(blank);
+    await verify(blank);
     expect((await one(tok, blank)).vehiclePlate).toBeNull();
   });
 
@@ -334,8 +374,11 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await verify(id);
     await ack(tok, id, (await one(tok, id)).contentHash);
     await revokeVerification(db, { deliveryId: id, actorUserId: userId });
+    // Версию 1С уже подтвердила — приёмка читается и без ②.
+    expect(await one(tok, id)).toMatchObject({ contentHash: null, dispatcher: { verifiedAt: null } });
     await sql`UPDATE deliveries SET pending_deletion_at = now(), pending_deletion_by_user_id = ${userId} WHERE id = ${id}`;
     expect(reasonOf(await queue(tok), id)).toBe('deleted');
+    expect((await one(tok, id)).deletion).not.toBeNull();
   });
 
   it('changed от фазы A2 (восстановили до ack удаления) снимается ack тем же хешем', async () => {
@@ -389,6 +432,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     const tok = await token();
     const id = await delivery();
     const { matchId, docId } = await manualUpd(id);
+    await verify(id);
     const file = await get(`/api/v1/integration/1c/deliveries/${id}/legal-upd/${matchId}/file`, tok);
     expect(file.statusCode).toBe(200);
     expect(file.headers['content-type']).toContain('application/pdf');
@@ -404,8 +448,10 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     const tok = await token();
     const preview = await delivery('contractor_materials', { recipient: false });
     await manualUpd(preview);
-    // Без ② — предпросмотр тем же правилом.
-    expect(await one(tok, preview)).toMatchObject({ contentHash: null, documents: [] });
+    // Без ② — не отдаётся.
+    const hidden = await get(`/api/v1/integration/1c/deliveries/${preview}`, tok);
+    expect(hidden.statusCode).toBe(404);
+    expect(hidden.json()).toEqual({ error: 'not_verified' });
     const id = await delivery('contractor_materials', { recipient: false });
     await manualUpd(id);
     await verify(id);

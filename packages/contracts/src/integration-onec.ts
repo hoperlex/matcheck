@@ -308,7 +308,10 @@ export type OnecDeliveryV3 = z.infer<typeof OnecDeliveryV3Schema>;
 export const OnecDeliveryV3BatchResponseSchema = z.object({
   snapshotAt: z.string(),
   items: z.array(OnecDeliveryV3Schema),
-  missing: z.array(z.object({ id: z.string(), state: z.enum(['deleted', 'not_found']) })),
+  /** not_verified — приёмка есть, но без «② Проверено» (и 1С её версию не подтверждала). */
+  missing: z.array(
+    z.object({ id: z.string(), state: z.enum(['deleted', 'not_found', 'not_verified']) }),
+  ),
 });
 export type OnecDeliveryV3BatchResponse = z.infer<typeof OnecDeliveryV3BatchResponseSchema>;
 
