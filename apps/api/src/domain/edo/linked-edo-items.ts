@@ -164,9 +164,11 @@ function toNumber(value: string | null): number | null {
 /**
  * Строки импортированной карточки Диадока — из базы, без S3.
  *
- * Полей формата (сумма без НДС, код ОКЕИ, ПрТовРаб, код товара) у позиций
- * карточки нет — они null. id позиций карточки нестабильны (правка карточки
- * пересоздаёт их), поэтому `position` здесь — только порядок показа.
+ * Полей формата (сумма без НДС, код ОКЕИ, код товара) у позиций карточки нет —
+ * они null. ПрТовРаб есть у позиций, записанных из XML после миграции 0170
+ * (ручная XML-УПД, карточка Диадока); у старых, у распознанных сканов и после
+ * правки позиций в карточке — null. id позиций карточки нестабильны (правка
+ * карточки пересоздаёт их), поэтому `position` здесь — только порядок показа.
  */
 export async function readImportedItems(
   db: Pick<Db, 'select'>,
@@ -183,6 +185,7 @@ export async function readImportedItems(
       sum: sourceDocumentItems.sum,
       vatRate: sourceDocumentItems.vatRate,
       vatSum: sourceDocumentItems.vatSum,
+      itemKind: sourceDocumentItems.itemKind,
     })
     .from(sourceDocumentItems)
     .where(eq(sourceDocumentItems.sourceDocumentId, sourceDocumentId))
@@ -210,7 +213,7 @@ export async function readImportedItems(
       vatRate: toNumber(row.vatRate),
       vatSum: toNumber(row.vatSum),
       sum: toNumber(row.sum),
-      itemKind: null,
+      itemKind: row.itemKind,
       productCode: null,
     })),
   };

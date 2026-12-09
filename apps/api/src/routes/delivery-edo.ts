@@ -43,6 +43,7 @@ import {
 import { toIsoDate } from '../domain/edo/export-upd.js';
 import { edoGroupHasImported, edoGroupLinks, lockEdoDocGroup } from '../domain/edo/export-twins.js';
 import { readExportItems, readImportedItems } from '../domain/edo/linked-edo-items.js';
+import { indexExportLinesQuietly } from '../domain/edo/export-line-index.js';
 import { decodeXmlBuffer } from '../domain/edo/upd-xml-decode.js';
 import { parseUpdXml, type UpdParsed } from '../domain/edo/upd.parser.js';
 import {
@@ -565,6 +566,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
             docNumber: edoExportDocuments.documentNumber,
             docDate: edoExportDocuments.documentDate,
             correctionNumber: edoExportDocuments.correctionNumber,
+            linesIndexedAt: edoExportDocuments.linesIndexedAt,
             operator: edoAccounts.provider,
           })
           .from(edoExportDocuments)
@@ -573,6 +575,8 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           .limit(1);
         if (!document) return reply.code(404).send({ error: 'not_found' });
         const result = await readExportItems(document, { log: req.log });
+        // Индекс строк для лёгкого режима ② — лениво, раз на документ; сбой только в лог.
+        await indexExportLinesQuietly(app.db, document, result, req.log);
         return {
           matchId: match.id,
           source: 'export' as const,

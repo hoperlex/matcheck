@@ -152,7 +152,7 @@ suite('УПД вручную вместо ЭДО (реальный PostgreSQL)',
     return res.json() as {
       state: string;
       label: { operator: string; docNumber: string | null };
-      items: { nameRaw: string; qty: number }[];
+      items: { nameRaw: string; qty: number; itemKind: number | null }[];
       reasons: string[];
     };
   }
@@ -367,6 +367,42 @@ suite('УПД вручную вместо ЭДО (реальный PostgreSQL)',
     expect(parsed.items).toEqual([expect.objectContaining({ nameRaw: 'Газобетонный блок D500', qty: 12.5 })]);
     const list = await linked();
     expect(list.find((l) => l.id === body.matchId)).toMatchObject({ operator: 'manual', sectionDocumentId: null });
+  });
+
+  it('XML: признак продавца ПрТовРаб у строк сохраняется — доставка-услуга видна в строках (0170)', async () => {
+    const xml = XML.replace(`ON_NSCHFDOPPR_LEGAL_${RUN}`, `ON_NSCHFDOPPR_LEGAL_KIND_${RUN}`)
+      .replace(`РУЧ-${RUN}`, `РУЧ-К-${RUN}`)
+      .replace(
+        '<СумНал><СумНал>15000</СумНал></СумНал>\n      </СведТов>',
+        `<СумНал><СумНал>15000</СумНал></СумНал>
+        <ДопСведТов ПрТовРаб="1"/>
+      </СведТов>
+      <СведТов НомСтр="2" НаимТов="Доставка" ОКЕИ_Тов="796" НаимЕдИзм="шт"
+               КолТов="1" ЦенаТов="5000" СтТовБезНДС="5000" НалСт="20%" СтТовУчНал="6000">
+        <СумНал><СумНал>1000</СумНал></СумНал>
+        <ДопСведТов ПрТовРаб="3"/>
+      </СведТов>`,
+      );
+    expect(xml).toContain('ПрТовРаб="3"');
+    const res = await upload({
+      filename: 'upd-kind.xml',
+      mime: 'application/xml',
+      content: Buffer.from(xml, 'utf8'),
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json() as { matchId: string; documentId: string };
+    const stored = await sql<{ name_raw: string; item_kind: number | null }[]>`
+      SELECT name_raw, item_kind FROM source_document_items
+       WHERE source_document_id = ${body.documentId} ORDER BY line_no`;
+    expect(stored).toEqual([
+      { name_raw: 'Газобетонный блок D500', item_kind: 1 },
+      { name_raw: 'Доставка', item_kind: 3 },
+    ]);
+    const parsed = await items(body.matchId);
+    expect(parsed.items.map((i) => [i.nameRaw, i.itemKind])).toEqual([
+      ['Газобетонный блок D500', 1],
+      ['Доставка', 3],
+    ]);
   });
 
   it('тот же файл в ту же приёмку — 409, лишний файл из хранилища удалён', async () => {

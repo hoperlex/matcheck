@@ -309,6 +309,8 @@ export function registerDeliveryLegalUpdRoutes(rawApp: FastifyInstance): void {
               vatRate: item.vatRate?.toString() ?? null,
               vatSum: item.vatSum?.toString() ?? null,
               lineNo: item.lineNo,
+              // ПрТовРаб: доп. расходы (доставка, работы) — признак продавца (0170).
+              itemKind: item.kind,
             })),
           );
         }

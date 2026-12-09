@@ -336,6 +336,8 @@ export async function ingestEdoEntity(
           vatRate: it.vatRate?.toString() ?? null,
           vatSum: it.vatSum?.toString() ?? null,
           lineNo: it.lineNo,
+          // ПрТовРаб: доп. расходы (доставка, работы) — признак продавца (0170).
+          itemKind: it.kind,
         })),
       );
     }

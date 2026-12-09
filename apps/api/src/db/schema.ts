@@ -8,6 +8,7 @@ import {
   timestamp,
   boolean,
   integer,
+  smallint,
   numeric,
   jsonb,
   index,
@@ -1052,6 +1053,11 @@ export const edoExportDocuments = pgTable(
     nextRetryAt: timestamp('next_retry_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * Строки XML записаны в `edo_export_document_lines` (миграция 0170). NULL — не
+     * индексирован: состав документа неизвестен (не путать с «0 строк»).
+     */
+    linesIndexedAt: timestamp('lines_indexed_at', { withTimezone: true }),
   },
   (t) => [
     uniqueIndex('edo_export_documents_entity_unique').on(t.edoAccountId, t.messageId, t.entityId),
@@ -1084,6 +1090,76 @@ export const edoExportDocuments = pgTable(
     check(
       'edo_export_documents_stored_has_file',
       sql`${t.status} <> 'stored' or (${t.s3Key} is not null and ${t.contentSha256} is not null)`,
+    ),
+  ],
+);
+
+/**
+ * Индекс строк УПД реестра (миграция 0170): название, ПрТовРаб и суммы — чтобы
+ * лёгкий режим ② и сверка видели состав документа (материалы / доп. расходы) без
+ * чтения S3. XML неизменяем: строки пишутся один раз (приём в реестр, чтение
+ * строк, скрипт edo-lines-backfill) и не меняются. `position` — порядок в XML,
+ * ключ строки реестра; суммы — как в XML, без округления.
+ */
+export const edoExportDocumentLines = pgTable(
+  'edo_export_document_lines',
+  {
+    exportDocumentId: uuid('export_document_id')
+      .notNull()
+      .references(() => edoExportDocuments.id, { onDelete: 'cascade' }),
+    position: integer('position').notNull(),
+    lineNo: integer('line_no'),
+    nameRaw: text('name_raw').notNull(),
+    unit: text('unit'),
+    /** ПрТовРаб: 1 имущество, 2 работа, 3 услуга, 4 права, 5 иное. */
+    itemKind: smallint('item_kind'),
+    sumExVat: numeric('sum_ex_vat'),
+    vatSum: numeric('vat_sum'),
+    sum: numeric('sum'),
+  },
+  (t) => [
+    primaryKey({ columns: [t.exportDocumentId, t.position] }),
+    check('edo_export_document_lines_position_chk', sql`${t.position} >= 0`),
+    check('edo_export_document_lines_item_kind_chk', sql`${t.itemKind} between 1 and 5`),
+  ],
+);
+
+/**
+ * Ручная правка диспетчера у строки юридической УПД: вид доп. расхода или «это
+ * материал» (миграция 0170; запись — выпуск B). Свойство документа, не приёмки.
+ * `lineKey` — position строки реестра или отпечаток содержимого позиции
+ * `source_document_items` (позиции пересоздаются); `nameRaw` — сверка строки.
+ */
+export const updLineExpenseMarks = pgTable(
+  'upd_line_expense_marks',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    exportDocumentId: uuid('export_document_id').references(() => edoExportDocuments.id, {
+      onDelete: 'cascade',
+    }),
+    sourceDocumentId: uuid('source_document_id').references(() => sourceDocuments.id, {
+      onDelete: 'cascade',
+    }),
+    lineKey: text('line_key').notNull(),
+    nameRaw: text('name_raw').notNull(),
+    mark: text('mark').notNull(),
+    setByUserId: uuid('set_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    setAt: timestamp('set_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('upd_line_expense_marks_export_unique')
+      .on(t.exportDocumentId, t.lineKey)
+      .where(sql`${t.exportDocumentId} is not null`),
+    uniqueIndex('upd_line_expense_marks_source_unique')
+      .on(t.sourceDocumentId, t.lineKey)
+      .where(sql`${t.sourceDocumentId} is not null`),
+    check(
+      'upd_line_expense_marks_one_document_chk',
+      sql`(${t.exportDocumentId} is null) <> (${t.sourceDocumentId} is null)`,
+    ),
+    check(
+      'upd_line_expense_marks_mark_chk',
+      sql`${t.mark} in ('delivery', 'loading', 'painting', 'processing', 'packaging', 'other', 'material')`,
     ),
   ],
 );
@@ -1869,6 +1945,9 @@ export const sourceDocumentItems = pgTable('source_document_items', {
   // Инвентарный номер ОС из ОС-2 (например «119866»). Заполняется только
   // для kind='os2_transfer'; у ТН и УПД остаётся NULL.
   inventoryNumber: text('inventory_number'),
+  // ПрТовРаб позиции (1–5) — у ручной XML-УПД (0165) и карточки Диадока; у
+  // распознанных сканов NULL (миграция 0170).
+  itemKind: smallint('item_kind'),
 });
 
 export const sourceDocumentAttachments = pgTable(

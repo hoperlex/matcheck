@@ -44,6 +44,9 @@ import { classifyUtdContent, type EdoMetaCategory } from './document-kind.js';
 import { detectEdoFile } from './edo-file-kind.js';
 import { EdoLeaseLost, isTransportFailure } from './inventory.js';
 import { contentKeyOf, fileIdOf } from './export-identity.js';
+import { writeExportLineIndex } from './export-line-index.js';
+import { fromParsed } from './linked-edo-items.js';
+import { UPD_PDF_MAX_ITEMS, UPD_PDF_MAX_XML_BYTES } from './upd-review-pdf.js';
 import { decodeXmlBuffer } from './upd-xml-decode.js';
 import { parseUpdXml, type UpdParsed } from './upd.parser.js';
 
@@ -564,15 +567,52 @@ export async function storeExportXml(
   } catch (err) {
     throw new EdoExportStorageFailed(key, err);
   }
-  return (
-    (await write({
-      ...parsedRow,
-      status: 'stored',
-      s3Key: key,
-      contentSha256: sha256,
-      sizeBytes: buffer.length,
-    })) ?? 'stored'
-  );
+  const failed = await write({
+    ...parsedRow,
+    status: 'stored',
+    s3Key: key,
+    contentSha256: sha256,
+    sizeBytes: buffer.length,
+  });
+  if (failed) return failed;
+  await indexStoredLines(deps, ref, sha256, buffer.length, parsed);
+  return 'stored';
+}
+
+/**
+ * Индекс строк принятой УПД (export-line-index.ts) — из уже разобранного XML,
+ * без повторного чтения. Те же пределы, что у карточки (`readExportItems`):
+ * сверх них документ не индексируется, его состав остаётся неизвестным.
+ * Сбой — только в лог: приём в реестр от индекса не зависит, ленивое чтение
+ * или скрипт догрузки допишут его позже.
+ */
+async function indexStoredLines(
+  deps: StoreDeps,
+  ref: ExportRef,
+  sha256: string,
+  sizeBytes: number,
+  parsed: UpdParsed,
+): Promise<void> {
+  if (sizeBytes > UPD_PDF_MAX_XML_BYTES || parsed.items.length > UPD_PDF_MAX_ITEMS) return;
+  try {
+    const [row] = await deps.db
+      .select({ id: edoExportDocuments.id, linesIndexedAt: edoExportDocuments.linesIndexedAt })
+      .from(edoExportDocuments)
+      .where(
+        and(
+          eq(edoExportDocuments.edoAccountId, ref.accountId),
+          eq(edoExportDocuments.messageId, ref.messageId),
+          eq(edoExportDocuments.entityId, ref.entityId),
+          eq(edoExportDocuments.status, 'stored'),
+          eq(edoExportDocuments.contentSha256, sha256),
+        ),
+      )
+      .limit(1);
+    if (!row || row.linesIndexedAt) return;
+    await writeExportLineIndex(deps.db, row.id, fromParsed(parsed));
+  } catch (err) {
+    deps.log.warn({ err, entityId: ref.entityId }, 'edo export: line index write failed');
+  }
 }
 
 type CensusRow = typeof edoExportCensus.$inferInsert;

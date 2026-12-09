@@ -14,6 +14,7 @@ import {
 import { asZod } from '../lib/fastify.js';
 import { edoExportDocuments } from '../db/schema.js';
 import { readExportItems } from '../domain/edo/linked-edo-items.js';
+import { indexExportLinesQuietly } from '../domain/edo/export-line-index.js';
 import {
   dispatcherState,
   DispatcherVerifyError,
@@ -67,12 +68,16 @@ export function registerDeliveryDispatcherRoutes(rawApp: FastifyInstance): void 
             status: edoExportDocuments.status,
             s3Key: edoExportDocuments.s3Key,
             sizeBytes: edoExportDocuments.sizeBytes,
+            linesIndexedAt: edoExportDocuments.linesIndexedAt,
           })
           .from(edoExportDocuments)
           .where(eq(edoExportDocuments.id, edo.exportDocumentId!))
           .limit(1);
         if (!doc) return { state: 'storage_failed', totals: null, reasons: [], items: [] };
-        return readExportItems(doc, { log: req.log });
+        const result = await readExportItems(doc, { log: req.log });
+        // Индекс строк — лениво, раз на документ; сбой только в лог.
+        await indexExportLinesQuietly(app.db, doc, result, req.log);
+        return result;
       };
       try {
         const result = await verifyDelivery(app.db, {
