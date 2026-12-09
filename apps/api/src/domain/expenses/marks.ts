@@ -198,18 +198,38 @@ export async function loadExpenseLines(
   return rows.map((r, position) => ({ ...r, position, unit: r.unit || null }));
 }
 
-/** Записать правку строки (null — снять). Вызывать в транзакции под блокировкой приёмок. */
+/**
+ * Записать правку строки (null — снять). Идемпотентно: та же правка с тем же
+ * названием уже стоит — ничего не пишется (ни автор, ни время). Возвращает
+ * true, если в БД что-то изменилось. Вызывать в транзакции под блокировкой
+ * приёмок документа.
+ */
 export async function writeExpenseMark(
-  tx: Pick<Db, 'insert' | 'delete'>,
+  tx: Pick<Db, 'select' | 'insert' | 'update' | 'delete'>,
   ref: ExpenseDocRef,
   line: { key: string; nameRaw: string },
   mark: ExpenseMark | null,
   userId: string | null,
-): Promise<void> {
-  await tx
-    .delete(updLineExpenseMarks)
-    .where(and(eq(refColumn(ref), ref.id), eq(updLineExpenseMarks.lineKey, line.key)));
-  if (mark === null) return;
+): Promise<boolean> {
+  const where = and(eq(refColumn(ref), ref.id), eq(updLineExpenseMarks.lineKey, line.key));
+  const [current] = await tx
+    .select({ mark: updLineExpenseMarks.mark, nameRaw: updLineExpenseMarks.nameRaw })
+    .from(updLineExpenseMarks)
+    .where(where)
+    .limit(1);
+  if (mark === null) {
+    if (!current) return false;
+    await tx.delete(updLineExpenseMarks).where(where);
+    return true;
+  }
+  if (current && current.mark === mark && current.nameRaw === line.nameRaw) return false;
+  if (current) {
+    await tx
+      .update(updLineExpenseMarks)
+      .set({ mark, nameRaw: line.nameRaw, setByUserId: userId, setAt: new Date() })
+      .where(where);
+    return true;
+  }
   await tx.insert(updLineExpenseMarks).values({
     exportDocumentId: ref.kind === 'export' ? ref.id : null,
     sourceDocumentId: ref.kind === 'source' ? ref.id : null,
@@ -218,11 +238,19 @@ export async function writeExpenseMark(
     mark,
     setByUserId: userId,
   });
+  return true;
 }
 
-/** Снять все правки документа («Как определено автоматически» для всей УПД). */
-export async function clearExpenseMarks(tx: Pick<Db, 'delete'>, ref: ExpenseDocRef): Promise<void> {
-  await tx.delete(updLineExpenseMarks).where(eq(refColumn(ref), ref.id));
+/** Снять все правки документа («Как определено автоматически» для всей УПД). Возвращает true, если было что снимать. */
+export async function clearExpenseMarks(
+  tx: Pick<Db, 'delete'>,
+  ref: ExpenseDocRef,
+): Promise<boolean> {
+  const removed = await tx
+    .delete(updLineExpenseMarks)
+    .where(eq(refColumn(ref), ref.id))
+    .returning({ id: updLineExpenseMarks.id });
+  return removed.length > 0;
 }
 
 /**

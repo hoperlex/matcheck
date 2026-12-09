@@ -186,8 +186,9 @@ async function writeMarks(
     if (!version || version !== input.documentVersion) throw CHANGED();
 
     const keys = before.map((v) => v.key);
+    let changed = false;
     // Правки строк, которых больше нет (документ перераспознан), — убрать.
-    await tx
+    const stale = await tx
       .delete(updLineExpenseMarks)
       .where(
         and(
@@ -196,44 +197,39 @@ async function writeMarks(
             : eq(updLineExpenseMarks.sourceDocumentId, resolved.ref.id),
           keys.length ? notInArray(updLineExpenseMarks.lineKey, keys) : undefined,
         ),
-      );
+      )
+      .returning({ id: updLineExpenseMarks.id });
+    if (stale.length > 0) changed = true;
 
     const nameOf = new Map(lines.map((l, i) => [before[i]!.key, l.nameRaw]));
     const { write } = input;
     if (write.kind === 'line') {
       const nameRaw = nameOf.get(write.key);
       if (nameRaw === undefined) throw CHANGED();
-      await writeExpenseMark(
-        tx,
-        resolved.ref,
-        { key: write.key, nameRaw },
-        write.mark,
-        input.userId,
-      );
+      const line = { key: write.key, nameRaw };
+      if (await writeExpenseMark(tx, resolved.ref, line, write.mark, input.userId)) changed = true;
     } else if (write.action === 'auto') {
-      await clearExpenseMarks(tx, resolved.ref);
+      if (await clearExpenseMarks(tx, resolved.ref)) changed = true;
     } else {
       for (const m of bulkMarks(before, write.action, write.expenseKind)) {
-        await writeExpenseMark(
-          tx,
-          resolved.ref,
-          { key: m.key, nameRaw: nameOf.get(m.key)! },
-          m.mark,
-          input.userId,
-        );
+        const line = { key: m.key, nameRaw: nameOf.get(m.key)! };
+        if (await writeExpenseMark(tx, resolved.ref, line, m.mark, input.userId)) changed = true;
       }
     }
     const after = viewExpenseLines(resolved.ref, lines, await loadExpenseMarks(tx, resolved.ref));
-    return { deliveries, version, after };
+    return { deliveries, version, after, changed };
   });
 
-  for (const d of outcome.deliveries) {
-    publishEvent(app, {
-      type: 'delivery_updated',
-      entityId: d.id,
-      siteId: d.site_id,
-      ts: new Date().toISOString(),
-    });
+  // Идемпотентность: повтор той же правки ничего не меняет — и карточки не дёргаются.
+  if (outcome.changed) {
+    for (const d of outcome.deliveries) {
+      publishEvent(app, {
+        type: 'delivery_updated',
+        entityId: d.id,
+        siteId: d.site_id,
+        ts: new Date().toISOString(),
+      });
+    }
   }
   return {
     documentVersion: outcome.version,

@@ -11,9 +11,10 @@
  *
  * Совпадение в середине названия расходом не считается: «Дверь … под покраску»,
  * «Керамзит … с доставкой», «Стрейч-плёнка для ручной упаковки» — материалы.
- * Словарь узкий намеренно и расширяется только по замеру на боевых строках:
- * упаковка, тара, «загрузка» по одному названию НЕ ловятся — только когда
- * продавец сам пометил строку услугой (тогда словарь лишь называет вид).
+ * Словарь узкий намеренно и расширяется только по замеру на боевых строках
+ * (v2 — замер 09.12.2026 по реестру ЭДО): тара («поддон», «тара возвратная») и
+ * «загрузка» по одному названию НЕ ловятся — только когда продавец сам пометил
+ * строку услугой (тогда словарь лишь называет вид).
  */
 import type {
   DocumentComposition,
@@ -23,7 +24,10 @@ import type {
 } from '@matcheck/contracts';
 
 /** Версия правила: растёт при любой правке словаря (замер, отчёты). */
-export const EXPENSE_RULE_VERSION = 1;
+export const EXPENSE_RULE_VERSION = 2;
+// v2 (09.12.2026, замер 29 148 строк реестра за 90 дней + решения владельца):
+// доставка — без «вывоз/утилизац…», плюс «порожний прогон», «простой транспорта»;
+// упаковка от поставщиков («Упаковка МЧ и ПВ…», «Поддон для рулонов…») — по названию.
 
 export type AutoExpense = { kind: ExpenseKind; source: Extract<ExpenseSource, 'xml' | 'rule'> };
 export type EffectiveExpense = { kind: ExpenseKind; source: ExpenseSource };
@@ -31,18 +35,32 @@ export type EffectiveExpense = { kind: ExpenseKind; source: ExpenseSource };
 /** ПрТовРаб: 2 — работа, 3 — услуга. 1 — имущество, 4 — права, 5 — иное. */
 const SERVICE_ITEM_KINDS: ReadonlySet<number> = new Set([2, 3]);
 
-type Pattern = { kind: ExpenseKind; re: RegExp; needsServicePrefix?: true };
+type Pattern = { kind: ExpenseKind; re: RegExp; needsServicePrefix?: true; unless?: RegExp };
+
+/** «Транспортные услуги по вывозу бетонного боя» — вывоз отходов, не доставка материалов. */
+const NOT_DELIVERY = /(вывоз|утилизац)/;
+/**
+ * «Поддон акриловый душевой», «поддон керамический», «поддон для кондиционера»
+ * (сливной) — сантехника и оборудование, не тара.
+ */
+const NOT_PACKAGING = /(акрил|душев|керам|ванн|санузл|кондиционер|конденсат|слив)/;
 
 /**
  * Строгий набор — ловит расход по одному названию (`source: 'rule'`).
- * Каждый корень проверен на боевых строках сканов (08.12.2026), спорные — нет.
+ * Каждый корень проверен на боевых строках сканов (08.12) и реестра ЭДО (09.12.2026).
  */
 const RULE_PATTERNS: readonly Pattern[] = [
   // Доставка
-  { kind: 'delivery', re: /^(авто)?доставк/ },
-  { kind: 'delivery', re: /^(авто|грузо)?перевозк/ },
+  { kind: 'delivery', re: /^(авто)?доставк/, unless: NOT_DELIVERY },
+  { kind: 'delivery', re: /^(авто|грузо)?перевозк/, unless: NOT_DELIVERY },
   // «Транспортная тележка» — материал: после «транспортн…» нужно слово-услуга.
-  { kind: 'delivery', re: /^(авто)?транспортн\S*\s+(услуг|затрат|расход|работ)/ },
+  {
+    kind: 'delivery',
+    re: /^(авто)?транспортн\S*\s+(услуг|затрат|расход|работ)/,
+    unless: NOT_DELIVERY,
+  },
+  { kind: 'delivery', re: /^порожн\S*\s+прогон/ },
+  { kind: 'delivery', re: /^простой\s+(авто)?(транспорт|машин|автомобил|а\/м)/ },
   { kind: 'delivery', re: /^транспортно[-\s]экспедиц/ },
   { kind: 'delivery', re: /^экспедирован/ },
   { kind: 'delivery', re: /^экспедиторск\S*\s+услуг/ },
@@ -68,6 +86,14 @@ const RULE_PATTERNS: readonly Pattern[] = [
   // Целым словом: \b в JS не работает для кириллицы.
   { kind: 'processing', re: /^гибк[аи](?=$|[\s,.;:()])/ },
   { kind: 'processing', re: /^распил(?=$|[\s,.;:()]|ка|ки|ке|ку|ов)/ },
+  // Упаковка и тара (решение владельца 09.12): упаковка отдельной строкой у
+  // поставщиков металла; поддон — только как тара («для…», «со стретч…», «деревянный»).
+  {
+    kind: 'packaging',
+    re: /^(упаковк|переупаковк|обрешетк|паллетирован|палетирован)/,
+    unless: NOT_PACKAGING,
+  },
+  { kind: 'packaging', re: /^поддон\S*\s+(для|со?\s+стре|деревянн)/, unless: NOT_PACKAGING },
 ];
 
 /**
@@ -76,8 +102,11 @@ const RULE_PATTERNS: readonly Pattern[] = [
  */
 const KIND_ONLY_PATTERNS: readonly Pattern[] = [
   { kind: 'loading', re: /^загрузк/ },
-  { kind: 'packaging', re: /^(упаковк|переупаковк|обрешетк|паллетирован|палетирован)/ },
-  { kind: 'packaging', re: /^(поддон|паллет|европоддон|тар[аыу]|возвратн\S*\s+тар)/ },
+  {
+    kind: 'packaging',
+    re: /^(поддон|паллет|европоддон|тар[аыу]|возвратн\S*\s+тар)/,
+    unless: NOT_PACKAGING,
+  },
 ];
 
 /**
@@ -115,6 +144,7 @@ function match(
 ): ExpenseKind | null {
   for (const p of patterns) {
     if (p.needsServicePrefix && !servicePrefix) continue;
+    if (p.unless?.test(text)) continue;
     if (p.re.test(text)) return p.kind;
   }
   return null;

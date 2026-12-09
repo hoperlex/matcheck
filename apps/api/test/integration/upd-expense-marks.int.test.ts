@@ -22,8 +22,18 @@ import * as schema from '../../src/db/schema.js';
 import type { Db } from '../../src/db/client.js';
 import type { AuthUser } from '../../src/plugins/auth.js';
 import type * as S3Signer from '../../src/domain/storage/s3.signer.js';
+import type * as Events from '../../src/routes/events.js';
 
 const s3 = vi.hoisted(() => ({ files: new Map<string, Buffer>() }));
+/** События обновления карточек: повтор той же правки их слать не должен. */
+const events = vi.hoisted(() => ({ published: [] as { entityId: string }[] }));
+
+vi.mock('../../src/routes/events.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof Events>()),
+  publishEvent: vi.fn((_app: unknown, event: { entityId: string }) => {
+    events.published.push(event);
+  }),
+}));
 
 vi.mock('../../src/domain/storage/s3.signer.js', async (importOriginal) => ({
   ...(await importOriginal<typeof S3Signer>()),
@@ -340,6 +350,61 @@ suite(
         { line_key: string }[]
       >`SELECT line_key FROM upd_line_expense_marks WHERE source_document_id = ${cardId}`;
       expect(marks.map((m) => m.line_key)).toEqual([changed.items[1]!.expense.key]);
+    });
+
+    it('идемпотентность: повтор той же правки и «всей УПД» ничего не меняет и событий не шлёт', async () => {
+      const v = (await getItems(deliveryA, matchA)).documentVersion!;
+      const markRows = () =>
+        sql<{ line_key: string; mark: string; set_at: string }[]>`
+        SELECT line_key, mark, set_at::text FROM upd_line_expense_marks
+         WHERE export_document_id = ${exportId} ORDER BY line_key`;
+
+      // Снять отсутствующую правку — не изменение.
+      events.published.length = 0;
+      expect(
+        (await putLine(deliveryA, matchA, 'p0', { documentVersion: v, mark: null })).statusCode,
+      ).toBe(200);
+      expect(events.published).toHaveLength(0);
+
+      // Первая правка — изменение: события обеим приёмкам документа.
+      const first = (
+        await putLine(deliveryA, matchA, 'p0', { documentVersion: v, mark: 'painting' })
+      ).json() as Written;
+      expect(events.published.map((e) => e.entityId).sort()).toEqual([deliveryA, deliveryB].sort());
+      const rows1 = await markRows();
+
+      // Та же правка ещё раз — ни строки, ни времени, ни событий.
+      events.published.length = 0;
+      const again = (
+        await putLine(deliveryA, matchA, 'p0', { documentVersion: v, mark: 'painting' })
+      ).json() as Written;
+      expect(again).toEqual(first);
+      expect(await markRows()).toEqual(rows1);
+      expect(events.published).toHaveLength(0);
+
+      // «Вся УПД — материалы» дважды: второй раз без изменений.
+      await putAll(deliveryA, matchA, { documentVersion: v, action: 'materials' });
+      const rows2 = await markRows();
+      expect(rows2).toHaveLength(3);
+      events.published.length = 0;
+      await putAll(deliveryA, matchA, { documentVersion: v, action: 'materials' });
+      expect(await markRows()).toEqual(rows2);
+      expect(events.published).toHaveLength(0);
+
+      // «Вся УПД — доп. услуги» дважды: второй раз без изменений.
+      await putAll(deliveryA, matchA, { documentVersion: v, action: 'expenses', kind: 'delivery' });
+      const rows3 = await markRows();
+      events.published.length = 0;
+      await putAll(deliveryA, matchA, { documentVersion: v, action: 'expenses', kind: 'delivery' });
+      expect(await markRows()).toEqual(rows3);
+      expect(events.published).toHaveLength(0);
+
+      // «Как автоматически» дважды: второй раз без изменений.
+      await putAll(deliveryA, matchA, { documentVersion: v, action: 'auto' });
+      events.published.length = 0;
+      await putAll(deliveryA, matchA, { documentVersion: v, action: 'auto' });
+      expect(await markRows()).toEqual([]);
+      expect(events.published).toHaveLength(0);
     });
 
     it('права как у ②: монитор правит, инспектор — 403', async () => {
