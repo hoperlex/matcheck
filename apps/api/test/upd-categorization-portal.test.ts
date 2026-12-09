@@ -85,6 +85,22 @@ describe('portalCategorization', () => {
     });
   });
 
+  it.each(['done', 'failed', 'skipped'] as const)(
+    '%s с устаревшей подписью строк (окно правки ручной УПД) — pending, время окончания не отдаётся',
+    (status) => {
+      expect(portalCategorization(row({ status, signatureStale: true }))).toEqual({
+        state: 'pending',
+        finishedAt: null,
+        directoryVersion: 'v1',
+      });
+      // Подпись равна — закрытый документ как был.
+      expect(portalCategorization(row({ status, signatureStale: false }))).toMatchObject({
+        state: status,
+        finishedAt: '2090-06-02T10:00:00.000Z',
+      });
+    },
+  );
+
   it('документ в работе без строки очереди — pending без времени и версии', () => {
     expect(portalCategorization(null)).toEqual({
       state: 'pending',

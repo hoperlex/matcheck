@@ -15,13 +15,15 @@ import type { Claimed } from './store.js';
  *  - `edo:` — УПД из реестра ЭДО: XML из S3 тем же разбором, что и портал (`readExportItems`,
  *    срок 15 с внутри); признак «услуга» — ПрТовРаб 2/3 (`isServiceItemKind`);
  *  - `src:` — ручная УПД (0165) и импортированная карточка Диадока: позиции из
- *    `source_document_items`. Признака «услуга» у них нет — строки идут в модель (решение В2).
+ *    `source_document_items`. Признак «услуга» — ПрТовРаб позиции (`item_kind`, 0170), если он
+ *    есть (ручная XML-УПД, карточка Диадока); у позиций без признака (скан, правка) строки идут в
+ *    модель (решение В2).
  *
  * Сбой документа — значение результата, а не исключение: исполнитель по нему решает, что
  * записать (отложить, закрыть без строк, повторить). Исключение — только ошибка БД.
  */
 
-/** Строка документа: то, что видит модель, и признак «услуга» (только у ЭДО). */
+/** Строка документа: то, что видит модель, и признак «услуга» (ПрТовРаб 2 / 3). */
 export type DocumentLine = { name: string; unit: string | null; service: boolean };
 
 export type DocumentLinesResult =
@@ -88,15 +90,25 @@ async function readSourceLines(db: Db, sourceDocumentId: string): Promise<Docume
   if (doc.status === 'queued' || doc.status === 'processing') return { kind: 'postpone' };
 
   // Строки и подпись — ОДНИМ запросом: общий снимок. Две отдельные выборки разошлись бы, если
-  // позиции правят между ними, и обход подписей поднял бы документ без причины.
-  const rows = asRows<{ name_raw: string; unit: string | null; signature: string | null }>(
+  // позиции правят между ними, и обход подписей поднял бы документ без причины. Класс статуса в
+  // подписи — по статусу, от которого зависит решение ниже (`doc.status`, первый запрос), а не по
+  // статусу из этого запроса: если распознавание закончилось между ними (parse_failed → parsed с
+  // новыми позициями), документ закроется skipped с подписью «не читается», а живая подпись уже
+  // «читается» — она устарела, и обход вернёт документ в течение минуты. Иначе подпись совпала бы
+  // с живой, и строки остались бы без категорий навсегда.
+  const rows = asRows<{
+    name_raw: string;
+    unit: string | null;
+    item_kind: number | null;
+    signature: string | null;
+  }>(
     await db.execute(sql`
       WITH items AS MATERIALIZED (
-        SELECT name_raw, unit, line_no, id
+        SELECT name_raw, unit, item_kind, line_no, id
           FROM source_document_items
          WHERE source_document_id = ${sourceDocumentId})
-      SELECT i.name_raw, i.unit,
-             (SELECT ${linesSignatureSql('x')} FROM items x) AS signature
+      SELECT i.name_raw, i.unit, i.item_kind,
+             (SELECT ${linesSignatureSql('x', sql`${doc.status}::text`)} FROM items x) AS signature
         FROM items i
        ORDER BY i.line_no, i.id`),
   );
@@ -114,7 +126,9 @@ async function readSourceLines(db: Db, sourceDocumentId: string): Promise<Docume
       name: r.name_raw,
       // Единица позиции карточки не бывает NULL, но пустая — это «нет единицы».
       unit: r.unit ? r.unit : null,
-      service: false,
+      // ПрТовРаб ручной XML-УПД и карточки Диадока (0170): 2 / 3 — услуга, как у строк реестра.
+      // NULL (распознанный скан, правка позиции) — не услуга. Ключ тот же, что у портала и ②.
+      service: isServiceItemKind(r.item_kind),
     })),
     linesSignature,
   };

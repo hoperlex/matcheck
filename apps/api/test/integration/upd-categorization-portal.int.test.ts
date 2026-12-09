@@ -26,6 +26,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
+import { sql as drSql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod';
 import postgres from 'postgres';
@@ -42,6 +43,7 @@ import {
 } from '../../src/domain/settings/app-settings.js';
 import { processClaimed, type ClassifyFn } from '../../src/domain/upd-categorization/runner.js';
 import { categorizationRowKey } from '../../src/domain/upd-categorization/row-key.js';
+import { currentLinesSignatureSql } from '../../src/domain/upd-categorization/signature.js';
 import type { Claimed } from '../../src/domain/upd-categorization/store.js';
 import { forbidLiveFetch } from '../helpers/sorting-fakes.js';
 
@@ -248,7 +250,18 @@ suite('категории строк УПД и «Повторить» (реал�
   async function queueRow(
     doc: { export?: string; source?: string },
     status: 'pending' | 'running' | 'done' | 'failed' | 'skipped',
-    o: { revision?: number; attempts?: number; finished?: boolean; directoryVersion?: string } = {},
+    o: {
+      revision?: number;
+      attempts?: number;
+      finished?: boolean;
+      directoryVersion?: string;
+      /**
+       * Подпись строк ручной УПД: `live` (по умолчанию) — равна текущей, как у документа, который
+       * исполнитель закрыл по этим позициям; `none` — не записана (NULL), закрытый документ тогда
+       * для обхода подписей «устарел».
+       */
+      signature?: 'live' | 'none';
+    } = {},
   ): Promise<string> {
     const id = randomUUID();
     const docKey = doc.export ? `edo:${doc.export}` : `src:${doc.source}`;
@@ -273,6 +286,12 @@ suite('категории строк УПД и «Повторить» (реал�
                 ${running ? sql`now() + interval '15 minutes'` : null},
                 ${finishedAt},
                 ${o.directoryVersion ?? `sha256:dir-${RUN}`})`;
+    if (doc.source && (o.signature ?? 'live') === 'live') {
+      await db.execute(drSql`
+        UPDATE upd_categorizations
+           SET lines_signature = ${currentLinesSignatureSql(drSql`upd_categorizations.source_document_id`)}
+         WHERE id = ${id}`);
+    }
     return id;
   }
 
@@ -826,6 +845,70 @@ suite('категории строк УПД и «Повторить» (реал�
         category: { code: CAT, name: 'КАТЕГОРИЯ ОДИН', confidence: 0.93 },
         subcategory: { code: SUB, name: 'ПОДКАТЕГОРИЯ ОДИН', confidence: 0.81 },
       });
+    });
+
+    it('окно правки ручной УПД: закрыта, подпись строк устарела — pending, новая строка pending, время окончания нет', async () => {
+      await setSince();
+      const doc = await srcDoc(NEW_AT, { items: [ARMATURA] });
+      const matchId = await link({ source: doc });
+      const id = await queueRow({ source: doc }, 'done', { revision: 1 });
+      await storedLine(id, keyOf(ARMATURA), {
+        status: 'classified',
+        category: CAT,
+        categoryConf: 0.9,
+      });
+      // Подпись равна — документ `done`, итог строки виден.
+      const before = await itemsOf(matchId);
+      expect(before.categorization).toMatchObject({ state: 'done' });
+      expect(before.items.map((i) => i.categoryStatus)).toEqual(['classified']);
+
+      // Позиции правят: подпись строк закрытого документа устарела, обход подписей вернёт его в
+      // очередь в течение минуты, а пока карточка (как и ②) говорит «определяются» и опрашивает.
+      await sql`INSERT INTO source_document_items (id, source_document_id, name_raw, qty, unit, line_no)
+                  VALUES (${randomUUID()}, ${doc}, ${BIRKA.name}, 1, ${BIRKA.unit}, 2)`;
+      const body = await itemsOf(matchId);
+      expect(body.categorization).toEqual({
+        state: 'pending',
+        finishedAt: null,
+        directoryVersion: `sha256:dir-${RUN}`,
+      });
+      expect(body.items.map((i) => [i.nameRaw, i.categoryStatus])).toEqual([
+        [ARMATURA.name, 'classified'],
+        [BIRKA.name, 'pending'],
+      ]);
+    });
+
+    it.each(['failed', 'skipped'] as const)(
+      'окно правки: закрытая как %s с устаревшей подписью — тоже pending; с равной — как есть',
+      async (status) => {
+        await setSince();
+        const doc = await srcDoc(NEW_AT, { items: [ARMATURA] });
+        const matchId = await link({ source: doc });
+        await queueRow({ source: doc }, status, { revision: 1 });
+        expect((await itemsOf(matchId)).categorization).toMatchObject({ state: status });
+        await sql`INSERT INTO source_document_items (id, source_document_id, name_raw, qty, unit, line_no)
+                  VALUES (${randomUUID()}, ${doc}, ${BIRKA.name}, 1, ${BIRKA.unit}, 2)`;
+        const body = await itemsOf(matchId);
+        expect(body.categorization).toMatchObject({ state: 'pending', finishedAt: null });
+        // failed: строка без итога при pending-документе — pending, а не failed.
+        expect(body.items.map((i) => i.categoryStatus)).toEqual(['pending', 'pending']);
+      },
+    );
+
+    it('подпись не записана (NULL) у закрытого документа — для обхода он устарел, портал говорит pending', async () => {
+      await setSince();
+      const doc = await srcDoc(NEW_AT, { items: [ARMATURA] });
+      const matchId = await link({ source: doc });
+      await queueRow({ source: doc }, 'done', { revision: 1, signature: 'none' });
+      expect((await itemsOf(matchId)).categorization).toMatchObject({ state: 'pending' });
+    });
+
+    it('документ реестра ЭДО подписью не затрагивается: done остаётся done', async () => {
+      await setSince();
+      const doc = await edoDoc(NEW_AT);
+      const matchId = await link({ export: doc });
+      await seedAllLines(await queueRow({ export: doc }, 'done', { revision: 1 }));
+      expect((await itemsOf(matchId)).categorization).toMatchObject({ state: 'done' });
     });
 
     it('импортированная карточка Диадока (src:, не ручная) — тот же путь; без строки очереди — pending', async () => {

@@ -64,12 +64,22 @@ export const AppSettingsSchema = z.object({
   sortingSubcategoryFloor: z.number().min(0).max(1),
   sortingSubcategoryThreshold: z.number().min(0).max(1),
   sortingConcurrency: z.number().int().min(1).max(SORTING_MAX_CONCURRENCY),
+  // Автокатегоризация строк УПД новых приёмок (план «Автокатегоризация УПД», раздел 3.4):
+  // включена ли функция и момент первого включения (ISO, UTC). Новые документы — полученные
+  // или загруженные не раньше этого момента; он ставится один раз и не сдвигается ни при
+  // выключении, ни при повторном включении. null — функцию ещё ни разу не включали.
+  autoUpdEnabled: z.boolean(),
+  autoUpdSince: z.string().nullable(),
 });
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 
 // Тело PUT — частичное: каждое поле обрабатывается независимо от остальных, кроме пар
 // сортировки «отсечка + порог» одного захода: есть в теле хоть одно поле пары — пара
 // проверяется по действующим значениям и записывается целиком.
-// `rdOrModelDefault` — только для чтения, в теле его нет.
-export const AppSettingsUpdateSchema = AppSettingsSchema.omit({ rdOrModelDefault: true }).partial();
+// `rdOrModelDefault` и `autoUpdSince` — только для чтения, в теле их нет (`autoUpdSince` ставит
+// сервер по своим часам при первом включении `autoUpdEnabled`; лишнее поле в теле схема отбрасывает).
+export const AppSettingsUpdateSchema = AppSettingsSchema.omit({
+  rdOrModelDefault: true,
+  autoUpdSince: true,
+}).partial();
 export type AppSettingsUpdate = z.infer<typeof AppSettingsUpdateSchema>;

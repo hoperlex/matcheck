@@ -40,7 +40,16 @@ const SORTING_KEYS = [
   'sorting.subcategory_threshold',
   'sorting.concurrency',
 ] as const;
-const KEYS = ['upd.parse_mode', 'external_service', 'rd.or_model', ...SORTING_KEYS] as const;
+/** Автокатегоризация УПД: ключи в KEYS — перед каждым тестом чистые (по умолчанию выключена, `since` нет). */
+const AUTO_UPD_KEYS = ['sorting.auto_upd_enabled', 'sorting.auto_upd_since'] as const;
+const KEYS = [
+  'upd.parse_mode',
+  'external_service',
+  'rd.or_model',
+  ...SORTING_KEYS,
+  ...AUTO_UPD_KEYS,
+] as const;
+const AUTO_UPD_DEFAULTS = { autoUpdEnabled: false, autoUpdSince: null };
 /** Сортировка строк по умолчанию (`SORTING_SETTINGS_DEFAULTS`). */
 const SORTING_DEFAULTS = {
   sortingEnabled: true,
@@ -132,6 +141,7 @@ suite('/admin/settings — внешний сервис и модель окна 
       rdOrModel: null,
       rdOrModelDefault: DEFAULT_MODEL,
       ...SORTING_DEFAULTS,
+      ...AUTO_UPD_DEFAULTS,
     });
   });
 
@@ -318,6 +328,7 @@ suite('/admin/settings — внешний сервис и модель окна 
         rdOrModel: 'vendor/model',
         rdOrModelDefault: DEFAULT_MODEL,
         ...SORTING_DEFAULTS,
+        ...AUTO_UPD_DEFAULTS,
       });
 
       expect((await row('rd.or_model'))?.updated_at.getTime()).toBe(model?.updated_at.getTime());

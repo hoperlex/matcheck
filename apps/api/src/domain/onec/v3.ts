@@ -23,7 +23,12 @@ import { isoUtc, readInSnapshot, uuidList, type Executor } from './export-loader
 import { edoXmlPath } from './export-payload.js';
 import { loadExportRows, type ExportRow } from './export-read.js';
 import { decodeCursor, encodeCursor, type QueuePage } from './queue.js';
-import { buildVerifiedBodies, forOnec, onecBody } from '../dispatcher/verified-body.js';
+import {
+  buildVerifiedBodies,
+  forOnec,
+  onecBody,
+  type VerifiedBody,
+} from '../dispatcher/verified-body.js';
 import { verificationStaleness } from '../dispatcher/stages.js';
 
 export const PAYLOAD_V3 = 3 as const;
@@ -184,7 +189,7 @@ type HeaderRow = {
   upd_present_at: string | null;
   verified_at: string | null;
   verified_by: string | null;
-  snapshot: OnecVerifiedBody | null;
+  snapshot: VerifiedBody | null;
   snapshot_hash: string | null;
 };
 
@@ -200,6 +205,26 @@ function exportStateV3(row: ExportRow | undefined, currentHash: string | null): 
   if (row.contentHash === 'deleted') return { state: 'deleted', ...base };
   const same = row.hashVersion === PAYLOAD_V3 && row.contentHash === currentHash;
   return { state: same ? 'exported' : 'changed', ...base };
+}
+
+/**
+ * Тело без категорий строк: до этапа Э4 (поля категорий в ответе 1С) 1С их не видит. Снимок ② и
+ * предпросмотр по базе несут `categorization` документа и `category` / `subcategory` /
+ * `categoryStatus` строк — здесь они убираются явно, а не полагаются на схему ответа (zod её
+ * молча обрезает). Хеш, который 1С подтверждает, категории уже включает — для 1С это непрозрачная
+ * строка. Остальное тело не меняется.
+ */
+export function withoutCategories(body: VerifiedBody): OnecVerifiedBody {
+  return {
+    ...body,
+    documents: body.documents.map(({ categorization: _categorization, ...doc }) => ({
+      ...doc,
+      lines: doc.lines.map(
+        ({ category: _category, subcategory: _subcategory, categoryStatus: _status, ...line }) =>
+          line,
+      ),
+    })),
+  };
 }
 
 /** Пути файлов УПД — при выдаче (в снимке их нет). */
@@ -303,7 +328,8 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
       const preview = previews.get(id)?.body;
       const raw = h.snapshot ?? (preview ? onecBody(preview) : undefined);
       if (!raw) continue;
-      const body = forOnec(raw);
+      // Категории строк до Э4 в 1С не уходят — ни из снимка, ни из предпросмотра.
+      const body = withoutCategories(forOnec(raw));
       const contentHash = h.snapshot ? h.snapshot_hash : null;
       items.push({
         ...withPaths(body, id),

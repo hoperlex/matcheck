@@ -6,6 +6,11 @@
  * снимается через подтверждение, но не при ②; ② недоступна, пока есть
  * причины, и называет их; ② уходит с отпечатком того, что видел диспетчер;
  * «изменено после проверки» видно и ② ставится заново; ② снимается.
+ *
+ * Пока в состоянии есть причина `categories_pending` (категории строк УПД определяются),
+ * состояние перечитывается раз в 5 с — у роли без SSE иначе причина не «снялась бы» сама;
+ * причина ушла или её не было — запросов по таймеру нет. Тексты причины и предупреждения
+ * `categories_failed` приходят с сервера и показываются как есть.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -182,5 +187,115 @@ describe('DispatcherCheckControl: два этапа', () => {
   it('неоформленная приёмка — ① неактивна', async () => {
     renderWithQuery(<DispatcherCheckControl {...props} statusCode="draft" />);
     expect(button(/① УПД есть/).disabled).toBe(true);
+  });
+});
+
+describe('DispatcherCheckControl: опрос, пока категории определяются', () => {
+  const pending: DispatcherState = {
+    ...ready,
+    blockers: [
+      {
+        code: 'categories_pending',
+        message: 'Категории строк УПД № 153 (вручную) ещё определяются — обычно до минуты',
+      },
+    ],
+  };
+
+  // Время идёт и само (`shouldAdvanceTime`), чтобы `waitFor` не зависал; интервал опроса
+  // двигаем вручную — тест не ждёт реальных секунд.
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const gets = () => api.get.mock.calls.length;
+
+  it('с причиной categories_pending состояние перечитывается раз в 5 с, а причина названа в подсказке', async () => {
+    api.state = pending;
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(gets()).toBe(1));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(gets()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_500);
+    await waitFor(() => expect(gets()).toBe(2));
+    await vi.advanceTimersByTimeAsync(5_000);
+    await waitFor(() => expect(gets()).toBe(3));
+    expect(api.get).toHaveBeenLastCalledWith(`/deliveries/${ID}/dispatcher`);
+    // ② закрыта, текст причины — как пришёл с сервера
+    expect(button(/② Проверено/).disabled).toBe(true);
+    fireEvent.mouseOver(button(/② Проверено/).parentElement!);
+    expect(await screen.findByText(/ещё определяются — обычно до минуты/)).toBeTruthy();
+  });
+
+  it('причина снялась в очередном ответе — опрос прекращается, ② становится доступной', async () => {
+    api.state = pending;
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(gets()).toBe(1));
+    expect(button(/② Проверено/).disabled).toBe(true);
+    // сервер закончил категоризацию: следующий опрос приносит состояние без причины
+    api.state = ready;
+    await vi.advanceTimersByTimeAsync(5_500);
+    await waitFor(() => expect(gets()).toBe(2));
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(false));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gets()).toBe(2);
+  });
+
+  it('другие причины и предупреждения опроса не включают', async () => {
+    api.state = {
+      ...ready,
+      blockers: [{ code: 'no_purpose', message: 'Укажите признак (УПД № 153 (вручную))' }],
+    };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(gets()).toBe(1));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gets()).toBe(1);
+  });
+
+  it('без причин состояние по таймеру не перечитывается', async () => {
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(false));
+    expect(gets()).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gets()).toBe(1);
+  });
+
+  it('ответ без списка причин (сбой, старый сервер) опроса не включает', async () => {
+    api.state = {} as DispatcherState;
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(gets()).toBe(1));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gets()).toBe(1);
+  });
+
+  it('без права контрола нет и опроса нет', async () => {
+    can.mockReturnValue(false);
+    api.state = pending;
+    renderWithQuery(<DispatcherCheckControl {...props} />);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gets()).toBe(0);
+  });
+
+  it('предупреждение categories_failed показано в подтверждении ② как пришло с сервера', async () => {
+    api.state = {
+      ...ready,
+      warnings: [
+        {
+          code: 'categories_failed',
+          message: 'УПД № 153 (вручную): категории не получены — строки уйдут в 1С без категорий',
+        },
+      ],
+    };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(false));
+    fireEvent.click(button(/② Проверено/));
+    expect(
+      await screen.findByText(/категории не получены — строки уйдут в 1С без категорий/),
+    ).toBeTruthy();
+    // сбой категорий — не причина: подтверждение доступно, опроса нет
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(gets()).toBe(1);
   });
 });

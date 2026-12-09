@@ -13,10 +13,18 @@
  * «Сохранить», в PUT только изменённые поля; пустая модель — по умолчанию; очищенное число не
  * сохраняется; отсечка выше порога того же захода не сохраняется; отказ сервера — его текст;
  * полей эмбеддингов и K нет; без права правки всё недоступно.
+ *
+ * «Автокатегоризация УПД приёмок»: переключатель сохраняется сразу и шлёт только
+ * `autoUpdEnabled` (в «Сохранить» не входит); первое включение (даты ещё нет) — через
+ * подтверждение, что дата фиксируется один раз и старые УПД не категоризируются; выключение —
+ * тоже через подтверждение (② приёмок с новыми УПД, поставленные за паузу, придётся поставить
+ * заново); повторное включение при уже запомненной дате — без подтверждения; подсказка зависит
+ * от даты и при выключенной функции предупреждает о ②; без права правки переключатель недоступен.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatDateTimeRu } from '../../shared/utils/formatRu';
 
 // Страница целиком и несколько правок полей подряд: под нагрузкой машины 5 с по умолчанию мало.
 vi.setConfig({ testTimeout: 30_000 });
@@ -64,6 +72,8 @@ const SETTINGS = {
   sortingSubcategoryFloor: 0.02,
   sortingSubcategoryThreshold: 0.6,
   sortingConcurrency: 2,
+  autoUpdEnabled: false,
+  autoUpdSince: null as string | null,
 };
 const MODEL_LABEL = 'Модель OpenRouter для окна RD';
 
@@ -241,7 +251,8 @@ describe('Сортировка строк (бета)', () => {
   const box = (name: string) => within(card()).getByRole('textbox', { name }) as HTMLInputElement;
   const num = (name: string) =>
     within(card()).getByRole('spinbutton', { name }) as HTMLInputElement;
-  const toggle = () => within(card()).getByRole('switch') as HTMLButtonElement;
+  const toggle = () =>
+    within(card()).getByRole('switch', { name: 'Сортировка строк включена' }) as HTMLButtonElement;
 
   async function sortingReady() {
     renderPage();
@@ -419,5 +430,184 @@ describe('Сортировка строк (бета)', () => {
       expect(num(name).disabled, name).toBe(true);
     }
     expect(save().disabled).toBe(true);
+  });
+});
+
+describe('Автокатегоризация УПД приёмок', () => {
+  const SINCE = '2026-12-09T11:30:00.000Z';
+  const HINT_NEW =
+    'При первом включении запомнится дата: категоризироваться будут только УПД, полученные после неё';
+  const hintSince = () =>
+    `Категоризируются УПД, полученные из ЭДО или загруженные с ${formatDateTimeRu(SINCE)}`;
+  const hintPaused = () =>
+    `Выключена: новые УПД ждут. После включения категоризируются УПД, полученные из ЭДО или загруженные с ${formatDateTimeRu(SINCE)}, — в том числе за время паузы. ②, поставленные за паузу на приёмки с новыми УПД, после включения придётся поставить заново.`;
+  const card = () => screen.getByText('Сортировка строк (бета)').closest<HTMLElement>('.ant-card')!;
+  const auto = () =>
+    within(card()).getByRole('switch', {
+      name: 'Автокатегоризация УПД приёмок',
+    }) as HTMLButtonElement;
+  const save = () => within(card()).getByRole('button', { name: 'Сохранить' }) as HTMLButtonElement;
+  const CONFIRM_TITLE = 'Включить автокатегоризацию УПД?';
+  const DISABLE_TITLE = 'Выключить автокатегоризацию?';
+  const DISABLE_TEXT =
+    'Новые УПД будут ждать. После включения ②, поставленные за паузу на приёмки с новыми УПД, придётся поставить заново.';
+
+  async function autoReady() {
+    renderPage();
+    await screen.findByText('Сортировка строк (бета)');
+    await waitFor(() => expect(auto()).toBeTruthy());
+  }
+
+  it('даты нет: переключатель выключен, подсказка про запоминание даты', async () => {
+    await autoReady();
+    expect(auto().getAttribute('aria-checked')).toBe('false');
+    expect(within(card()).getByText(HINT_NEW)).toBeTruthy();
+    expect(within(card()).queryByText(/^Категоризируются УПД/)).toBeNull();
+  });
+
+  it('дата есть: подсказка называет её; переключатель отражает состояние', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: true, autoUpdSince: SINCE });
+    await autoReady();
+    expect(auto().getAttribute('aria-checked')).toBe('true');
+    expect(within(card()).getByText(hintSince())).toBeTruthy();
+    expect(within(card()).queryByText(HINT_NEW)).toBeNull();
+  });
+
+  it('дата есть, функция выключена: подсказка говорит, что новые УПД ждут и обработаются после включения', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: false, autoUpdSince: SINCE });
+    await autoReady();
+    expect(auto().getAttribute('aria-checked')).toBe('false');
+    expect(within(card()).getByText(hintPaused())).toBeTruthy();
+    expect(within(card()).queryByText(hintSince())).toBeNull();
+    expect(within(card()).queryByText(HINT_NEW)).toBeNull();
+  });
+
+  it('первое включение: сначала подтверждение, запрос не уходит; «Отмена» — ничего не меняется', async () => {
+    await autoReady();
+    fireEvent.click(auto());
+    expect(await screen.findByText(CONFIRM_TITLE)).toBeTruthy();
+    expect(screen.getByText(/запоминается один раз и дальше не меняется/)).toBeTruthy();
+    expect(screen.getByText(/уже попавшие в портал, категоризироваться не будут/)).toBeTruthy();
+    expect(h.put).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+    // antd прячет закрытое окно классом, а не убирает из дерева
+    await waitFor(() =>
+      expect(
+        screen
+          .getByText(CONFIRM_TITLE)
+          .closest('.ant-popover')!
+          .classList.contains('ant-popover-hidden'),
+      ).toBe(true),
+    );
+    expect(h.put).not.toHaveBeenCalled();
+    expect(auto().getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('первое включение после подтверждения шлёт ровно { autoUpdEnabled: true }; ответ PUT — в кэш (дата в подсказке)', async () => {
+    h.put.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: true, autoUpdSince: SINCE });
+    await autoReady();
+    fireEvent.click(auto());
+    await screen.findByText(CONFIRM_TITLE);
+    fireEvent.click(screen.getByRole('button', { name: 'Включить' }));
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', { autoUpdEnabled: true });
+    expect(await within(card()).findByText(hintSince())).toBeTruthy();
+    expect(auto().getAttribute('aria-checked')).toBe('true');
+    expect(await screen.findByText('Автокатегоризация УПД включена')).toBeTruthy();
+  });
+
+  it('дата уже запомнена: повторное включение без подтверждения, тело — только autoUpdEnabled', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: false, autoUpdSince: SINCE });
+    h.put.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: true, autoUpdSince: SINCE });
+    await autoReady();
+    expect(within(card()).getByText(hintPaused())).toBeTruthy();
+    fireEvent.click(auto());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', { autoUpdEnabled: true });
+    expect(screen.queryByText(CONFIRM_TITLE)).toBeNull();
+    await waitFor(() => expect(auto().getAttribute('aria-checked')).toBe('true'));
+    // дата прежняя
+    expect(await within(card()).findByText(hintSince())).toBeTruthy();
+  });
+
+  it('выключение: сначала подтверждение с последствием для ②, запрос не уходит; «Отмена» — функция остаётся включённой', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: true, autoUpdSince: SINCE });
+    await autoReady();
+    fireEvent.click(auto());
+    expect(await screen.findByText(DISABLE_TITLE)).toBeTruthy();
+    expect(screen.getByText(DISABLE_TEXT)).toBeTruthy();
+    expect(screen.queryByText(CONFIRM_TITLE)).toBeNull();
+    expect(h.put).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Отмена' }));
+    await waitFor(() =>
+      expect(
+        screen
+          .getByText(DISABLE_TITLE)
+          .closest('.ant-popover')!
+          .classList.contains('ant-popover-hidden'),
+      ).toBe(true),
+    );
+    expect(h.put).not.toHaveBeenCalled();
+    expect(auto().getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('выключение после подтверждения: тело { autoUpdEnabled: false }, подсказка «выключена» с прежней датой и предупреждением о ②', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: true, autoUpdSince: SINCE });
+    h.put.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: false, autoUpdSince: SINCE });
+    await autoReady();
+    fireEvent.click(auto());
+    await screen.findByText(DISABLE_TITLE);
+    fireEvent.click(screen.getByRole('button', { name: 'Выключить' }));
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    expect(h.put).toHaveBeenCalledWith('/admin/settings', { autoUpdEnabled: false });
+    await waitFor(() => expect(auto().getAttribute('aria-checked')).toBe('false'));
+    expect(await within(card()).findByText(hintPaused())).toBeTruthy();
+    expect(await screen.findByText('Автокатегоризация УПД выключена')).toBeTruthy();
+  });
+
+  it('переключатель не входит в «Сохранить»: он не включает кнопку и не попадает в её тело', async () => {
+    h.get.mockResolvedValue({ ...SETTINGS, autoUpdEnabled: true, autoUpdSince: SINCE });
+    h.put.mockResolvedValueOnce({ ...SETTINGS, autoUpdEnabled: false, autoUpdSince: SINCE });
+    await autoReady();
+    fireEvent.click(auto());
+    await screen.findByText(DISABLE_TITLE);
+    fireEvent.click(screen.getByRole('button', { name: 'Выключить' }));
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(auto().getAttribute('aria-checked')).toBe('false'));
+    expect(save().disabled).toBe(true);
+    // правка поля и «Сохранить» — в теле только это поле
+    h.put.mockResolvedValueOnce({
+      ...SETTINGS,
+      autoUpdEnabled: false,
+      autoUpdSince: SINCE,
+      sortingConcurrency: 3,
+    });
+    fireEvent.change(within(card()).getByRole('spinbutton', { name: 'Параллельность' }), {
+      target: { value: '3' },
+    });
+    fireEvent.click(save());
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(2));
+    expect(h.put).toHaveBeenLastCalledWith('/admin/settings', { sortingConcurrency: 3 });
+  });
+
+  it('отказ сервера: его текст, переключатель остаётся как был', async () => {
+    h.put.mockRejectedValue(new Error('Нужна роль admin'));
+    await autoReady();
+    fireEvent.click(auto());
+    await screen.findByText(CONFIRM_TITLE);
+    fireEvent.click(screen.getByRole('button', { name: 'Включить' }));
+    expect(await screen.findByText('Нужна роль admin')).toBeTruthy();
+    await waitFor(() => expect(auto().disabled).toBe(false));
+    expect(auto().getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('без права правки переключатель недоступен: подтверждения и запроса нет', async () => {
+    h.canEdit = false;
+    await autoReady();
+    expect(auto().disabled).toBe(true);
+    fireEvent.click(auto());
+    expect(screen.queryByText(CONFIRM_TITLE)).toBeNull();
+    expect(screen.queryByText(DISABLE_TITLE)).toBeNull();
+    expect(h.put).not.toHaveBeenCalled();
   });
 });

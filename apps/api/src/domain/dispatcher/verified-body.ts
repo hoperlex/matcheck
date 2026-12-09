@@ -17,6 +17,12 @@
  * Названия из справочников в отпечаток не входят: переименование поставщика
  * не делает проверку устаревшей. Деньги и количества — строками, как в
  * документе; суммы УПД не пересчитываются, если документ их дал.
+ *
+ * Категории строк (автокатегоризация УПД, этап Э3) — только у документов «в
+ * работе» (`categorizationScopeSql`): состояние документа и ревизия, а у строк —
+ * коды и статус. У старых документов полей нет (`undefined`): `canonicalJson`
+ * их пропускает, поэтому хеш и отпечаток всего, что было до включения, прежние.
+ * Названия категорий — в снимке, но не в ядре.
  */
 import { createHash } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
@@ -34,6 +40,15 @@ import {
   type OnecVerifiedBody,
 } from '@matcheck/contracts';
 import { loadEnv } from '../../lib/env.js';
+import {
+  bodyDocumentState,
+  bodyLineCategories,
+  loadBodyCategories,
+  type BodyCategories,
+  type BodyCategoryRef,
+  type BodyLineStatus,
+} from '../upd-categorization/body-categories.js';
+import type { PortalCategorizationState } from '../upd-categorization/portal.js';
 import { loadDeliveryBundles, uuidList, type Executor } from '../onec/export-loader.js';
 import {
   buildTotals,
@@ -54,6 +69,33 @@ import { invoiceStatus, mergeInvoiceMeta, type InvoiceMeta } from '../edo/invoic
 /** Версия тела, которое хранит снимок проверки. */
 export const VERIFIED_BODY_VERSION = 3 as const;
 
+/**
+ * Состояние автокатегоризации документа в теле: `running` и «строки очереди ещё нет» — `pending`.
+ * Поле есть только у документа «в работе»; у старого — `undefined`.
+ */
+export type DocumentCategorization = { state: PortalCategorizationState; revision: number };
+
+/**
+ * Строка тела с категориями — ВНУТРЕННИЙ вид: контракт 1С (`OnecLine`) до этапа Э4 не меняется.
+ * Поля есть у строк документа «в работе»; названия берутся из справочника на момент ②.
+ */
+export type VerifiedLine = OnecLine & {
+  category?: BodyCategoryRef | null;
+  subcategory?: BodyCategoryRef | null;
+  categoryStatus?: BodyLineStatus;
+};
+
+export type VerifiedDocument = Omit<OnecUpdDocument, 'lines'> & {
+  categorization?: DocumentCategorization;
+  lines: VerifiedLine[];
+};
+
+/**
+ * Тело, которое строит диспетчер и хранит снимок ②: `OnecVerifiedBody` плюс категории. В 1С
+ * уходит без них (`withoutCategories`, domain/onec/v3.ts) — до этапа Э4.
+ */
+export type VerifiedBody = Omit<OnecVerifiedBody, 'documents'> & { documents: VerifiedDocument[] };
+
 /** Строка УПД перед сборкой строки 1С: всё строками, как в документе. */
 export type UpdRow = {
   lineNo: number;
@@ -71,6 +113,13 @@ export type UpdRow = {
   sum: string | null;
   /** ПрТовРаб: 1 — имущество, 2 — работа, 3 — услуга, 4 — права, 5 — иное. */
   itemKind: number | null;
+  /**
+   * ПрТовРаб для ключа категоризации, если он не совпадает с `itemKind` строки 1С: у строк
+   * ручной / импортированной УПД вид строки для 1С не берётся из базы (всегда «товар»), а
+   * исполнитель и портал ключуют их по `source_document_items.item_kind`. Нет поля — `itemKind`.
+   * В строку 1С и в хеш не попадает.
+   */
+  categoryItemKind?: number | null;
 };
 
 /** Состояние строк юридической УПД — для причин, по которым ② недоступна. */
@@ -88,8 +137,13 @@ export type VerifiedUpdInfo = {
 };
 
 export type VerifiedBodyResult = {
-  body: OnecVerifiedBody;
+  body: VerifiedBody;
   upds: VerifiedUpdInfo[];
+  /**
+   * Включена ли автокатегоризация (`sorting.auto_upd_enabled`): причина `categories_pending`
+   * действует только при включённой. Нет значения — выключена.
+   */
+  autoUpdEnabled?: boolean;
 };
 
 /** Чтение строк УПД реестра из хранилища (full); нет — строки не читаются (light). */
@@ -270,6 +324,8 @@ type SourceLine = {
   sum: string | null;
   vat_rate: string | null;
   vat_sum: string | null;
+  /** ПрТовРаб позиции (0170): только для ключа категоризации, в строку 1С не идёт. */
+  item_kind: number | null;
 };
 
 /** Признаки, с которыми УПД в 1С не уходит, — параметром SQL (text[]). */
@@ -363,7 +419,7 @@ export async function buildVerifiedBodies(
         ...(await db.execute(sql`
           select source_document_id::text as source_document_id, line_no, name_raw,
                  qty::text as qty, unit, price::text as price, sum::text as sum,
-                 vat_rate::text as vat_rate, vat_sum::text as vat_sum
+                 vat_rate::text as vat_rate, vat_sum::text as vat_sum, item_kind
             from source_document_items
            where source_document_id = any(${uuidList(srcList)})
            order by source_document_id, line_no, id`)),
@@ -376,9 +432,24 @@ export async function buildVerifiedBodies(
     linesBySource.set(row.source_document_id, list);
   }
   const owners = await lineOwners(db, [...exportIds], srcList);
+  // Категории строк: один набор запросов на все приёмки (без чтения строк XML реестра в лёгком режиме).
+  const categories = await loadBodyCategories(
+    db,
+    { exportIds: [...exportIds], sourceIds: srcList },
+    { exportLines: opts.readExport !== undefined },
+  );
 
   for (const [deliveryId, bundle] of bundles) {
-    out.set(deliveryId, await buildOne(bundle, { statusById, linesBySource, owners, readExport: opts.readExport }));
+    out.set(
+      deliveryId,
+      await buildOne(bundle, {
+        statusById,
+        linesBySource,
+        owners,
+        categories,
+        readExport: opts.readExport,
+      }),
+    );
   }
   return out;
 }
@@ -389,6 +460,7 @@ async function buildOne(
     statusById: Map<string, string>;
     linesBySource: Map<string, SourceLine[]>;
     owners: Map<string, { id: string; displayId: number }>;
+    categories: BodyCategories;
     readExport?: ReadExportLines;
   },
 ): Promise<VerifiedBodyResult> {
@@ -399,7 +471,7 @@ async function buildOne(
     bundle.contracts.filter((c) => c.sourceDocumentId !== null).map((c) => [c.sourceDocumentId!, c]),
   );
 
-  const documents: OnecUpdDocument[] = [];
+  const documents: VerifiedDocument[] = [];
   const upds: VerifiedUpdInfo[] = [];
   for (const edo of bundle.edo) {
     const file = bundle.edoFiles?.get(edo.matchId);
@@ -474,11 +546,36 @@ async function buildOne(
           vatSum: line.vat_sum,
           sum: line.sum,
           itemKind: null,
+          categoryItemKind: line.item_kind,
         }));
       }
     }
 
-    const lines = rows.map(buildUpdLine).sort((a, b) => a.lineNo - b.lineNo || a.name.localeCompare(b.name));
+    // Категории — у документа «в работе», который уходит в 1С. У УПД с признаком из
+    // ONEC_EXCLUDED_PURPOSES их нет: в снимок она не попадает, а итог её категоризации не должен
+    // делать ② устаревшей.
+    const categoryDoc = isOnecExcludedPurpose(purpose)
+      ? undefined
+      : ctx.categories.docs.get(ownerKey);
+    let categorization: DocumentCategorization | undefined;
+    let toLine = (row: UpdRow): VerifiedLine => buildUpdLine(row);
+    if (categoryDoc) {
+      categorization = bodyDocumentState(categoryDoc);
+      const { state } = categorization;
+      // Ключ строки — ровно как у исполнителя: наименование, единица и признак «услуга» (ПрТовРаб 2/3).
+      toLine = (row) => ({
+        ...buildUpdLine(row),
+        ...bodyLineCategories(
+          categoryDoc,
+          state,
+          { nameRaw: row.name, unit: row.unit, itemKind: row.categoryItemKind ?? row.itemKind },
+          ctx.categories.names,
+        ),
+      });
+    }
+    const lines = rows
+      .map(toLine)
+      .sort((a, b) => a.lineNo - b.lineNo || a.name.localeCompare(b.name));
     const invoice = buildInvoice(edo, xmlInvoice);
     documents.push({
       key,
@@ -503,6 +600,7 @@ async function buildOne(
       lines,
       totals: buildTotals(lines),
       invoice,
+      ...(categorization ? { categorization } : {}),
     });
     upds.push({
       key,
@@ -516,7 +614,7 @@ async function buildOne(
   }
   documents.sort((a, b) => a.key.localeCompare(b.key));
 
-  const body: OnecVerifiedBody = {
+  const body: VerifiedBody = {
     bodyVersion: VERIFIED_BODY_VERSION,
     id: header.id,
     displayId: header.displayId,
@@ -533,11 +631,11 @@ async function buildOne(
     documents,
     totals: bodyTotals(documents),
   };
-  return { body, upds };
+  return { body, upds, autoUpdEnabled: ctx.categories.enabled };
 }
 
 /** Итоги приёмки: строки документов, кроме ссылок на чужие строки (linesIn). */
-function bodyTotals(documents: readonly OnecUpdDocument[]) {
+function bodyTotals(documents: readonly VerifiedDocument[]) {
   return buildTotals(documents.flatMap((d) => (d.linesIn ? [] : d.lines)));
 }
 
@@ -547,7 +645,7 @@ function bodyTotals(documents: readonly OnecUpdDocument[]) {
  * его хеш — от этого тела; проверка диспетчера (причины, отпечаток) — по
  * полному: правка исключённой УПД тоже делает ② устаревшей.
  */
-export function onecBody(body: OnecVerifiedBody): OnecVerifiedBody {
+export function onecBody(body: VerifiedBody): VerifiedBody {
   const documents = body.documents.filter((d) => !isOnecExcludedPurpose(d.purpose));
   const kept = documents.length === body.documents.length ? body : { ...body, documents, totals: bodyTotals(documents) };
   return forOnec(kept);
@@ -566,7 +664,7 @@ function withoutMolName(r: OnecRecipient): OnecRecipient {
  *  - цена с НДС — по priceWithVatOf (в снимках до 07.12 — «цена × ставка»).
  * Повторный вызов ничего не меняет.
  */
-export function forOnec(body: OnecVerifiedBody): OnecVerifiedBody {
+export function forOnec(body: VerifiedBody): VerifiedBody {
   return {
     ...body,
     recipient: withoutMolName(body.recipient),
@@ -601,7 +699,7 @@ function invoiceCore(i: OnecInvoice) {
   };
 }
 
-function lineCore(l: OnecLine) {
+function lineCore(l: VerifiedLine) {
   return {
     lineNo: l.lineNo,
     name: l.name,
@@ -614,6 +712,11 @@ function lineCore(l: OnecLine) {
     sumExVat: l.sumExVat,
     sumWithVat: l.sumWithVat,
     itemKind: l.itemKind,
+    // Категории — только у строк документа «в работе»; у остальных `undefined` (canonicalJson
+    // пропускает), поэтому хеш прежний. Названия не входят: их задаёт справочник.
+    categoryCode: l.category === undefined ? undefined : (l.category?.code ?? null),
+    subcategoryCode: l.subcategory === undefined ? undefined : (l.subcategory?.code ?? null),
+    categoryStatus: l.categoryStatus,
   };
 }
 
@@ -622,7 +725,7 @@ function lineCore(l: OnecLine) {
  * справочников не входят. `withExportLines` — с строками XML реестра (хеш
  * снимка); без них — отпечаток (строки реестра заданы sha256 файла).
  */
-function core(body: OnecVerifiedBody, withExportLines: boolean) {
+function core(body: VerifiedBody, withExportLines: boolean) {
   return {
     v: body.bodyVersion,
     id: body.id,
@@ -654,17 +757,181 @@ function core(body: OnecVerifiedBody, withExportLines: boolean) {
       // Счёт-фактура — только в хеше снимка: у реестра шапка XML читается лишь
       // полной сборкой ②; в снимках до 09.12.2026 блока нет (undefined — хеш прежний).
       invoice: withExportLines && d.invoice ? invoiceCore(d.invoice) : undefined,
+      // Состояние и ревизия категоризации — только у документа «в работе». Строк реестра в
+      // отпечатке нет, поэтому его меняет именно ревизия: «Повторить» после сбоя — другой отпечаток.
+      categorization: d.categorization
+        ? { state: d.categorization.state, revision: d.categorization.revision }
+        : undefined,
       lines: withExportLines || !d.key.startsWith('edo:') ? d.lines.map(lineCore) : null,
     })),
   };
 }
+
+/**
+ * Классификация полей тела версии 3 — страховка от забытого поля (как CORE_PATHS / EXCLUDED_PATHS у
+ * версии 2). Каждый листовой путь тела (и ответа 1С версии 3) стоит ровно в одном списке: в ядре
+ * (`core()` — его меняют хеш снимка и отпечаток), в `V3_HASH_ONLY_PATHS` (только хеш снимка: у
+ * отпечатка этих полей нет) или в `V3_EXCLUDED_PATHS` с причиной. Тест
+ * `test/dispatcher-v3-classification.test.ts` не только сверяет списки с образцом тела, но и
+ * меняет каждое поле и проверяет, что `core()` ведёт себя так, как сказано здесь. Новое поле без
+ * решения роняет тест.
+ */
+export const V3_CORE_PATHS: readonly string[] = [
+  'bodyVersion',
+  'id',
+  'status',
+  'confirmedAt',
+  'arrivedAt',
+  'vehiclePlate',
+  'site.code',
+  'site.fotSiteId',
+  'purpose',
+  'supplier.inn',
+  'supplier.kpp',
+  'recipient.kind',
+  'recipient.inn',
+  'recipient.kpp',
+  'recipient.molId',
+  'contract.onecId',
+  'contract.number',
+  'contract.date',
+  'documents[].key',
+  'documents[].sectionDocumentId',
+  'documents[].operator',
+  'documents[].number',
+  'documents[].date',
+  'documents[].correctionNumber',
+  'documents[].supplier.inn',
+  'documents[].printedTotals.totalSum',
+  'documents[].printedTotals.vatSum',
+  'documents[].recipient.kind',
+  'documents[].recipient.inn',
+  'documents[].recipient.kpp',
+  'documents[].recipient.molId',
+  'documents[].purpose',
+  'documents[].contract.onecId',
+  'documents[].contract.number',
+  'documents[].contract.date',
+  'documents[].file.sha256',
+  'documents[].linesIn.id',
+  // Автокатегоризация (Э3): только у документа «в работе», у старого полей нет.
+  'documents[].categorization.state',
+  'documents[].categorization.revision',
+  'documents[].lines[].lineNo',
+  'documents[].lines[].name',
+  'documents[].lines[].unit',
+  'documents[].lines[].okei',
+  'documents[].lines[].qty',
+  'documents[].lines[].price',
+  'documents[].lines[].vatRate',
+  'documents[].lines[].vatSum',
+  'documents[].lines[].sumExVat',
+  'documents[].lines[].sumWithVat',
+  'documents[].lines[].itemKind',
+  'documents[].lines[].category.code',
+  'documents[].lines[].subcategory.code',
+  'documents[].lines[].categoryStatus',
+];
+
+const V3_INVOICE =
+  'счёт-фактура УПД (0171): шапка XML реестра читается только полной сборкой ② — в хеше снимка, в отпечатке нет';
+
+/**
+ * Поля тела вне отпечатка, но в хеше снимка: `core(body, true)` кладёт `documents[].invoice` только
+ * при полной сборке (`withExportLines`), `core(body, false)` — нет. Меняются только вместе с
+ * повторной ②, а не сами делают её устаревшей (в снимках до 09.12.2026 блока нет — хеш прежний).
+ */
+export const V3_HASH_ONLY_PATHS: Readonly<Record<string, string>> = {
+  'documents[].invoice.status': V3_INVOICE,
+  'documents[].invoice.function': V3_INVOICE,
+  'documents[].invoice.number': V3_INVOICE,
+  'documents[].invoice.date': V3_INVOICE,
+  'documents[].invoice.correction.number': V3_INVOICE,
+  'documents[].invoice.correction.date': V3_INVOICE,
+  'documents[].invoice.seller.inn': V3_INVOICE,
+  'documents[].invoice.seller.kpp': V3_INVOICE,
+  'documents[].invoice.totalSum': V3_INVOICE,
+  'documents[].invoice.vatSum': V3_INVOICE,
+};
+
+const V3_NAME = 'название из справочника: переименование не должно делать ② устаревшей';
+const V3_DERIVED = 'производное от полей ядра';
+const V3_LIVE = 'живое состояние выдачи, не содержимое приёмки';
+const V3_ALWAYS_NULL = 'в УПД для 1С всегда null (заполняет 1С), поэтому в ядре не нужно';
+
+/** Поля тела и ответа версии 3 вне ядра — с причиной. */
+export const V3_EXCLUDED_PATHS: Readonly<Record<string, string>> = {
+  displayId: 'номер приёмки, производное от её id (id в ядре)',
+  'site.name': V3_NAME,
+  purposeLabel: V3_DERIVED,
+  'supplier.name': V3_NAME,
+  'recipient.name': V3_NAME,
+  'contract.counterpartyOnecId': 'контрагент определяется договором (onecId договора уже в ядре)',
+  'contract.name': V3_NAME,
+  'documents[].matchId': 'id привязки меняется при перепривязке той же УПД',
+  'documents[].supplier.kpp':
+    'КПП поставщика УПД — копия invoice.seller.kpp (в хеше снимка); поставщика задаёт ИНН',
+  'documents[].invoice.isInvoice': V3_DERIVED,
+  'documents[].supplier.name': V3_NAME,
+  'documents[].recipient.name': V3_NAME,
+  'documents[].purposeLabel': V3_DERIVED,
+  'documents[].contract.counterpartyOnecId':
+    'контрагент определяется договором (onecId договора уже в ядре)',
+  'documents[].contract.name': V3_NAME,
+  'documents[].file.kind': 'определяется оператором и ключом документа (оба в ядре)',
+  'documents[].file.sizeBytes': 'размер файла определяется его sha256 (уже в ядре)',
+  'documents[].file.path': 'адрес файла, подставляется при выдаче',
+  'documents[].linesIn.displayId': 'номер приёмки-владельца, производное от её id (в ядре)',
+  'documents[].lines[].material': V3_ALWAYS_NULL,
+  'documents[].lines[].qtyPlanned': V3_DERIVED,
+  'documents[].lines[].qtyActual': 'факт приёмки в 1С не передаётся (всегда null)',
+  'documents[].lines[].priceWithVat': V3_DERIVED,
+  'documents[].lines[].vatRateKind': V3_DERIVED,
+  'documents[].lines[].inventoryNumber': V3_ALWAYS_NULL,
+  'documents[].lines[].serialNumber': V3_ALWAYS_NULL,
+  'documents[].lines[].warnings': V3_DERIVED,
+  'documents[].lines[].category.name': V3_NAME,
+  'documents[].lines[].subcategory.name': V3_NAME,
+  'documents[].totals.linesTotal': V3_DERIVED,
+  'documents[].totals.linesWithSum': V3_DERIVED,
+  'documents[].totals.linesWithVat': V3_DERIVED,
+  'documents[].totals.linesComplete': V3_DERIVED,
+  'documents[].totals.sumExVat': V3_DERIVED,
+  'documents[].totals.vatSum': V3_DERIVED,
+  'documents[].totals.sumWithVat': V3_DERIVED,
+  'documents[].totals.complete': V3_DERIVED,
+  'totals.linesTotal': V3_DERIVED,
+  'totals.linesWithSum': V3_DERIVED,
+  'totals.linesWithVat': V3_DERIVED,
+  'totals.linesComplete': V3_DERIVED,
+  'totals.sumExVat': V3_DERIVED,
+  'totals.vatSum': V3_DERIVED,
+  'totals.sumWithVat': V3_DERIVED,
+  'totals.complete': V3_DERIVED,
+  // Ответ 1С версии 3 сверх тела (readDeliveriesV3).
+  snapshotAt: 'момент чтения, меняется при каждом запросе',
+  'deletion.pendingSince': 'удаление ведёт очередь (причина deleted), а не хеш',
+  operation: V3_LIVE,
+  'dispatcher.updPresentAt': V3_LIVE,
+  'dispatcher.verifiedAt': V3_LIVE,
+  'dispatcher.verifiedBy': V3_LIVE,
+  'dispatcher.stale': V3_LIVE,
+  contentHash: V3_LIVE,
+  hashVersion: V3_LIVE,
+  'export.state': V3_LIVE,
+  'export.exportedAt': V3_LIVE,
+  'export.exportedHash': V3_LIVE,
+  'export.queueReason': V3_LIVE,
+  'export.lastError': V3_LIVE,
+  'export.lastErrorAt': V3_LIVE,
+};
 
 function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
 /** Отпечаток проверки: одинаков у снимка и у тела без строк реестра. */
-export function verificationFingerprint(body: OnecVerifiedBody): string {
+export function verificationFingerprint(body: VerifiedBody): string {
   return `f1:${sha256(canonicalJson(core(body, false)))}`;
 }
 
@@ -672,6 +939,6 @@ export function verificationFingerprint(body: OnecVerifiedBody): string {
  * Хеш снимка — то, что 1С подтверждает ack (contentHash версии 3). Формат —
  * как у версии 2: 64 hex (ack проверяет /^[0-9a-f]{64}$/), версия — внутри.
  */
-export function snapshotHash(body: OnecVerifiedBody): string {
+export function snapshotHash(body: VerifiedBody): string {
   return sha256(`matcheck-onec-v3\n${canonicalJson(core(body, true))}`);
 }

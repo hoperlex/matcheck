@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/types/*.d.ts",
+    "test/dispatcher-v3-classification.test.ts",
+    "test/helpers/verified-body-fixture.ts"
+  ]
+}

@@ -38,8 +38,12 @@ export async function getSetting<T>(
   return row.value as T;
 }
 
-export async function setSetting<T>(key: string, value: T): Promise<void> {
-  await db
+export async function setSetting<T>(
+  key: string,
+  value: T,
+  exec: Pick<typeof db, 'insert'> = db,
+): Promise<void> {
+  await exec
     .insert(settings)
     .values({ key, value: value as unknown })
     .onConflictDoUpdate({
@@ -274,11 +278,15 @@ export async function getAutoUpdSettings(
  * `now()` только если его ещё нет: вставка `ON CONFLICT DO NOTHING` атомарна, два
  * одновременных первых включения момент не сдвинут, повторное включение тоже. `since`
  * пишется раньше `enabled`: исполнитель, увидевший «включено», всегда видит и момент.
- * Выключение `since` не трогает. Маршрут PUT настроек подключит Э3.
+ * Выключение `since` не трогает. `exec` — чем писать и читать: по умолчанию боевое подключение;
+ * маршрут PUT настроек передаёт своё (`app.db`), как и тесты со своей базой.
  */
-export async function setAutoUpdEnabled(enabled: boolean): Promise<AutoUpdSettings> {
+export async function setAutoUpdEnabled(
+  enabled: boolean,
+  exec: Pick<typeof db, 'insert' | 'select'> = db,
+): Promise<AutoUpdSettings> {
   if (enabled) {
-    await db
+    await exec
       .insert(settings)
       .values({
         key: AUTO_UPD_SINCE_KEY,
@@ -286,6 +294,6 @@ export async function setAutoUpdEnabled(enabled: boolean): Promise<AutoUpdSettin
       })
       .onConflictDoNothing({ target: settings.key });
   }
-  await setSetting<boolean>(AUTO_UPD_ENABLED_KEY, enabled);
-  return getAutoUpdSettings();
+  await setSetting<boolean>(AUTO_UPD_ENABLED_KEY, enabled, exec);
+  return getAutoUpdSettings(exec);
 }

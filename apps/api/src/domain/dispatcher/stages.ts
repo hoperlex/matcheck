@@ -183,6 +183,19 @@ export function dispatcherBlockers(
       message: `Укажите получателя — подрядчика или МОЛ (${noRecipient.map(labelOf).join(', ')})`,
     });
   }
+  // Категории строк ещё определяются: причина действует, пока функция включена (выключенная
+  // категоризация документы не берёт — причина висела бы вечно). Только УПД, которые уходят в 1С.
+  // Снимается сама, когда документ закрылся: ② перечитывается по SSE `delivery_updated`, а у ролей
+  // без SSE (например `monitor`) веб опрашивает состояние ②, пока причина действует (этап S2).
+  if (result.autoUpdEnabled === true) {
+    for (const d of result.body.documents) {
+      if (isOnecExcludedPurpose(d.purpose) || d.categorization?.state !== 'pending') continue;
+      out.push({
+        code: 'categories_pending',
+        message: `Категории строк ${labelOf(d)} ещё определяются — обычно до минуты`,
+      });
+    }
+  }
   return out;
 }
 
@@ -243,6 +256,16 @@ export function dispatcherWarnings(
         message: `${label}: статус УПД не определён — есть ли счёт-фактура, проверьте по документу`,
       });
     }
+  }
+  // Сбой автокатегоризации не запрещает ②: строки уйдут в 1С без категорий (только УПД для 1С).
+  for (const d of result.body.documents) {
+    if (isOnecExcludedPurpose(d.purpose) || d.categorization?.state !== 'failed') continue;
+    const label =
+      result.upds.find((u) => u.key === d.key)?.label ?? `УПД № ${d.number ?? 'без номера'}`;
+    out.push({
+      code: 'categories_failed',
+      message: `${label}: категории не получены — строки уйдут в 1С без категорий`,
+    });
   }
   return out;
 }

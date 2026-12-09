@@ -125,6 +125,8 @@ export const DispatcherBlockerCodeSchema = z.enum([
   'no_purpose',
   // У УПД, которая уходит в 1С, нет получателя — ни подрядчика, ни МОЛ.
   'no_recipient',
+  // Автокатегоризация включена, и категории строк УПД ещё определяются (обычно до минуты).
+  'categories_pending',
 ]);
 export type DispatcherBlockerCode = z.infer<typeof DispatcherBlockerCodeSchema>;
 
@@ -139,6 +141,8 @@ export const DispatcherWarningCodeSchema = z.enum([
   'upd_not_invoice',
   // Статус УПД (1 — есть счёт-фактура, 2 — нет) не определён: ручная PDF/фото.
   'upd_invoice_unknown',
+  // Категории строк УПД не получены (сбой автокатегоризации): строки уйдут в 1С без категорий.
+  'categories_failed',
 ]);
 export type DispatcherWarningCode = z.infer<typeof DispatcherWarningCodeSchema>;
 

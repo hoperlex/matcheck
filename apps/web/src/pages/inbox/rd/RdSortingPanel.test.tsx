@@ -67,6 +67,8 @@ const SETTINGS: AppSettings = {
   sortingSubcategoryFloor: 0.02,
   sortingSubcategoryThreshold: 0.6,
   sortingConcurrency: 2,
+  autoUpdEnabled: false,
+  autoUpdSince: null,
 };
 
 /** Две позиции из ответа модели: наименование и единица, ключи — номер позиции в ответе. */

@@ -12,6 +12,7 @@ import {
 import { getAutoUpdSettings } from '../settings/app-settings.js';
 import { categorizationRowKey, isServiceItemKind } from './row-key.js';
 import { categorizationScopeSql } from './scope.js';
+import { signatureStaleSql } from './signature.js';
 
 /**
  * Категории строк УПД для портала: маршрут `GET /api/v1/deliveries/:id/edo-matches/:matchId/items`
@@ -83,6 +84,20 @@ export type StoredLine = {
 /** `running` для человека — то же, что `pending`: документ в работе. */
 export function portalState(status: UpdCategorizationStatus): PortalCategorizationState {
   return status === 'running' ? 'pending' : status;
+}
+
+/**
+ * Состояние документа для портала и тела ②: `portalState`, а закрытый документ `src:`, у которого
+ * подпись строк устарела (`signatureStaleSql` — тот же предикат, что у обхода подписей), — `pending`:
+ * строки правили или документ распознали заново, обход вернёт его в очередь в течение минуты.
+ * Карточка и ② в это окно одинаково говорят «определяются» (план, раздел 5.2).
+ */
+export function effectiveCategorizationState(
+  status: UpdCategorizationStatus,
+  signatureStale: boolean | undefined,
+): PortalCategorizationState {
+  const state = portalState(status);
+  return signatureStale === true && state !== 'pending' ? 'pending' : state;
 }
 
 /** Документ старый (не в работе): у строк ничего нет. */
@@ -179,6 +194,8 @@ export type CategorizationRow = {
   status: UpdCategorizationStatus;
   finishedAt: Date | null;
   directoryVersion: string | null;
+  /** Закрыт, но подпись строк устарела (`signatureStaleSql`); нет значения — не устарела. */
+  signatureStale?: boolean;
 };
 
 export type DocumentCategorization =
@@ -222,6 +239,7 @@ export async function readDocumentCategorization(
       status: updCategorizations.status,
       finishedAt: updCategorizations.finishedAt,
       directoryVersion: updCategorizations.directoryVersion,
+      signatureStale: sql<boolean>`${signatureStaleSql('upd_categorizations')}`,
     })
     .from(updCategorizations)
     .where(eq(updCategorizations.docKey, docKey))
@@ -230,7 +248,8 @@ export async function readDocumentCategorization(
 }
 
 /**
- * Состояние документа для ответа портала. Документ без строки очереди — `pending`.
+ * Состояние документа для ответа портала. Документ без строки очереди — `pending`; закрытая
+ * ручная УПД с устаревшей подписью строк (`effectiveCategorizationState`) — тоже.
  *
  * `finishedAt` — время ПОСЛЕДНЕГО окончания прогона и только для закрытого документа: пока
  * документ `pending` (в очереди, идёт прогон, после «Повторить»), он НЕ отдаётся — иначе
@@ -238,7 +257,7 @@ export async function readDocumentCategorization(
  */
 export function portalCategorization(row: CategorizationRow | null): PortalCategorization {
   if (!row) return { state: 'pending', finishedAt: null, directoryVersion: null };
-  const state = portalState(row.status);
+  const state = effectiveCategorizationState(row.status, row.signatureStale);
   return {
     state,
     finishedAt: state !== 'pending' && row.finishedAt ? row.finishedAt.toISOString() : null,

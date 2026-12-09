@@ -8,8 +8,10 @@ import {
   RD_OR_MODEL_PATTERN,
 } from '@matcheck/contracts';
 import type { AppSettings } from '@matcheck/contracts';
+import type { Db } from '../../db/client.js';
 import {
   RD_OR_DEFAULT_MODEL,
+  getAutoUpdSettings,
   getExternalService,
   getRdOrModelStored,
   getSortingSettings,
@@ -17,14 +19,17 @@ import {
   isSortingModelId,
   SORTING_THRESHOLD_PAIRS,
   type SortingSettings,
+  setAutoUpdEnabled,
   setExternalService,
   setRdOrModel,
   setSortingSettings,
   setUpdParseMode,
 } from '../../domain/settings/app-settings.js';
 
-async function readSettings(): Promise<AppSettings> {
+/** `db` — подключение приложения (`app.db`): настройки автокатегоризации читаются им же, как и пишутся. */
+async function readSettings(db: Db): Promise<AppSettings> {
   const sorting = await getSortingSettings();
+  const autoUpd = await getAutoUpdSettings(db);
   return {
     updParseMode: await getUpdParseMode(),
     externalService: await getExternalService(),
@@ -37,6 +42,8 @@ async function readSettings(): Promise<AppSettings> {
     sortingSubcategoryFloor: sorting.subcategoryFloor,
     sortingSubcategoryThreshold: sorting.subcategoryThreshold,
     sortingConcurrency: sorting.concurrency,
+    autoUpdEnabled: autoUpd.enabled,
+    autoUpdSince: autoUpd.since,
   };
 }
 
@@ -49,7 +56,7 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
       preHandler: [app.authenticate, app.authorize('admin', 'manager')],
       schema: { response: { 200: AppSettingsSchema } },
     },
-    async () => readSettings(),
+    async () => readSettings(app.db),
   );
 
   app.put(
@@ -156,7 +163,13 @@ export async function appSettingsRoutes(rawApp: FastifyInstance): Promise<void> 
         ...sortingPairs,
         concurrency: body.sortingConcurrency,
       });
-      return readSettings();
+      // Автокатегоризация УПД: первое включение ставит `since` по часам сервера БД, повторное
+      // включение и выключение его не двигают (`setAutoUpdEnabled`). `autoUpdSince` в теле схема
+      // не принимает — момент ставит только сервер.
+      if (body.autoUpdEnabled !== undefined) {
+        await setAutoUpdEnabled(body.autoUpdEnabled, app.db);
+      }
+      return readSettings(app.db);
     },
   );
 }

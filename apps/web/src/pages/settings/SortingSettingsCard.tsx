@@ -5,6 +5,7 @@ import {
   Form,
   Input,
   InputNumber,
+  Popconfirm,
   Space,
   Spin,
   Switch,
@@ -22,6 +23,7 @@ import {
 import { fmtShare } from '../../components/sorting/sortingLabels';
 import { api } from '../../services/api';
 import { APP_SETTINGS_KEY } from '../../services/sorting';
+import { formatDateTimeRu } from '../../shared/utils/formatRu';
 
 const D = SORTING_SETTINGS_DEFAULTS;
 
@@ -111,8 +113,12 @@ export function sortingSettingsPatch(
  * Блок «Сортировка строк (бета)» страницы «Настройки»: включение, модель решений OpenRouter,
  * отсечка и порог уверенности для каждого из двух заходов (категория, подкатегория),
  * параллельность. Значения в ответе GET — действующие (сохранённое или по умолчанию).
- * «Включена» сохраняется сразу, остальное — кнопкой «Сохранить», и в PUT уходят только
- * изменённые поля: соседние настройки страницы запрос не задевает. Отсечка выше порога того же
+ * «Включена» и «Автокатегоризация УПД приёмок» сохраняются сразу (каждая — своим запросом и
+ * только своим полем), остальное — кнопкой «Сохранить», и в PUT уходят только изменённые поля:
+ * соседние настройки страницы запрос не задевает. Первое включение автокатегоризации — через
+ * подтверждение: сервер запоминает дату один раз (`autoUpdSince`), и она больше не сдвигается.
+ * Выключение — тоже через подтверждение: ② приёмок с новыми УПД, поставленные за паузу, после
+ * включения придётся поставить заново (документы закроются с категориями — ② устареет). Отсечка выше порога того же
  * захода — ошибка у поля, «Сохранить» недоступна. Править — с правом edit на «Настройки» (как
  * остальное на странице); сервер пускает PUT только admin.
  */
@@ -135,6 +141,21 @@ export function SortingSettingsCard({
       qc.setQueryData(APP_SETTINGS_KEY, data);
       message.success(
         data.sortingEnabled ? 'Сортировка строк включена' : 'Сортировка строк выключена',
+      );
+    },
+    onError: (err: unknown) => {
+      message.error(err instanceof Error ? err.message : 'Не удалось сохранить');
+    },
+  });
+
+  // Автокатегоризация УПД — свой запрос и только своё поле, в «Сохранить» не входит.
+  const saveAutoUpd = useMutation({
+    mutationFn: (autoUpdEnabled: boolean) =>
+      api.put<AppSettings>('/admin/settings', { autoUpdEnabled }),
+    onSuccess: (data) => {
+      qc.setQueryData(APP_SETTINGS_KEY, data);
+      message.success(
+        data.autoUpdEnabled ? 'Автокатегоризация УПД включена' : 'Автокатегоризация УПД выключена',
       );
     },
     onError: (err: unknown) => {
@@ -175,6 +196,22 @@ export function SortingSettingsCard({
   const busy = save.isPending || !canEdit;
   const setField = (f: ModelField | NumberField, v: string | number | null) =>
     setDraft((d) => ({ ...d, [f]: v }));
+  // Первое включение: даты ещё нет и функция выключена. Дальше дата зафиксирована навсегда —
+  // повторное включение и выключение подтверждения не просят.
+  const autoUpdFirstEnable = !settings.autoUpdEnabled && settings.autoUpdSince === null;
+  // Подтверждение просят первое включение и любое выключение (последствие для ②, поставленных за
+  // паузу); повторное включение после паузы — сразу.
+  const autoUpdConfirm = autoUpdFirstEnable ? 'enable' : settings.autoUpdEnabled ? 'disable' : null;
+  // Подсказка по трём состояниям: даты нет; дата есть и функция работает; дата есть, функция
+  // выключена (новые УПД ждут и обработаются после включения — с учётом времени паузы).
+  const autoUpdSinceText =
+    settings.autoUpdSince === null ? '' : formatDateTimeRu(settings.autoUpdSince);
+  const autoUpdHint =
+    settings.autoUpdSince === null
+      ? 'При первом включении запомнится дата: категоризироваться будут только УПД, полученные после неё'
+      : settings.autoUpdEnabled
+        ? `Категоризируются УПД, полученные из ЭДО или загруженные с ${autoUpdSinceText}`
+        : `Выключена: новые УПД ждут. После включения категоризируются УПД, полученные из ЭДО или загруженные с ${autoUpdSinceText}, — в том числе за время паузы. ②, поставленные за паузу на приёмки с новыми УПД, после включения придётся поставить заново.`;
 
   return (
     <Card title="Сортировка строк (бета)" size="small">
@@ -195,6 +232,38 @@ export function SortingSettingsCard({
             disabled={saveEnabled.isPending || !canEdit}
             onChange={(checked) => saveEnabled.mutate(checked)}
           />
+        </Form.Item>
+        <Form.Item label="Автокатегоризация УПД приёмок" extra={autoUpdHint}>
+          <Popconfirm
+            disabled={autoUpdConfirm === null}
+            title={
+              autoUpdConfirm === 'disable'
+                ? 'Выключить автокатегоризацию?'
+                : 'Включить автокатегоризацию УПД?'
+            }
+            description={
+              <div style={{ maxWidth: 360 }}>
+                {autoUpdConfirm === 'disable'
+                  ? 'Новые УПД будут ждать. После включения ②, поставленные за паузу на приёмки с новыми УПД, придётся поставить заново.'
+                  : 'Дата включения запоминается один раз и дальше не меняется, даже если функцию выключить и включить снова. Категоризироваться будут только УПД, полученные из ЭДО или загруженные после этой даты; УПД, уже попавшие в портал, категоризироваться не будут.'}
+              </div>
+            }
+            okText={autoUpdConfirm === 'disable' ? 'Выключить' : 'Включить'}
+            cancelText="Отмена"
+            onConfirm={() => saveAutoUpd.mutate(autoUpdConfirm !== 'disable')}
+          >
+            <Switch
+              aria-label="Автокатегоризация УПД приёмок"
+              checked={settings.autoUpdEnabled}
+              loading={saveAutoUpd.isPending}
+              disabled={saveAutoUpd.isPending || !canEdit}
+              // Когда нужно подтверждение (первое включение, выключение), решает оно, а не сам
+              // переключатель.
+              onChange={(checked) => {
+                if (autoUpdConfirm === null) saveAutoUpd.mutate(checked);
+              }}
+            />
+          </Popconfirm>
         </Form.Item>
         <Form.Item
           label="Модель решений"

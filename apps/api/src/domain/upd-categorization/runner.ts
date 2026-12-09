@@ -7,7 +7,7 @@ import { runSorting } from '../sorting/service.js';
 import { chunkRows, prepareRows, resultsFromClassification } from './line-results.js';
 import { readDocumentLines } from './lines.js';
 import { notifyDocumentDeliveries } from './notify.js';
-import { linesSignatureSql } from './signature.js';
+import { signatureStaleSql } from './signature.js';
 import {
   claimNext,
   closeExpiredLeases,
@@ -380,10 +380,13 @@ export async function runCategorizationTick(args: {
  * Обход раз в минуту: документы `src:` (ручная УПД, карточка Диадока) в `done` / `failed` /
  * `skipped`, у которых набор строк с прошлого прогона изменился (правка, повторное
  * распознавание), возвращаются в очередь: `pending`, `attempts = 0`, `next_attempt_at = now()`,
- * код сбоя сброшен. Подпись — та же формула SQL, что при чтении строк (`signature.ts`); хранилище
+ * код сбоя сброшен. Предикат «закрыт, но подпись устарела» — `signatureStaleSql`, один на обход,
+ * тело ② и портал; подпись — та же формула SQL, что при чтении строк (`signature.ts`); хранилище
  * пишет её при ЛЮБОМ закрытии документа `src:`, поэтому закрытый после пяти сбоев документ
  * (`failed`) обходом не поднимается, пока строки не изменятся. `skipped` включён: ручная УПД,
- * закрытая как не распознанная, получит категории, когда её распознают заново. Возвращаются
+ * закрытая как не распознанная (`parse_failed` / `archived`), получит категории, когда её
+ * распознают заново: класс статуса источника входит в подпись, поэтому смена статуса при тех же
+ * позициях тоже делает подпись другой, а архивная УПД каждую минуту не возвращается. Возвращаются
  * только документы, которые ещё привязаны к приёмке: отвязанную карточку Диадока (в архив уходит
  * лишь ручная УПД) править можно, а отправлять её строки в модель некому; после повторной
  * привязки следующий обход её вернёт. Проверки привязки при захвате нет намеренно: документ,
@@ -403,15 +406,10 @@ export async function requeueChangedSourceDocs(db: Db): Promise<ClosedDocument[]
              next_attempt_at = now(),
              last_error_code = NULL,
              updated_at = now()
-       WHERE c.source_document_id IS NOT NULL
-         AND c.status IN ('done', 'failed', 'skipped')
+       WHERE ${signatureStaleSql('c')}
          AND EXISTS (
            SELECT 1 FROM delivery_edo_matches m
             WHERE m.source_document_id = c.source_document_id)
-         AND c.lines_signature IS DISTINCT FROM (
-           SELECT ${linesSignatureSql('i')}
-             FROM source_document_items i
-            WHERE i.source_document_id = c.source_document_id)
       RETURNING c.id, c.doc_key, c.export_document_id, c.source_document_id`)) as ArrayLike<{
       id: string;
       doc_key: string;

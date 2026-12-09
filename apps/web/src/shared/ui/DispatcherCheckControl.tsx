@@ -28,6 +28,10 @@ const time = (iso: string) => `${formatDateRu(iso)} ${new Date(iso).toTimeString
 
 export const dispatcherStateKey = (id: string) => ['deliveries', id, 'dispatcher'] as const;
 
+// Пока категории строк УПД определяются (причина `categories_pending`), состояние ② перечитывается
+// само: диспетчер без SSE (роль `monitor`) иначе не увидел бы, что причина снялась.
+const CATEGORIES_POLL_MS = 5_000;
+
 export function DispatcherCheckControl({
   id,
   statusCode,
@@ -52,6 +56,12 @@ export function DispatcherCheckControl({
     queryFn: () => api.get<DispatcherState>(`/deliveries/${id}/dispatcher`),
     enabled: canManage,
     retry: false,
+    // Интервал только пока в последнем ответе есть `categories_pending`; причина снялась
+    // (или ответа нет / он без списка причин) — опроса нет.
+    refetchInterval: (query) =>
+      query.state.data?.blockers?.some((b) => b.code === 'categories_pending')
+        ? CATEGORIES_POLL_MS
+        : false,
   });
 
   const refresh = () => {

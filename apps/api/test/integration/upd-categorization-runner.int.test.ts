@@ -75,7 +75,7 @@ import {
 } from '../../src/domain/settings/app-settings.js';
 import { UPD_PDF_MAX_XML_BYTES } from '../../src/domain/edo/upd-review-pdf.js';
 import { readDocumentLines } from '../../src/domain/upd-categorization/lines.js';
-import { linesSignatureSql } from '../../src/domain/upd-categorization/signature.js';
+import { currentLinesSignatureSql } from '../../src/domain/upd-categorization/signature.js';
 import {
   processClaimed,
   releaseHeldLeases,
@@ -303,7 +303,7 @@ suite('автокатегоризация УПД: исполнитель и ци
   async function srcDoc(
     createdAt: string,
     status = 'parsed',
-    items: { name: string; unit?: string }[] = [],
+    items: { name: string; unit?: string; kind?: number | null }[] = [],
   ): Promise<string> {
     const id = randomUUID();
     await sql`INSERT INTO source_documents
@@ -315,11 +315,15 @@ suite('автокатегоризация УПД: исполнитель и ци
   }
 
   let lineSeq = 0;
-  async function addItems(docId: string, items: { name: string; unit?: string }[]) {
+  /** `kind` — ПрТовРаб позиции (`item_kind`, 0170): у ручной XML-УПД и карточки Диадока; нет — NULL. */
+  async function addItems(
+    docId: string,
+    items: { name: string; unit?: string; kind?: number | null }[],
+  ) {
     for (const it of items) {
       lineSeq += 1;
-      await sql`INSERT INTO source_document_items (id, source_document_id, name_raw, qty, unit, line_no)
-                VALUES (${randomUUID()}, ${docId}, ${it.name}, 1, ${it.unit ?? 'шт'}, ${lineSeq})`;
+      await sql`INSERT INTO source_document_items (id, source_document_id, name_raw, qty, unit, line_no, item_kind)
+                VALUES (${randomUUID()}, ${docId}, ${it.name}, 1, ${it.unit ?? 'шт'}, ${lineSeq}, ${it.kind ?? null})`;
     }
   }
 
@@ -945,6 +949,137 @@ suite('автокатегоризация УПД: исполнитель и ци
       expect(await sweepCount()).toBe(0);
     });
 
+    it('ПрТовРаб позиции 2 / 3 — услуга: в модель не уходит, итог service под ключом с признаком; NULL — в модель', async () => {
+      const src = await srcDoc(AFTER_SINCE, 'parsed', [
+        { name: 'Монтаж перегородок', unit: 'усл', kind: 2 },
+        { name: 'Доставка', unit: 'усл', kind: 3 },
+        { name: 'Кирпич М150', unit: 'шт', kind: 1 },
+        { name: 'Цемент М500', unit: 'т', kind: null },
+      ]);
+      await link({ source: src });
+      const key = `src:${src}`;
+      await tick();
+
+      // В сортировщик ушли только строки без признака услуги.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.rows.map((r) => r.name).sort()).toEqual(['Кирпич М150', 'Цемент М500']);
+      const done = (await row(key))!;
+      expect(done).toMatchObject({ status: 'done', revision: 1 });
+      const lines = await lineRows(done.id);
+      const byKey = new Map(lines.map((l) => [l.row_key, l.status]));
+      // Услуги записаны под ключом «услуга» (его считают портал и ②), а не под ключом товара.
+      expect(byKey.get(keyOf('Монтаж перегородок', 'усл', true))).toBe('service');
+      expect(byKey.get(keyOf('Доставка', 'усл', true))).toBe('service');
+      expect(byKey.has(keyOf('Доставка', 'усл', false))).toBe(false);
+      expect(byKey.get(keyOf('Кирпич М150', 'шт'))).toBe('classified');
+      expect(byKey.get(keyOf('Цемент М500', 'т'))).toBe('classified');
+      expect(lines).toHaveLength(4);
+    });
+
+    it('смена только ПрТовРаб позиции — другая подпись: обход возвращает закрытый документ', async () => {
+      const src = await srcDoc(AFTER_SINCE, 'parsed', [
+        { name: 'Доставка', unit: 'усл', kind: null },
+      ]);
+      await link({ source: src });
+      const key = `src:${src}`;
+      await tick();
+      const before = (await row(key))!;
+      expect(before).toMatchObject({ status: 'done', revision: 1 });
+      expect(calls[0]!.rows.map((r) => r.name)).toEqual(['Доставка']);
+      expect(await sweepCount()).toBe(0);
+
+      // Позиции не добавляли и не переименовывали — поменялся только признак: теперь это услуга.
+      await sql`UPDATE source_document_items SET item_kind = 3 WHERE source_document_id = ${src}`;
+      expect(await sweepCount()).toBe(1);
+      expect((await row(key))!).toMatchObject({ status: 'pending', attempts: 0 });
+
+      calls = [];
+      await tick();
+      // Ключ с признаком «услуга» — новый: итог service без вызова модели, старый итог остаётся.
+      expect(calls).toHaveLength(0);
+      const after = (await row(key))!;
+      expect(after).toMatchObject({ status: 'done', revision: 2 });
+      expect(after.lines_signature).not.toBe(before.lines_signature);
+      const byKey = new Map((await lineRows(after.id)).map((l) => [l.row_key, l.status]));
+      expect(byKey.get(keyOf('Доставка', 'усл', true))).toBe('service');
+      expect(await sweepCount()).toBe(0);
+    });
+
+    it('parse_failed с позициями закрывается skipped с подписью; после распознавания с теми же позициями обход возвращает документ', async () => {
+      const src = await srcDoc(AFTER_SINCE, 'parse_failed', [{ name: 'Кирпич М150', unit: 'шт' }]);
+      await link({ source: src });
+      const key = `src:${src}`;
+      await tick();
+      const closed = (await row(key))!;
+      expect(closed).toMatchObject({ status: 'skipped', last_error_code: 'parse_failed' });
+      expect(closed.lines_signature).toMatch(/^[0-9a-f]{32}$/);
+      expect(fakeClassify).not.toHaveBeenCalled();
+      // Статус не менялся — документ в очередь каждую минуту не возвращается.
+      expect(await sweepCount()).toBe(0);
+      expect(await sweepCount()).toBe(0);
+
+      // Источник стал читаемым, позиции те же: набор строк прежний, но класс статуса другой.
+      await sql`UPDATE source_documents SET status = 'parsed' WHERE id = ${src}`;
+      expect(await sweepCount()).toBe(1);
+      expect((await row(key))!).toMatchObject({ status: 'pending', attempts: 0 });
+      await tick();
+      const done = (await row(key))!;
+      expect(done).toMatchObject({ status: 'done', revision: 1 });
+      expect(done.lines_signature).not.toBe(closed.lines_signature);
+      expect(calls[0]!.rows.map((r) => r.name)).toEqual(['Кирпич М150']);
+      expect((await lineRows(done.id)).map((l) => l.status)).toEqual(['classified']);
+      expect(await sweepCount()).toBe(0);
+    });
+
+    it('распознавание закончилось между решением и чтением строк: подпись по статусу решения устарела — обход вернёт документ', async () => {
+      const src = await srcDoc(AFTER_SINCE, 'parse_failed', [{ name: 'Кирпич М150', unit: 'шт' }]);
+      await link({ source: src });
+      // Подключение, у которого запрос строк и подписи идёт сразу после конца распознавания:
+      // статус (первый запрос) уже прочитан как parse_failed, а при чтении строк он parsed.
+      const racing = new Proxy(db, {
+        get(target, prop) {
+          if (prop === 'execute') {
+            return async (...args: Parameters<Db['execute']>) => {
+              await sql`UPDATE source_documents SET status = 'parsed' WHERE id = ${src}`;
+              return target.execute(...args);
+            };
+          }
+          const value = Reflect.get(target, prop) as unknown;
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }) as Db;
+      const read = await readDocumentLines(
+        racing,
+        { exportDocumentId: null, sourceDocumentId: src },
+        silentLog,
+      );
+      expect(read).toMatchObject({ kind: 'skipped', reason: 'parse_failed' });
+      const closedSignature = (read as { linesSignature: string | null }).linesSignature;
+      expect(closedSignature).toMatch(/^[0-9a-f]{32}$/);
+
+      // Живая подпись — по статусу parsed: подпись закрытия ей не равна.
+      const [live] = Array.from(
+        await db.execute<{ sig: string }>(
+          drSql`SELECT ${currentLinesSignatureSql(drSql`${src}::uuid`)} AS sig`,
+        ),
+      );
+      expect(closedSignature).not.toBe(live!.sig);
+      // Документ закрыт с такой подписью — предикат обхода его видит, обход возвращает.
+      await sql`INSERT INTO upd_categorizations (doc_key, source_document_id, status, lines_signature)
+                VALUES (${`src:${src}`}, ${src}, 'skipped', ${closedSignature})`;
+      expect(await sweepCount()).toBe(1);
+      expect((await row(`src:${src}`))!.status).toBe('pending');
+    });
+
+    it('смена статуса внутри читаемого класса (parsed ↔ needs_resolution) документ не возвращает', async () => {
+      const src = await srcDoc(AFTER_SINCE, 'parsed', [{ name: 'Песок', unit: 'м3' }]);
+      await link({ source: src });
+      await tick();
+      expect((await row(`src:${src}`))!.status).toBe('done');
+      await sql`UPDATE source_documents SET status = 'needs_resolution' WHERE id = ${src}`;
+      expect(await sweepCount()).toBe(0);
+    });
+
     it('закрытая как не распознанная (parse_failed) возвращается, когда появились строки', async () => {
       const src = await srcDoc(AFTER_SINCE, 'parse_failed');
       const delivery = await link({ source: src });
@@ -1043,7 +1178,7 @@ suite('автокатегоризация УПД: исполнитель и ци
       // Та же формула, посчитанная напрямую.
       const [direct] = Array.from(
         await db.execute<{ sig: string }>(
-          drSql`SELECT ${linesSignatureSql('i')} AS sig FROM source_document_items i WHERE i.source_document_id = ${a}`,
+          drSql`SELECT ${currentLinesSignatureSql(drSql`${a}::uuid`)} AS sig`,
         ),
       );
       expect(direct!.sig).toBe(ra.linesSignature);
