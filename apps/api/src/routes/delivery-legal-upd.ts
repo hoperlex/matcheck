@@ -33,6 +33,7 @@ import { sectionLinked } from '../domain/operations/edo-share.js';
 import { detectEdoFile } from '../domain/edo/edo-file-kind.js';
 import { decodeXmlBuffer } from '../domain/edo/upd-xml-decode.js';
 import { parseUpdXml, type UpdParsed } from '../domain/edo/upd.parser.js';
+import { invoiceMetaOf } from '../domain/edo/invoice-meta.js';
 import { validateUpdTotals } from '../domain/edo/upd-validation.js';
 import { deriveUpdParseOutcome } from '../domain/edo/upd-outcome.js';
 import { buildS3Key } from '../domain/storage/s3.path.js';
@@ -265,6 +266,8 @@ export function registerDeliveryLegalUpdRoutes(rawApp: FastifyInstance): void {
           kind: 'upd',
           direction: 'inbound',
           origin: parsed ? 'manual_xml' : 'manual_pdf',
+          // Реквизиты счёта-фактуры из XML (0171): функция, исправление, КПП продавца.
+          invoiceMeta: parsed ? invoiceMetaOf(parsed) : null,
           siteId: delivery.siteId,
           status: xml ? xml.outcome.status : 'queued',
           contentHash,

@@ -20,6 +20,7 @@ import { sourceDocumentItems } from '../../db/schema.js';
 import { getObject } from '../storage/s3.signer.js';
 import { decodeXmlBuffer } from './upd-xml-decode.js';
 import { assessUpdItems, parseUpdXml, type UpdParsed } from './upd.parser.js';
+import { invoiceMetaOf, type InvoiceMeta } from './invoice-meta.js';
 import { UPD_PDF_MAX_ITEMS, UPD_PDF_MAX_XML_BYTES } from './upd-review-pdf.js';
 
 /**
@@ -70,6 +71,11 @@ export type LinkedEdoItemsResult = {
   totals: LinkedEdoTotals | null;
   reasons: string[];
   items: LinkedEdoItem[];
+  /**
+   * Реквизиты счёта-фактуры из шапки XML (функция, исправление, ИНН/КПП
+   * продавца) — для блока `invoice` тела 1С v3. Нет — XML не разобран.
+   */
+  header?: InvoiceMeta;
 };
 
 const failed = (
@@ -83,6 +89,7 @@ export function fromParsed(parsed: UpdParsed): LinkedEdoItemsResult {
   return {
     state: reasons.length ? 'incomplete' : 'ready',
     totals: { totalSum: parsed.totalSum, totalExVat: parsed.totalExVat, vatSum: parsed.vatSum },
+    header: invoiceMetaOf(parsed),
     reasons,
     items: parsed.items.map((item, position) => ({
       position,

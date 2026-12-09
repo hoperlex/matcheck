@@ -29,6 +29,7 @@ import type { Torg12QtyTrace } from '../domain/edo/torg12-qty.js';
 import type { QtyScaleTrace } from '../domain/edo/qty-scale.js';
 import type { SupplierInnCheckTrace } from '../domain/sourceDocuments/supplier-inn-check.js';
 import type { DuplicateResolutionTrace } from '../domain/sourceDocuments/duplicate-keep.js';
+import type { InvoiceMeta } from '../domain/edo/invoice-meta.js';
 import type { PartyCanonical } from '../domain/directories/party-canonical.js';
 
 // ─── Enums ─────────────────────────────────────────────────────────────────
@@ -1564,6 +1565,9 @@ export const sourceDocuments = pgTable(
       (): AnyPgColumn => deliveries.id,
       { onDelete: 'set null' },
     ),
+    // Реквизиты счёта-фактуры из XML УПД (0171): функция (СЧФДОП/ДОП/СЧФ),
+    // исправление, ИНН/КПП продавца. Ручная XML-УПД и карточка Диадока; у сканов NULL.
+    invoiceMeta: jsonb('invoice_meta').$type<InvoiceMeta>(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },

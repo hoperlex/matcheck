@@ -135,6 +135,10 @@ export const DispatcherWarningCodeSchema = z.enum([
   'same_number',
   // УПД распознана с замечаниями (неполные строки, расхождение сумм).
   'upd_incomplete',
+  // УПД со статусом 2 (ДОП) — без счёта-фактуры: НДС к вычету без отдельного СФ не принять.
+  'upd_not_invoice',
+  // Статус УПД (1 — есть счёт-фактура, 2 — нет) не определён: ручная PDF/фото.
+  'upd_invoice_unknown',
 ]);
 export type DispatcherWarningCode = z.infer<typeof DispatcherWarningCodeSchema>;
 

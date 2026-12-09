@@ -42,6 +42,7 @@ import { findOrCreateCounterparty } from './counterparty.js';
 import { detectEdoFile } from './edo-file-kind.js';
 import { CONTENT_CATEGORY_LABELS, classifyUtdContent } from './document-kind.js';
 import { assessUpdParse, parseUpdXml } from './upd.parser.js';
+import { invoiceMetaOf } from './invoice-meta.js';
 import { decodeXmlBuffer } from './upd-xml-decode.js';
 import { loadEnv } from '../../lib/env.js';
 
@@ -289,6 +290,8 @@ export async function ingestEdoEntity(
         docDate: parsed.docDate ? new Date(parsed.docDate) : null,
         totalSum: parsed.totalSum?.toString() ?? null,
         vatSum: parsed.vatSum?.toString() ?? null,
+        // Реквизиты счёта-фактуры из XML (0171): функция, исправление, КПП продавца.
+        invoiceMeta: invoiceMetaOf(parsed),
         validation,
         contentHash: receipt.contentSha256,
         originalFilename: entity.fileName,

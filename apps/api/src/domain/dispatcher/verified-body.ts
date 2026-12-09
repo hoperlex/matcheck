@@ -26,6 +26,7 @@ import {
   ONEC_EXCLUDED_PURPOSES,
   type DeliveryPurpose,
   type OnecContract,
+  type OnecInvoice,
   type OnecLine,
   type OnecLineWarning,
   type OnecRecipient,
@@ -48,6 +49,7 @@ import { parseExportSince } from '../onec/queue.js';
 import { add, divRound, format, isZero, mul, parseDec, round, shift, sub, type Dec } from '../onec/money.js';
 import { vatMismatch, vatRateKind, type VatRateKind } from '../onec/vat.js';
 import type { LinkedEdoItemsResult } from '../edo/linked-edo-items.js';
+import { invoiceStatus, mergeInvoiceMeta, type InvoiceMeta } from '../edo/invoice-meta.js';
 
 /** Версия тела, которое хранит снимок проверки. */
 export const VERIFIED_BODY_VERSION = 3 as const;
@@ -214,6 +216,34 @@ export function rowsFromExport(result: LinkedEdoItemsResult): UpdRow[] {
     sum: decString(item.sum),
     itemKind: item.itemKind,
   }));
+}
+
+/**
+ * Реквизиты счёта-фактуры УПД для 1С (блок `invoice`, с 09.12.2026): статус по
+ * функции (СЧФДОП/СЧФ — 1, ДОП — 2, иначе null), исправление, ИНН/КПП продавца.
+ * Шапка XML реестра (полная сборка ②) важнее сохранённого в БД. КПП — только
+ * если ИНН продавца из XML совпал с поставщиком документа: иначе это КПП другого
+ * продавца (в XML их бывает несколько).
+ */
+export function buildInvoice(edo: RawEdo, header: InvoiceMeta | undefined): OnecInvoice {
+  const meta = mergeInvoiceMeta(header, edo.invoiceMeta ?? null);
+  const status = invoiceStatus(meta.function);
+  const digits = (v: string | null) => (v ? v.replace(/\D/g, '') : '');
+  const sameSeller =
+    !meta.sellerInn || !edo.supplierInn || digits(meta.sellerInn) === digits(edo.supplierInn);
+  return {
+    isInvoice: status === null ? null : status === 1,
+    status,
+    function: meta.function,
+    number: edo.number,
+    date: edo.date,
+    correction:
+      meta.correction ??
+      (edo.correctionNumber ? { number: edo.correctionNumber, date: null } : null),
+    seller: { inn: edo.supplierInn ?? meta.sellerInn, kpp: sameSeller ? meta.sellerKpp : null },
+    totalSum: edo.totalSum,
+    vatSum: edo.vatSum,
+  };
 }
 
 function purposeLabel(purpose: string | null): string | null {
@@ -405,6 +435,8 @@ async function buildOne(
 
     let state: UpdLinesState = 'ready';
     let rows: UpdRow[] = [];
+    // Реквизиты счёта-фактуры из шапки XML реестра (только полная сборка ②).
+    let xmlInvoice: InvoiceMeta | undefined;
     if (edo.exportDocumentId) {
       if (ctx.readExport && !linesIn) {
         const result = await ctx.readExport(edo);
@@ -413,7 +445,14 @@ async function buildOne(
         else {
           state = result.state === 'incomplete' ? 'incomplete' : 'ready';
           rows = rowsFromExport(result);
+          xmlInvoice = result.header;
         }
+      } else if (ctx.readExport && linesIn) {
+        // Общая УПД: строки уходят с другой приёмкой, но счёт-фактура — свойство
+        // документа, шапка нужна и здесь. Сбой чтения ② не блокирует: строк здесь
+        // нет, реквизиты тогда — из реестра (функция), без КПП и даты исправления.
+        const result = await ctx.readExport(edo);
+        xmlInvoice = result.header;
       } else if (!linesIn) {
         state = 'not_read';
       }
@@ -440,6 +479,7 @@ async function buildOne(
     }
 
     const lines = rows.map(buildUpdLine).sort((a, b) => a.lineNo - b.lineNo || a.name.localeCompare(b.name));
+    const invoice = buildInvoice(edo, xmlInvoice);
     documents.push({
       key,
       matchId: edo.matchId,
@@ -447,7 +487,7 @@ async function buildOne(
       number: edo.number,
       date: edo.date,
       correctionNumber: edo.correctionNumber,
-      supplier: { inn: edo.supplierInn, kpp: null, name: edo.supplierName },
+      supplier: { inn: edo.supplierInn, kpp: invoice.seller.kpp, name: edo.supplierName },
       printedTotals: { totalSum: edo.totalSum, vatSum: edo.vatSum },
       sectionDocumentId: section,
       recipient,
@@ -462,6 +502,7 @@ async function buildOne(
       linesIn,
       lines,
       totals: buildTotals(lines),
+      invoice,
     });
     upds.push({
       key,
@@ -547,6 +588,19 @@ function recipientCore(r: OnecRecipient) {
   return { kind: r.kind, inn: r.inn, kpp: r.kpp, molId: r.molId };
 }
 
+function invoiceCore(i: OnecInvoice) {
+  return {
+    status: i.status,
+    function: i.function,
+    number: i.number,
+    date: i.date,
+    correction: i.correction,
+    seller: i.seller,
+    totalSum: i.totalSum,
+    vatSum: i.vatSum,
+  };
+}
+
 function lineCore(l: OnecLine) {
   return {
     lineNo: l.lineNo,
@@ -597,6 +651,9 @@ function core(body: OnecVerifiedBody, withExportLines: boolean) {
       contract: contractCore(d.contract),
       fileSha256: d.file.sha256,
       linesIn: d.linesIn?.id ?? null,
+      // Счёт-фактура — только в хеше снимка: у реестра шапка XML читается лишь
+      // полной сборкой ②; в снимках до 09.12.2026 блока нет (undefined — хеш прежний).
+      invoice: withExportLines && d.invoice ? invoiceCore(d.invoice) : undefined,
       lines: withExportLines || !d.key.startsWith('edo:') ? d.lines.map(lineCore) : null,
     })),
   };

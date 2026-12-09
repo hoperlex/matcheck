@@ -398,6 +398,15 @@ suite('УПД вручную вместо ЭДО (реальный PostgreSQL)',
       { name_raw: 'Газобетонный блок D500', item_kind: 1 },
       { name_raw: 'Доставка', item_kind: 3 },
     ]);
+    // Реквизиты счёта-фактуры из XML (0171) — сохранены при загрузке.
+    const [meta] = await sql<{ invoice_meta: unknown }[]>`
+      SELECT invoice_meta FROM source_documents WHERE id = ${body.documentId}`;
+    expect(meta!.invoice_meta).toEqual({
+      function: 'СЧФДОП',
+      correction: null,
+      sellerInn: '7716965027',
+      sellerKpp: '771601001',
+    });
     const parsed = await items(body.matchId);
     expect(parsed.items.map((i) => [i.nameRaw, i.itemKind])).toEqual([
       ['Газобетонный блок D500', 1],

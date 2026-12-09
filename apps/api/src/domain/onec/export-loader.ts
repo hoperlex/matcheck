@@ -24,6 +24,7 @@ import type {
   RawLink,
   RawMol,
 } from './export-payload.js';
+import { mergeInvoiceMeta, type InvoiceMeta } from '../edo/invoice-meta.js';
 
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 export type Executor = Db | Tx;
@@ -350,6 +351,9 @@ export async function loadDeliveryBundles(
     contract_name: string | null;
     legal_upload: boolean;
     file_sha256: string | null;
+    export_function: string | null;
+    invoice_meta: InvoiceMeta | null;
+    receipt_function: string | null;
   }>(
     ex,
     sql`
@@ -365,6 +369,15 @@ export async function loadDeliveryBundles(
              COALESCE(x.document_number, isd.doc_number) as number,
              COALESCE(to_char(x.document_date, 'YYYY-MM-DD'), to_char(isd.doc_date, 'YYYY-MM-DD')) as date,
              x.correction_number,
+             -- Реквизиты счёта-фактуры без чтения XML (0171): функция УПД реестра,
+             -- сохранённые при загрузке/импорте, функция карточки Диадока.
+             x.document_function as export_function,
+             isd.invoice_meta,
+             (select r.document_function from edo_receipts r
+               where r.edo_account_id = isd.edo_account_id
+                 and r.message_id = isd.provider_message_id
+                 and r.entity_id = isd.provider_entity_id
+               limit 1) as receipt_function,
              COALESCE(NULLIF(BTRIM(x.supplier_inn), ''), NULLIF(BTRIM(isd.supplier_inn_raw), '')) as supplier_inn,
              -- Название — как в реестре ЭДО; у УПД без реестра — из справочника.
              COALESCE(NULLIF(BTRIM(x.supplier_name), ''), NULLIF(BTRIM(isdir.name), ''),
@@ -521,6 +534,10 @@ export async function loadDeliveryBundles(
       correctionNumber: e.correction_number,
       supplierInn: e.supplier_inn,
       supplierName: e.supplier_name,
+      invoiceMeta:
+        e.export_function || e.invoice_meta || e.receipt_function
+          ? mergeInvoiceMeta(e.invoice_meta, { function: e.export_function ?? e.receipt_function })
+          : null,
       totalSum: e.total_sum,
       vatSum: e.vat_sum,
       sha256: e.sha256,

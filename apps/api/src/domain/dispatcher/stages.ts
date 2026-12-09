@@ -225,6 +225,25 @@ export function dispatcherWarnings(
       out.push({ code: 'upd_incomplete', message: `${u.label}: распознана с замечаниями — проверьте строки` });
     }
   }
+  // Счёт-фактура в УПД (09.12.2026): статус 2 (ДОП) — без СФ; не определён — ручная
+  // PDF/фото. Только УПД, которые уходят в 1С и готовы (неготовые блокирует upd_not_ready).
+  for (const d of result.body.documents) {
+    if (isOnecExcludedPurpose(d.purpose) || !d.invoice) continue;
+    const upd = result.upds.find((u) => u.key === d.key);
+    if (upd && (upd.state === 'processing' || upd.state === 'failed')) continue;
+    const label = upd?.label ?? `УПД № ${d.number ?? 'без номера'}`;
+    if (d.invoice.status === 2) {
+      out.push({
+        code: 'upd_not_invoice',
+        message: `${label}: без счёта-фактуры (статус 2) — НДС к вычету не принять без отдельного счёта-фактуры`,
+      });
+    } else if (d.invoice.status === null) {
+      out.push({
+        code: 'upd_invoice_unknown',
+        message: `${label}: статус УПД не определён — есть ли счёт-фактура, проверьте по документу`,
+      });
+    }
+  }
   return out;
 }
 

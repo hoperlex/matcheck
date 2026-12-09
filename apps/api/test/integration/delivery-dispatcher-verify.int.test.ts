@@ -238,6 +238,21 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
       ['Доставка', '600.00', 'service'],
     ]);
     expect(JSON.stringify(snap)).not.toContain('"Воздуховод"');
+    // Счёт-фактура в самой УПД (09.12.2026): функция и КПП — из шапки XML.
+    const doc0 = (v.snapshot as { documents: { invoice?: unknown; supplier: { kpp: string | null } }[] })
+      .documents[0]!;
+    expect(doc0.invoice).toEqual({
+      isInvoice: true,
+      status: 1,
+      function: 'СЧФДОП',
+      number: `2894-${RUN}`,
+      date: '2031-11-26',
+      correction: null,
+      seller: { inn: '7743429410', kpp: '774301001' },
+      totalSum: '12600.00',
+      vatSum: '2100.00',
+    });
+    expect(doc0.supplier.kpp).toBe('774301001');
     const events = await sql`SELECT stage, action FROM delivery_dispatcher_events WHERE delivery_id = ${a} ORDER BY id`;
     expect(events.map((e) => `${e.stage}:${e.action}`)).toEqual(['upd_present:set', 'verified:set']);
   });
@@ -300,6 +315,11 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
     };
     expect(snap.documents[0]!.linesIn?.id).toBe(a);
     expect(snap.documents[0]!.lines).toEqual([]);
+    // Строки у другой приёмки, но счёт-фактура — свойство документа: блок есть.
+    expect((snap.documents[0] as { invoice?: { status: number; seller: { kpp: string } } }).invoice).toMatchObject({
+      status: 1,
+      seller: { kpp: '774301001' },
+    });
     // Первую приёмку удалили — строки теперь у второй: её ② устарела.
     await sql`UPDATE deliveries SET pending_deletion_at = now(), pending_deletion_by_user_id = ${managerId} WHERE id = ${a}`;
     expect((await state(b)).stage2).toMatchObject({ stale: true });
@@ -317,6 +337,30 @@ suite('этапы диспетчера: ① «УПД есть» → ② «Про
     expect(res.statusCode).toBe(503);
     expect(res.json()).toMatchObject({ error: 'storage_unavailable' });
     expect((await currentVerification()).id).toBe(before);
+  });
+
+  it('счёт-фактура: ДОП — «без счёта-фактуры», ручная PDF без статуса — «не определён» (предупреждения)', async () => {
+    const codes = async () => (await state()).warnings.map((w) => w.code);
+    await sql`UPDATE edo_export_documents SET document_function = 'ДОП' WHERE id = ${exportId}`;
+    expect(await codes()).toContain('upd_not_invoice');
+    await sql`UPDATE edo_export_documents SET document_function = 'СЧФДОП' WHERE id = ${exportId}`;
+    expect(await codes()).not.toContain('upd_not_invoice');
+    expect(await codes()).not.toContain('upd_invoice_unknown');
+
+    const pdfId = randomUUID();
+    await sql`INSERT INTO source_documents (id, kind, direction, status, origin, site_id, legal_upload_delivery_id, doc_number)
+              VALUES (${pdfId}, 'upd', 'inbound', 'parsed', 'manual_pdf', ${siteId}, ${a}, ${`PDF-${RUN}`})`;
+    await sql`INSERT INTO delivery_edo_matches (delivery_id, source_document_id) VALUES (${a}, ${pdfId})`;
+    try {
+      expect(await codes()).toContain('upd_invoice_unknown');
+      // Статус известен (сохранён при загрузке XML или распознан) — предупреждения нет.
+      const meta = JSON.stringify({ function: 'СЧФДОП', correction: null, sellerInn: null, sellerKpp: null });
+      await sql`UPDATE source_documents SET invoice_meta = ${meta}::jsonb WHERE id = ${pdfId}`;
+      expect(await codes()).not.toContain('upd_invoice_unknown');
+    } finally {
+      await sql`DELETE FROM delivery_edo_matches WHERE source_document_id = ${pdfId}`;
+      await sql`DELETE FROM source_documents WHERE id = ${pdfId}`;
+    }
   });
 
   it('ручная УПД ещё распознаётся — upd_not_ready; признака нет — no_purpose', async () => {

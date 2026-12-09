@@ -223,6 +223,27 @@ export type OnecDelivery = z.infer<typeof OnecDeliverySchema>;
  * Строки — из юридической УПД приёмки: УПД из ЭДО (Диадок/СБИС) или УПД,
  * загруженной вручную вместо ЭДО. Факт со сканов из «Документов» не уходит.
  */
+/**
+ * Реквизиты счёта-фактуры в самой УПД (тело v3, с 09.12.2026). УПД со статусом 1
+ * (функция СЧФДОП) — счёт-фактура и передаточный документ; статус 2 (ДОП) —
+ * только передаточный, счёта-фактуры нет; СЧФ — только счёт-фактура.
+ * `isInvoice`/`status` null — не определён (ручная PDF/фото без распознанного
+ * статуса). Нет блока — снимок ② до 09.12.2026.
+ */
+export const OnecInvoiceSchema = z.object({
+  isInvoice: z.boolean().nullable(),
+  status: z.union([z.literal(1), z.literal(2)]).nullable(),
+  /** `@Функция` УПД как в XML: СЧФДОП | ДОП | СЧФ. */
+  function: z.string().nullable(),
+  number: z.string().nullable(),
+  date: z.string().nullable(),
+  correction: z.object({ number: z.string().nullable(), date: z.string().nullable() }).nullable(),
+  seller: z.object({ inn: z.string().nullable(), kpp: z.string().nullable() }),
+  totalSum: MoneyString.nullable(),
+  vatSum: MoneyString.nullable(),
+});
+export type OnecInvoice = z.infer<typeof OnecInvoiceSchema>;
+
 export const OnecUpdDocumentSchema = z.object({
   /** Ключ документа 1С: edo:<строка реестра> | edo-import:<карточка> | manual:<документ>. */
   key: z.string(),
@@ -255,6 +276,8 @@ export const OnecUpdDocumentSchema = z.object({
   linesIn: z.object({ id: z.string(), displayId: z.number().int() }).nullable(),
   lines: z.array(OnecLineSchema),
   totals: OnecTotalsSchema,
+  /** Реквизиты счёта-фактуры (см. OnecInvoiceSchema); в снимках до 09.12.2026 нет. */
+  invoice: OnecInvoiceSchema.optional(),
 });
 export type OnecUpdDocument = z.infer<typeof OnecUpdDocumentSchema>;
 

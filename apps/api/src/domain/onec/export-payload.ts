@@ -24,6 +24,7 @@ import {
 } from '@matcheck/contracts';
 import { add, format, mul, parseDec, round, shift, type Dec } from './money.js';
 import { vatMismatch, vatRateKind } from './vat.js';
+import type { InvoiceMeta } from '../edo/invoice-meta.js';
 
 export type RawCounterparty = { id: string; inn: string | null; kpp: string | null; name: string };
 export type RawMol = { id: string; name: string };
@@ -100,6 +101,11 @@ export type RawEdo = Omit<OnecEdo, 'xmlPath'> &
     contract: OnecContract | null;
     /** Название поставщика (реестр ЭДО, иначе справочник). Только тело версии 3. */
     supplierName: string | null;
+    /**
+     * Реквизиты счёта-фактуры, известные без чтения XML реестра: функция из реестра,
+     * `source_documents.invoice_meta`, функция карточки из `edo_receipts`. Только тело версии 3.
+     */
+    invoiceMeta: InvoiceMeta | null;
   };
 
 export type RawBundle = {
@@ -335,6 +341,8 @@ export function buildDeliveryBody(bundle: RawBundle, snapshotAt: string): OnecDe
       // В теле версии 2 названия поставщика у edo[] нет: поле не должно попасть
       // в ответ и в хеш (иначе все v2 стали бы changed).
       supplierName: _supplierName,
+      // Реквизиты счёта-фактуры — только тело версии 3 (так же: ни в ответ, ни в хеш v2).
+      invoiceMeta: _invoiceMeta,
       ...rest
     } = raw;
     const edo: OnecEdo = {
