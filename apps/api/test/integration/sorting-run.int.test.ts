@@ -8,8 +8,8 @@
  * `fetch` — подставной OpenRouter по адресу `https://openrouter.test/…`; любой другой адрес
  * бросает, и набор это проверяет.
  *
- * Держим: права (admin и manager; остальные — 403; `debug` только admin); выключено — 409, флаг
- * не действует; строки документа по номеру строки, `sdi:<id>`; позиции последней попытки RD,
+ * Держим: права (только admin, решение владельца В4 08.12.2026; manager и остальные — 403;
+ * `classify=1` у manager блока не даёт, окно RD manager открыто); выключено — 409, флаг не действует; строки документа по номеру строки, `sdi:<id>`; позиции последней попытки RD,
  * `rd:<попытка>:<номер>`; без флага ответ байт в байт тот же, что у роли без права с флагом, и
  * без единого вызова; нет ключа — 200 с блоком `error` и без вызовов; журнал — учёт вызова без
  * наименований.
@@ -223,7 +223,7 @@ suite(
     });
 
     beforeEach(async () => {
-      currentUser = as('manager');
+      currentUser = as('admin');
       creds.ok = true;
       calls = [];
       logLines = [];
@@ -362,8 +362,8 @@ suite(
         expect(calls).toHaveLength(0);
       });
 
-      it.each(['inspector_kpp', 'monitor', 'observer', 'contractor'] as const)(
-        '%s — 403, без вызовов',
+      it.each(['manager', 'inspector_kpp', 'monitor', 'observer', 'contractor'] as const)(
+        '%s — 403, без вызовов (маршрут только для admin)',
         async (role) => {
           currentUser = as(role);
           const res = await run({ target: { kind: 'source_document', id: docId } });
@@ -372,7 +372,7 @@ suite(
         },
       );
 
-      it('debug=1: admin получает сырые вызовы без ключа; manager — нет, даже с флагом', async () => {
+      it('debug=1: admin получает сырые вызовы без ключа; manager не получает ничего — 403 и с флагом', async () => {
         currentUser = as('admin');
         const admin = await run({ target: { kind: 'source_document', id: docId } }, '?debug=1');
         const c = admin.json().classification as Classification;
@@ -383,10 +383,12 @@ suite(
         expect(Object.keys(c.debug!)).toEqual(['calls']);
         expect(admin.body).not.toContain(KEY);
 
+        calls = [];
         currentUser = as('manager');
         const manager = await run({ target: { kind: 'source_document', id: docId } }, '?debug=1');
-        expect(manager.statusCode).toBe(200);
-        expect(manager.json().classification).not.toHaveProperty('debug');
+        expect(manager.statusCode).toBe(403);
+        expect(manager.json()).not.toHaveProperty('classification');
+        expect(calls).toHaveLength(0);
       });
 
       it('выключено в настройках — 409 sorting_disabled, без вызовов', async () => {
@@ -532,6 +534,13 @@ suite(
         expect(stable(flagged.body)).toBe(stable(monitorPlain.body));
         expect(stable(monitorPlain.body)).toBe(stable(plain.body));
 
+        // manager — тоже «роль без права»: с флагами ответ тот же, вызовов нет.
+        currentUser = as('manager');
+        const managerFlagged = await doc('?classify=1&debug=1');
+        expect(managerFlagged.statusCode).toBe(200);
+        expect(stable(managerFlagged.body)).toBe(stable(plain.body));
+        expect(calls).toHaveLength(0);
+
         currentUser = as('admin');
         expect(stable((await doc('?classify=0')).body)).toBe(stable(plain.body));
         // Прочие параметры строки запроса, как и раньше, не отклоняются.
@@ -539,7 +548,7 @@ suite(
       });
 
       it('выключено — флаг не действует: ответ тот же, вызовов нет', async () => {
-        currentUser = as('manager');
+        currentUser = as('admin');
         const plain = await doc();
         await putSetting('sorting.enabled', false);
         const flagged = await doc('?classify=1');
@@ -547,17 +556,20 @@ suite(
         expect(calls).toHaveLength(0);
       });
 
-      it('manager с classify=1 — блок к ответу, debug не приходит; admin с debug=1 — приходит', async () => {
+      it('manager с classify=1 — блока нет, ответ как без флага, вызовов нет; admin с debug=1 — блок и debug', async () => {
         currentUser = as('manager');
+        const plain = await doc();
         const res = await doc('?classify=1&debug=1');
         expect(res.statusCode).toBe(200);
         const body = res.json();
         expect(body.items).toHaveLength(3);
-        expect(body.classification.summary.total).toBe(3);
-        expect(body.classification).not.toHaveProperty('debug');
+        expect(body).not.toHaveProperty('classification');
+        expect(stable(res.body)).toBe(stable(plain.body));
+        expect(calls).toHaveLength(0);
 
         currentUser = as('admin');
         const admin = await doc('?classify=1&debug=1');
+        expect(admin.json().classification.summary.total).toBe(3);
         expect(admin.json().classification.debug.calls.length).toBeGreaterThan(0);
       });
 
@@ -583,10 +595,17 @@ suite(
         ]);
       });
 
-      it('окно RD открыто manager; inspector_kpp — 403', async () => {
+      it('окно RD открыто manager, но блока classification у него нет даже с classify=1; inspector_kpp — 403', async () => {
         const url = `/api/v1/admin/rd/runs/${runId}/result`;
         currentUser = as('manager');
-        expect((await app.inject({ method: 'GET', url })).statusCode).toBe(200);
+        const plain = await app.inject({ method: 'GET', url });
+        expect(plain.statusCode).toBe(200);
+        const flagged = await app.inject({ method: 'GET', url: `${url}?classify=1&debug=1` });
+        expect(flagged.statusCode).toBe(200);
+        expect(flagged.json()).not.toHaveProperty('classification');
+        expect(flagged.body).toBe(plain.body);
+        expect(calls).toHaveLength(0);
+
         currentUser = as('inspector_kpp');
         expect((await app.inject({ method: 'GET', url })).statusCode).toBe(403);
       });

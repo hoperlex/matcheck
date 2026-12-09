@@ -1,4 +1,4 @@
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../services/api';
 import type { LinkedEdoDocument } from './LinkedEdoChips';
 
@@ -12,7 +12,41 @@ export type EdoItemsState =
   /** УПД, загруженная вручную вместо ЭДО, ещё распознаётся — строк пока нет. */
   | 'processing';
 
-/** Строка УПД из ЭДО. null у числа — «неизвестно», не ноль. */
+/** Состояние автокатегоризации документа (УПД целиком, не отдельной привязки). */
+export type EdoCategorizationState = 'pending' | 'done' | 'failed' | 'skipped';
+
+/**
+ * Автокатегоризация документа. `null` в ответе — документ вне охвата (старый:
+ * функция его не касается); тогда у строк нет категорий и столбца в таблице нет.
+ */
+export type EdoCategorization = {
+  state: EdoCategorizationState;
+  finishedAt: string | null;
+  directoryVersion: string | null;
+};
+
+/** Итог по строке: что показать в ячейке «Категория». */
+export type EdoCategoryStatus =
+  | 'classified'
+  | 'low_confidence'
+  | 'unclassified'
+  | 'service'
+  | 'failed'
+  | 'pending'
+  | 'not_categorized';
+
+/** Категория или подкатегория строки; `name` — из текущего справочника. */
+export type EdoCategoryRef = {
+  code: string;
+  name: string;
+  /** Вероятность 0…1; null — не посчитана. */
+  confidence: number | null;
+};
+
+/**
+ * Строка УПД из ЭДО. null у числа — «неизвестно», не ноль. Поля `category*` —
+ * необязательные: старый сервер при выкатке по частям их не присылает.
+ */
 export type EdoItem = {
   position: number;
   lineNo: number | null;
@@ -30,6 +64,13 @@ export type EdoItem = {
   /** ПрТовРаб: 1 — имущество, 2 — работа, 3 — услуга, 4 — права, 5 — иное. */
   itemKind: number | null;
   productCode: string | null;
+  categoryStatus?: EdoCategoryStatus;
+  /** Код причины для подсказки: `none_preferred`, `below_threshold`, … */
+  categoryReason?: string | null;
+  category?: EdoCategoryRef | null;
+  subcategory?: EdoCategoryRef | null;
+  /** Почему подкатегории нет: у категории их нет / категория не присвоена. */
+  subcategorySkipped?: 'no_subcategories' | 'category_not_assigned' | null;
 };
 
 export type EdoItemsResponse = {
@@ -47,6 +88,8 @@ export type EdoItemsResponse = {
   totals: { totalSum: number | null; totalExVat: number | null; vatSum: number | null } | null;
   reasons: string[];
   items: EdoItem[];
+  /** Нет поля (старый сервер) и `null` — одно и то же: столбца «Категория» нет. */
+  categorization?: EdoCategorization | null;
 };
 
 /**
@@ -58,11 +101,24 @@ export type EdoItemsEntry = {
   match: LinkedEdoDocument;
   status: 'loading' | 'error' | 'done';
   data: EdoItemsResponse | null;
-  refetch: () => void;
+  /** Перечитать строки; промис кончается, когда ответ получен (или запрос не дошёл). */
+  refetch: () => Promise<unknown>;
 };
 
-/** Как часто переспрашивать строки УПД, которая ещё распознаётся. */
+/**
+ * Как часто переспрашивать строки УПД, которая ещё распознаётся или чьи
+ * категории ещё определяются.
+ */
 export const PROCESSING_POLL_MS = 4000;
+
+/**
+ * Переспрашивать ли ответ: УПД распознаётся (`processing`) или категории строк
+ * ещё определяются (`categorization.state === 'pending'`). Всё остальное —
+ * готово, сбой или вне охвата — опрос останавливает.
+ */
+export function shouldPollEdoItems(data: EdoItemsResponse | undefined): boolean {
+  return data?.state === 'processing' || data?.categorization?.state === 'pending';
+}
 
 export const edoItemsQueryKey = (deliveryId: string | null, matchId: string) =>
   ['delivery-edo-items', deliveryId, matchId] as const;
@@ -73,28 +129,64 @@ export const edoItemsQueryKey = (deliveryId: string | null, matchId: string) =>
  * Отдельные запросы, а не один общий: чтение файла из хранилища может ждать до
  * срока сервера (15 с), и медленная УПД не должна задерживать соседние.
  *
- * Обновлять нечего: файл УПД в реестре неизменен, поэтому `staleTime: Infinity`.
+ * Обновлять нечего: файл УПД в реестре неизменен, поэтому `staleTime: Infinity`
+ * (исключение — опрос, пока УПД распознаётся или определяются категории строк).
  * Новая привязка (своя, чужая по SSE, fallback-рефетч) приходит новым id в
  * списке привязок — её запрос стартует сам. Повторы — на сервере, здесь их нет:
  * повтор поверх 15-секундного срока растянул бы «Загружаю…» на минуту.
+ *
+ * Фоновое перечитывание уже показанной УПД не должно её ломать: каждое чтение —
+ * поход в хранилище, и разовый сбой (`storage_failed` в ответе 200) не вправе
+ * заменить готовую таблицу плашкой «Строки УПД не загрузились» — тогда блок
+ * мигал бы на каждом неудачном тике опроса. Такой ответ при готовых данных
+ * считается ошибкой запроса: данные остаются прежними, опрос идёт дальше.
+ *
+ * То же с `categorization: null` при уже известной автокатегоризации: сервер
+ * отвечает 200 с `null`, когда у него разово не прочиталось состояние категорий
+ * (карточка от этого не должна ломаться), но документ вне охвата не бывает
+ * «возвращён» в охват и обратно. Иначе столбец «Категория» и опрос пропали бы
+ * из открытой карточки насовсем (`null` читается как «старый документ»).
+ *
+ * Открытая заново карточка (`refetchOnMount: 'always'`) перечитывает документ с
+ * автокатегоризацией: справочник категорий могли переименовать, пока она была
+ * закрыта; без неё «Категория» показывала бы старое название до перезагрузки.
  */
 export function useDeliveryEdoItems(
   deliveryId: string | null,
   matches: readonly LinkedEdoDocument[],
 ): Map<string, EdoItemsEntry> {
+  const client = useQueryClient();
   const results = useQueries({
     queries: matches.map((match) => ({
       queryKey: edoItemsQueryKey(deliveryId, match.id),
-      queryFn: () =>
-        api.get<EdoItemsResponse>(`/deliveries/${deliveryId}/edo-matches/${match.id}/items`),
+      queryFn: async () => {
+        const next = await api.get<EdoItemsResponse>(
+          `/deliveries/${deliveryId}/edo-matches/${match.id}/items`,
+        );
+        const prev = client.getQueryData<EdoItemsResponse>(edoItemsQueryKey(deliveryId, match.id));
+        if (prev?.state === 'ready' && next.state === 'storage_failed') {
+          throw new Error('Хранилище не отдало файл УПД при перечитывании строк');
+        }
+        if (prev?.categorization && !next.categorization) {
+          throw new Error('Сервер не отдал состояние категорий при перечитывании строк');
+        }
+        return next;
+      },
       enabled: !!deliveryId,
       staleTime: Infinity,
       retry: false,
       refetchOnWindowFocus: false,
+      // Документ с автокатегоризацией перечитывается при каждом открытии карточки (имена
+      // категорий — из текущего справочника); остальные — как обычно, то есть только
+      // если запрос сброшен (`true` при `staleTime: Infinity`).
+      refetchOnMount: (query: { state: { data?: EdoItemsResponse } }) =>
+        query.state.data?.categorization ? ('always' as const) : true,
       // УПД, загруженная вручную, распознаётся в фоне (обычно до минуты): пока
-      // так — переспрашиваем, строки встанут сами. Готовую УПД не трогаем.
+      // так — переспрашиваем, строки встанут сами. То же — пока категории строк
+      // определяются: ключ запроса SSE не сбрасывает, а `staleTime: Infinity`
+      // сам не обновит. Готовую УПД не трогаем.
       refetchInterval: (query: { state: { data?: EdoItemsResponse } }) =>
-        query.state.data?.state === 'processing' ? PROCESSING_POLL_MS : false,
+        shouldPollEdoItems(query.state.data) ? PROCESSING_POLL_MS : false,
     })),
   });
   const byMatch = new Map<string, EdoItemsEntry>();
@@ -107,7 +199,7 @@ export function useDeliveryEdoItems(
       match,
       status,
       data: result.data ?? null,
-      refetch: () => void result.refetch(),
+      refetch: () => result.refetch(),
     });
   });
   return byMatch;

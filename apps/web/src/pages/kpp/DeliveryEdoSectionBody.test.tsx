@@ -4,21 +4,55 @@
  *
  * Обещания: строки ЭДО — сверху и только для чтения; факт приёмки — свёрнутым
  * подблоком, но под рукой, пока строк ЭДО нет (загрузка, сбой); у каждого
- * сбоя своё объяснение и своя кнопка; PDF не предлагается там, где он упадёт.
+ * сбоя своё объяснение и своя кнопка; PDF не предлагается там, где он упадёт; столбец
+ * «Категория» — только у документа с автокатегоризацией, в каждом состоянии ячейки, а
+ * «Повторить» — только admin и только когда категории не получены.
  */
-import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps, ReactNode } from 'react';
 
+const apiPost = vi.hoisted(() => vi.fn());
+const authState = vi.hoisted(() => ({ role: 'monitor' as string | null }));
+const viewport = vi.hoisted(() => ({ breakpoint: 'desktop' as 'desktop' | 'mobile' }));
+
 vi.mock('../../services/api', () => ({
+  api: { post: apiPost },
   apiDownload: vi.fn(() => new Promise(() => undefined)),
   saveBlobAsFile: vi.fn(),
-  ApiError: class extends Error {},
+  ApiError: class extends Error {
+    constructor(
+      public status: number,
+      public code: string,
+      message: string,
+    ) {
+      super(message);
+    }
+  },
+}));
+
+vi.mock('../../stores/auth', () => ({
+  useAuthStore: (selector: (s: unknown) => unknown) =>
+    selector({ user: authState.role ? { id: 'u1', role: authState.role } : null }),
+}));
+
+vi.mock('../../shared/hooks/useBreakpoint', () => ({
+  useBreakpoint: () => viewport.breakpoint,
 }));
 
 const { DeliveryEdoOnlyBlocks, DeliveryEdoSectionBody, allEdoReady, edoCountLabel, useFactPanels } =
   await import('./DeliveryEdoSectionBody');
+const { ApiError } = await import('../../services/api');
 type Entry = ComponentProps<typeof DeliveryEdoSectionBody>['entries'][number];
 
 const match: Entry['match'] = {
@@ -124,6 +158,11 @@ function renderBody(props: Partial<ComponentProps<typeof DeliveryEdoSectionBody>
   return { ...view, ...handlers };
 }
 
+beforeEach(() => {
+  apiPost.mockReset();
+  authState.role = 'monitor';
+  viewport.breakpoint = 'desktop';
+});
 afterEach(cleanup);
 
 describe('DeliveryEdoSectionBody: УПД, загруженная вручную вместо ЭДО', () => {
@@ -431,5 +470,482 @@ describe('УПД на несколько приёмок', () => {
     expect(plain(screen.getByText(/^УПД на 2 приёмки/).textContent)).toContain(
       'Факт по всем: строк 2 · без НДС 1 001,00 ₽ · НДС 200,00 ₽',
     );
+  });
+});
+
+describe('столбец «Категория» (автокатегоризация)', () => {
+  type Item = NonNullable<Entry['data']>['items'][number];
+  type Categorization = NonNullable<NonNullable<Entry['data']>['categorization']>;
+
+  const ref = (code: string, name: string, confidence: number | null = 0.93) => ({
+    code,
+    name,
+    confidence,
+  });
+  const doc = (state: Categorization['state']): Categorization => ({
+    state,
+    finishedAt: state === 'pending' ? null : '2026-12-09T10:00:00Z',
+    directoryVersion: 'v1',
+  });
+  /** Строка УПД с заданными полями категории; наименование — по номеру, чтобы искать строку. */
+  const row = (n: number, over: Partial<Item>): Item => ({
+    ...readyData.items[0]!,
+    position: n - 1,
+    lineNo: n,
+    nameRaw: `Материал ${n}`,
+    ...over,
+  });
+  const withCategories = (
+    items: Item[],
+    /** `'absent'` — в ответе нет самого поля (старый сервер). */
+    categorization: Categorization | null | 'absent' = doc('done'),
+  ): Entry =>
+    entry({
+      data: {
+        ...readyData,
+        items,
+        ...(categorization === 'absent' ? {} : { categorization }),
+      },
+    });
+  const cellOf = (name: string) => within(screen.getByText(name).closest('tr')!);
+  const headers = () => screen.queryAllByRole('columnheader').map((th) => th.textContent);
+
+  it('у старого документа столбца нет: categorization null и поля нет вовсе', () => {
+    const classified = row(1, {
+      categoryStatus: 'classified',
+      category: ref('izolyatsiya', 'ИЗОЛЯЦИЯ'),
+    });
+    for (const old of [
+      withCategories([classified], null),
+      withCategories([classified], 'absent'),
+    ]) {
+      renderBody({ entries: [old] });
+      expect(headers()).not.toContain('Категория');
+      expect(screen.queryByText('ИЗОЛЯЦИЯ')).toBeNull();
+      cleanup();
+    }
+    // Без полей категории вообще (старый сервер при выкатке по частям) — то же самое.
+    renderBody();
+    expect(headers()).not.toContain('Категория');
+  });
+
+  it('у документа с автокатегоризацией столбец есть — последним', () => {
+    renderBody({
+      entries: [withCategories([row(1, { categoryStatus: 'pending' })], doc('pending'))],
+    });
+    const cols = headers().filter(Boolean);
+    expect(cols[cols.length - 1]).toBe('Категория');
+  });
+
+  it('уверенно: «КАТЕГОРИЯ / ПОДКАТЕГОРИЯ», без метки', () => {
+    renderBody({
+      entries: [
+        withCategories([
+          row(1, {
+            categoryStatus: 'classified',
+            category: ref('elektro', 'ЭЛЕКТРОМАТЕРИАЛЫ'),
+            subcategory: ref('kabel', 'КАБЕЛЬ, ПРОВОД'),
+            subcategorySkipped: null,
+          }),
+        ]),
+      ],
+    });
+    expect(cellOf('Материал 1').getByText('ЭЛЕКТРОМАТЕРИАЛЫ / КАБЕЛЬ, ПРОВОД')).toBeTruthy();
+    expect(screen.queryByText('низкая уверенность')).toBeNull();
+    expect(screen.queryByText(/подкатегория: не определена/)).toBeNull();
+  });
+
+  it('у категории нет подкатегорий — только категория, без пояснения', () => {
+    renderBody({
+      entries: [
+        withCategories([
+          row(1, {
+            categoryStatus: 'classified',
+            category: ref('krepezh', 'КРЕПЁЖ'),
+            subcategory: null,
+            subcategorySkipped: 'no_subcategories',
+          }),
+        ]),
+      ],
+    });
+    expect(cellOf('Материал 1').getByText('КРЕПЁЖ')).toBeTruthy();
+    expect(screen.queryByText(/подкатегория: не определена/)).toBeNull();
+  });
+
+  it('подкатегория не найдена — категория и приглушённая строка «подкатегория: не определена»', () => {
+    renderBody({
+      entries: [
+        withCategories([
+          row(1, {
+            categoryStatus: 'classified',
+            category: ref('izolyatsiya', 'ИЗОЛЯЦИЯ, УТЕПЛИТЕЛИ, ОГНЕБИОЗАЩИТА'),
+            subcategory: null,
+            subcategorySkipped: null,
+          }),
+        ]),
+      ],
+    });
+    const cell = cellOf('Материал 1');
+    expect(cell.getByText('ИЗОЛЯЦИЯ, УТЕПЛИТЕЛИ, ОГНЕБИОЗАЩИТА')).toBeTruthy();
+    expect(cell.getByText('подкатегория: не определена')).toBeTruthy();
+  });
+
+  it('низкая уверенность: жёлтая метка, в подсказке вероятности категории и подкатегории', async () => {
+    renderBody({
+      entries: [
+        withCategories([
+          row(1, {
+            categoryStatus: 'low_confidence',
+            categoryReason: 'below_threshold',
+            category: ref('santehnika', 'САНТЕХНИКА', 0.42),
+            subcategory: ref('truby', 'ТРУБЫ', 0.55),
+            subcategorySkipped: null,
+          }),
+        ]),
+      ],
+    });
+    const cell = cellOf('Материал 1');
+    expect(cell.getByText('САНТЕХНИКА / ТРУБЫ')).toBeTruthy();
+    const tag = cell.getByText('низкая уверенность');
+    expect(tag.closest('.ant-tag')?.className).toContain('ant-tag-gold');
+
+    fireEvent.mouseEnter(tag);
+    expect(await screen.findByText('Категория: 42 %')).toBeTruthy();
+    expect(screen.getByText('Подкатегория: 55 %')).toBeTruthy();
+    expect(screen.queryByText(/склонялась/)).toBeNull();
+  });
+
+  it('none_preferred: в подсказке «модель склонялась к „нет подходящего“»; нет вероятности — так и сказано', async () => {
+    renderBody({
+      entries: [
+        withCategories([
+          row(1, {
+            categoryStatus: 'low_confidence',
+            categoryReason: 'none_preferred',
+            category: ref('santehnika', 'САНТЕХНИКА', null),
+            subcategory: null,
+            subcategorySkipped: 'no_subcategories',
+          }),
+        ]),
+      ],
+    });
+    fireEvent.mouseEnter(screen.getByText('низкая уверенность'));
+    expect(await screen.findByText('модель склонялась к «нет подходящего»')).toBeTruthy();
+    expect(screen.getByText('Категория: вероятность не получена')).toBeTruthy();
+    expect(screen.queryByText(/^Подкатегория:/)).toBeNull();
+  });
+
+  it('остальные состояния: не определена, определяется…, не получены, услуга', () => {
+    renderBody({
+      entries: [
+        withCategories(
+          [
+            row(1, { categoryStatus: 'unclassified', categoryReason: 'none' }),
+            row(2, { categoryStatus: 'pending' }),
+            row(3, { categoryStatus: 'failed', categoryReason: 'call_failed' }),
+            row(4, { categoryStatus: 'service', categoryReason: 'service' }),
+          ],
+          doc('pending'),
+        ),
+      ],
+    });
+    expect(cellOf('Материал 1').getByText('не определена')).toBeTruthy();
+    expect(cellOf('Материал 2').getByText('определяется…')).toBeTruthy();
+    expect(cellOf('Материал 3').getByText('не получены')).toBeTruthy();
+    expect(cellOf('Материал 4').getByText('— услуга, без категории')).toBeTruthy();
+  });
+
+  it('строка без результата: пока документ в работе — «определяется…», у закрытого (done, skipped) — «не определялась»', () => {
+    const lines = [row(1, { categoryStatus: 'pending' })];
+    for (const [state, text] of [
+      ['pending', 'определяется…'],
+      ['done', 'не определялась'],
+      ['skipped', 'не определялась'],
+    ] as const) {
+      renderBody({ entries: [withCategories(lines, doc(state))] });
+      expect(cellOf('Материал 1').getByText(text)).toBeTruthy();
+      // противоположной надписи нет: закрытый документ не обещает результат, которого не будет
+      expect(
+        screen.queryByText(text === 'определяется…' ? 'не определялась' : 'определяется…'),
+      ).toBeNull();
+      cleanup();
+    }
+  });
+
+  it('то же в мобильной карточке', () => {
+    viewport.breakpoint = 'mobile';
+    renderBody({ entries: [withCategories([row(1, { categoryStatus: 'pending' })], doc('done'))] });
+    expect(screen.getByText('не определялась')).toBeTruthy();
+    expect(screen.queryByText('определяется…')).toBeNull();
+  });
+
+  it('not_categorized при непустой categorization по контракту не бывает — ячейка пустая, без падения', () => {
+    renderBody({
+      entries: [withCategories([row(1, { categoryStatus: 'not_categorized' })])],
+    });
+    expect(headers()).toContain('Категория');
+    const cells = screen.getByText('Материал 1').closest('tr')!.querySelectorAll('td');
+    expect(cells[cells.length - 1]!.textContent).toBe('');
+  });
+
+  it('мобильная карточка показывает категорию; у старого документа — нет', () => {
+    viewport.breakpoint = 'mobile';
+    renderBody({
+      entries: [
+        withCategories([
+          row(1, {
+            categoryStatus: 'classified',
+            category: ref('elektro', 'ЭЛЕКТРОМАТЕРИАЛЫ'),
+            subcategory: ref('kabel', 'КАБЕЛЬ, ПРОВОД'),
+            subcategorySkipped: null,
+          }),
+          row(2, { categoryStatus: 'service', categoryReason: 'service' }),
+        ]),
+      ],
+    });
+    expect(screen.getByText('ЭЛЕКТРОМАТЕРИАЛЫ / КАБЕЛЬ, ПРОВОД')).toBeTruthy();
+    expect(screen.getByText('— услуга, без категории')).toBeTruthy();
+    expect(screen.queryByRole('columnheader')).toBeNull();
+    cleanup();
+
+    renderBody({
+      entries: [
+        withCategories(
+          [row(1, { categoryStatus: 'classified', category: ref('elektro', 'ЭЛЕКТРОМАТЕРИАЛЫ') })],
+          null,
+        ),
+      ],
+    });
+    expect(screen.getByText('Материал 1')).toBeTruthy();
+    expect(screen.queryByText('ЭЛЕКТРОМАТЕРИАЛЫ')).toBeNull();
+  });
+
+  it('УПД без блока бумажного документа: столбец тот же', () => {
+    const only = withCategories([
+      row(1, {
+        categoryStatus: 'classified',
+        category: ref('krepezh', 'КРЕПЁЖ'),
+        subcategorySkipped: 'no_subcategories',
+      }),
+    ]);
+    render(
+      wrap(
+        <DeliveryEdoOnlyBlocks
+          deliveryId="d1"
+          entries={[{ ...only, match: { ...match, sectionDocumentId: null } }]}
+          photos={[]}
+          onOpenXml={vi.fn()}
+        />,
+      ),
+    );
+    expect(headers()).toContain('Категория');
+    expect(screen.getByText('КРЕПЁЖ')).toBeTruthy();
+  });
+});
+
+describe('«Повторить» категоризацию', () => {
+  const failedEntry = (over: Partial<Entry> = {}): Entry =>
+    entry({
+      data: {
+        ...readyData,
+        items: readyData.items.map((item) => ({
+          ...item,
+          categoryStatus: 'failed' as const,
+          categoryReason: 'call_failed',
+          category: null,
+          subcategory: null,
+          subcategorySkipped: null,
+        })),
+        categorization: {
+          state: 'failed',
+          finishedAt: '2026-12-09T10:00:00Z',
+          directoryVersion: null,
+        },
+      },
+      ...over,
+    });
+  const retryButton = () => screen.queryByRole('button', { name: 'Повторить' });
+  const retryUrl = '/deliveries/d1/edo-matches/m-41296/categorization/retry';
+
+  it('admin и failed: кнопка одна на блок; клик — POST по привязке и перечитывание строк', async () => {
+    authState.role = 'admin';
+    apiPost.mockResolvedValue({ categorization: { state: 'pending' } });
+    const failed = failedEntry();
+    renderBody({ entries: [failed] });
+
+    // у двух строк — «не получены», а кнопка одна
+    expect(screen.getAllByText('не получены')).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: 'Повторить' })).toHaveLength(1);
+
+    fireEvent.click(retryButton()!);
+    await waitFor(() => expect(failed.refetch).toHaveBeenCalledTimes(1));
+    expect(apiPost).toHaveBeenCalledTimes(1);
+    expect(apiPost.mock.calls[0]![0]).toBe(retryUrl);
+  });
+
+  it.each(['manager', 'monitor', 'inspector_kpp', 'observer', null])(
+    '%s: кнопки нет, хотя категории не получены',
+    (role) => {
+      authState.role = role;
+      renderBody({ entries: [failedEntry()] });
+      expect(screen.getAllByText('не получены')).toHaveLength(2);
+      expect(retryButton()).toBeNull();
+    },
+  );
+
+  it.each(['done', 'pending', 'skipped'] as const)('admin, но документ %s: кнопки нет', (state) => {
+    authState.role = 'admin';
+    const entryData = failedEntry().data!;
+    renderBody({
+      entries: [
+        entry({
+          data: {
+            ...entryData,
+            categorization: { state, finishedAt: null, directoryVersion: null },
+          },
+        }),
+      ],
+    });
+    expect(retryButton()).toBeNull();
+  });
+
+  it('admin, у документа нет categorization: кнопки нет', () => {
+    authState.role = 'admin';
+    renderBody();
+    expect(retryButton()).toBeNull();
+  });
+
+  it('кнопка занята, пока строки не перечитаны: второе нажатие до обновления не уходит на сервер', async () => {
+    authState.role = 'admin';
+    apiPost.mockResolvedValue({ categorization: { state: 'pending' } });
+    let finishRefetch: () => void = () => undefined;
+    const refetch = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRefetch = resolve;
+        }),
+    );
+    renderBody({ entries: [failedEntry({ refetch })] });
+    // У занятой кнопки antd меняет доступное имя («loading Повторить») — ищем по тексту.
+    const button = () => screen.getByText('Повторить').closest('button')!;
+    const isLoading = () => button().classList.contains('ant-btn-loading');
+    expect(isLoading()).toBe(false);
+
+    fireEvent.click(retryButton()!);
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(1));
+    // Ответ повтора пришёл, а строки ещё «не получены»: кнопка остаётся занятой.
+    expect(isLoading()).toBe(true);
+    fireEvent.click(button());
+    expect(apiPost).toHaveBeenCalledTimes(1);
+
+    await act(async () => finishRefetch());
+    await waitFor(() => expect(isLoading()).toBe(false));
+  });
+
+  it('409 с сообщением сервера — показываем его, строки перечитываются, кнопка остаётся', async () => {
+    authState.role = 'admin';
+    apiPost.mockRejectedValue(
+      new ApiError(
+        409,
+        'categorization_not_failed',
+        'Повторить можно только после сбоя определения категорий',
+      ),
+    );
+    const failed = failedEntry();
+    renderBody({ entries: [failed] });
+    fireEvent.click(retryButton()!);
+    expect(
+      await screen.findByText('Повторить можно только после сбоя определения категорий'),
+    ).toBeTruthy();
+    // Состояние документа уже другое — показать актуальное.
+    expect(failed.refetch).toHaveBeenCalledTimes(1);
+    expect(retryButton()).toBeTruthy();
+  });
+
+  it('409 без сообщения («Conflict» от api.ts) — своё объяснение', async () => {
+    authState.role = 'admin';
+    apiPost.mockRejectedValue(new ApiError(409, 'conflict', 'Conflict'));
+    renderBody({ entries: [failedEntry()] });
+    fireEvent.click(retryButton()!);
+    expect(await screen.findByText('Повтор уже запущен или не нужен')).toBeTruthy();
+    expect(screen.queryByText('Conflict')).toBeNull();
+  });
+
+  it('404 в реальной форме тела (`{ error: "not_found" }`, «HTTP 404») — «Привязка УПД не найдена»', async () => {
+    authState.role = 'admin';
+    apiPost.mockRejectedValue(new ApiError(404, 'not_found', 'HTTP 404'));
+    const failed = failedEntry();
+    renderBody({ entries: [failed] });
+    fireEvent.click(retryButton()!);
+    expect(await screen.findByText('Привязка УПД не найдена — обновите карточку')).toBeTruthy();
+    expect(screen.queryByText('HTTP 404')).toBeNull();
+    expect(failed.refetch).not.toHaveBeenCalled();
+  });
+
+  it('сеть и 5xx — общий текст без «HTTP 500»; строки не перечитываются', async () => {
+    authState.role = 'admin';
+    apiPost.mockRejectedValueOnce(new ApiError(500, 'http_error', 'HTTP 500'));
+    const failed = failedEntry();
+    renderBody({ entries: [failed] });
+    fireEvent.click(retryButton()!);
+    expect(await screen.findByText('Не удалось повторить — попробуйте ещё раз')).toBeTruthy();
+    expect(screen.queryByText('HTTP 500')).toBeNull();
+
+    apiPost.mockRejectedValueOnce(new Error('network'));
+    fireEvent.click(retryButton()!);
+    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Не удалось повторить — попробуйте ещё раз')).toBeTruthy();
+    expect(failed.refetch).not.toHaveBeenCalled();
+  });
+
+  it('категории не получены, но файл УПД не прочитан: «Повторить» одна и перечитывает файл, а не категории', () => {
+    authState.role = 'admin';
+    const failed = failedEntry({
+      data: {
+        ...failedData('storage_failed'),
+        categorization: {
+          state: 'failed',
+          finishedAt: '2026-12-09T10:00:00Z',
+          directoryVersion: null,
+        },
+      },
+    });
+    renderBody({ entries: [failed] });
+    expect(screen.getByText('Строки УПД не загрузились')).toBeTruthy();
+    expect(screen.queryByText('Категории строк не получены')).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Повторить' })).toHaveLength(1);
+
+    fireEvent.click(retryButton()!);
+    expect(failed.refetch).toHaveBeenCalledTimes(1);
+    expect(apiPost).not.toHaveBeenCalled();
+  });
+});
+
+describe('ширина таблицы со столбцом «Категория»', () => {
+  const tableStyle = () =>
+    document.querySelector<HTMLTableElement>('.ant-table-content table, .ant-table table')?.style;
+
+  it('со столбцом — минимальная ширина и прокрутка вбок, чтобы наименование не сжималось', () => {
+    renderBody({
+      entries: [
+        entry({
+          data: {
+            ...readyData,
+            categorization: { state: 'done', finishedAt: null, directoryVersion: null },
+            items: readyData.items.map((item) => ({
+              ...item,
+              categoryStatus: 'unclassified' as const,
+            })),
+          },
+        }),
+      ],
+    });
+    expect(screen.getAllByText('Категория').length).toBeGreaterThan(0);
+    expect(tableStyle()?.width).toBe('1210px');
+  });
+
+  it('без столбца таблица как раньше — без своей ширины', () => {
+    renderBody();
+    expect(tableStyle()?.width).toBeFalsy();
   });
 });

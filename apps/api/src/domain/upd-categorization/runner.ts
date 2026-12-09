@@ -1,12 +1,12 @@
 import { eq, sql } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Db } from '../../db/client.js';
-import { deliveries, deliveryEdoMatches, updCategorizations } from '../../db/schema.js';
+import { updCategorizations } from '../../db/schema.js';
 import { getAutoUpdSettings } from '../settings/app-settings.js';
 import { runSorting } from '../sorting/service.js';
-import { publishSseEvent } from '../sse/redis-bridge.js';
 import { chunkRows, prepareRows, resultsFromClassification } from './line-results.js';
 import { readDocumentLines } from './lines.js';
+import { notifyDocumentDeliveries } from './notify.js';
 import { linesSignatureSql } from './signature.js';
 import {
   claimNext,
@@ -59,50 +59,6 @@ export type ProcessResult =
   | 'lease_lost';
 
 const noUsage = { calls: 0, inputTokens: 0, costUsd: 0 };
-
-// ───────────────────────────── SSE ─────────────────────────────
-
-/**
- * `delivery_updated` по каждой приёмке, к которой привязан документ (одна УПД бывает общей
- * для нескольких приёмок): у них изменилась ревизия категорий. Так же, как у
- * `notifySourceDocumentUpdated` воркера. `publishSseEvent` не бросает; выборка приёмок —
- * может: сбой уведомления не должен ломать прогон, он только в журнал. Возвращает, сколько
- * приёмок оповещено.
- */
-async function notifyDocumentDeliveries(
-  db: Db,
-  doc: Pick<ClosedDocument, 'exportDocumentId' | 'sourceDocumentId'>,
-  log: FastifyBaseLogger,
-): Promise<number> {
-  try {
-    const owner = doc.exportDocumentId
-      ? eq(deliveryEdoMatches.exportDocumentId, doc.exportDocumentId)
-      : doc.sourceDocumentId
-        ? eq(deliveryEdoMatches.sourceDocumentId, doc.sourceDocumentId)
-        : null;
-    if (!owner) return 0;
-    const links = await db
-      .select({ deliveryId: deliveryEdoMatches.deliveryId, siteId: deliveries.siteId })
-      .from(deliveryEdoMatches)
-      .innerJoin(deliveries, eq(deliveries.id, deliveryEdoMatches.deliveryId))
-      .where(owner);
-    const seen = new Set<string>();
-    for (const link of links) {
-      if (seen.has(link.deliveryId)) continue;
-      seen.add(link.deliveryId);
-      await publishSseEvent({
-        type: 'delivery_updated',
-        entityId: link.deliveryId,
-        siteId: link.siteId,
-        ts: new Date().toISOString(),
-      });
-    }
-    return seen.size;
-  } catch (err) {
-    log.warn({ err }, 'upd-categorization: не удалось оповестить приёмки документа');
-    return 0;
-  }
-}
 
 // ───────────────────────────── один документ ─────────────────────────────
 

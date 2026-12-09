@@ -5,7 +5,8 @@
  * «Копировать», таблица (категория и подкатегория со своей уверенностью, итог строки с
  * подсказкой причины, альтернативы захода 1 в колонке и захода 2 — в подсказке подкатегории,
  * сортировка по %, фильтр по статусу), Alert при `partial`/`error`, вкладка «Отладка» — есть у
- * admin и нет у manager.
+ * admin и нет у остальных ролей (сам экран открыт только admin: роль не-admin нужна, чтобы
+ * проверить, что сырые вызовы OpenRouter ему не показываются).
  */
 import {
   act,
@@ -34,7 +35,7 @@ import {
 vi.setConfig({ testTimeout: 30_000 });
 configure({ asyncUtilTimeout: 8_000 });
 
-const state = vi.hoisted(() => ({ role: 'manager' }));
+const state = vi.hoisted(() => ({ role: 'observer' }));
 vi.mock('../../stores/auth', () => ({
   useAuthStore: (selector: (s: unknown) => unknown) =>
     selector({ user: { id: 'u1', role: state.role } }),
@@ -43,7 +44,7 @@ vi.mock('../../stores/auth', () => ({
 const { SortingResultView } = await import('./SortingResultView');
 
 beforeEach(() => {
-  state.role = 'manager';
+  state.role = 'observer';
 });
 afterEach(() => cleanup());
 
@@ -577,8 +578,8 @@ describe('JSON', () => {
 });
 
 describe('вкладка «Отладка»', () => {
-  it('manager: вкладок нет — только результат', () => {
-    state.role = 'manager';
+  it('не-admin: вкладок нет — только результат', () => {
+    state.role = 'observer';
     render(<SortingResultView classification={sortingClassification()} />);
     expect(screen.queryByRole('tab', { name: 'Отладка' })).toBeNull();
     expect(screen.queryByRole('tab', { name: 'Результат' })).toBeNull();

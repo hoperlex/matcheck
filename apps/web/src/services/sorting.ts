@@ -26,9 +26,12 @@ export const SORTING_TIMEOUT_MS = 300_000;
 /** Тот же ключ, что у страницы «Настройки»: настройки берутся из общего кэша. */
 export const APP_SETTINGS_KEY = ['admin-settings'] as const;
 
-/** Роли, которым открыта сортировка (сервер отвечает остальным 403). */
+/**
+ * Роли, которым открыта сортировка: только admin (решение владельца 08.12 — «Группы (бета)» —
+ * пробный прогон, менеджеру его не показываем; сервер остальным отвечает 403).
+ */
 export function canUseSorting(role: string | null | undefined): boolean {
-  return role === 'admin' || role === 'manager';
+  return role === 'admin';
 }
 
 /**
@@ -46,8 +49,8 @@ export function useSortingEnabled(enabled = true): boolean {
 }
 
 /**
- * `POST /sorting/run`. У admin — с `?debug=1` (вкладка «Отладка»); manager поля `debug`
- * не получает, даже если бы передал флаг.
+ * `POST /sorting/run`. У admin — с `?debug=1` (вкладка «Отладка»); любая другая роль поля
+ * `debug` не получает, даже если бы передала флаг (а сам маршрут им закрыт — см. `canUseSorting`).
  */
 export function useSortingRun() {
   const role = useAuthStore((s) => s.user?.role ?? null);

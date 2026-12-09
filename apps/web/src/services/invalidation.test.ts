@@ -7,9 +7,9 @@
  * привязки, отвязки или правки УПД уже открытое фото показывало бы прежнюю
  * сверку.
  */
-import type { QueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setupInvalidation } from './invalidation';
+import { isEdoItemsUnfinished, setupInvalidation } from './invalidation';
 
 class FakeEventSource {
   static last: FakeEventSource | null = null;
@@ -23,8 +23,10 @@ class FakeEventSource {
     this.listeners.set(type, fn);
   }
   close(): void {}
-  emit(type: string): void {
-    this.listeners.get(type)?.(new MessageEvent(type));
+  emit(type: string, data?: unknown): void {
+    this.listeners.get(type)?.(
+      new MessageEvent(type, data === undefined ? undefined : { data: JSON.stringify(data) }),
+    );
   }
 }
 
@@ -103,5 +105,249 @@ describe('поток событий открывается только роля
     teardown();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+});
+
+describe('строки УПД из ЭДО в открытой карточке (delivery-edo-items)', () => {
+  const edoQuery = (data: unknown) => ({ state: { data } });
+  const doc = (
+    state: string,
+    items: { categoryStatus?: string }[] = [],
+    source: 'export' | 'import' = 'export',
+  ) => ({
+    state: 'ready',
+    source,
+    categorization: { state, finishedAt: null, directoryVersion: null },
+    items,
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('EventSource', FakeEventSource);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  describe('isEdoItemsUnfinished — какие строки стоит перечитать', () => {
+    it.each([
+      ['pending', doc('pending')],
+      ['failed (другой человек мог нажать «Повторить»)', doc('failed')],
+      [
+        'skipped у загруженной вручную (import): обход подписей может пере-поставить в очередь',
+        doc('skipped', [], 'import'),
+      ],
+      [
+        'skipped без source — старый сервер: не знаем, конечное ли состояние',
+        { ...doc('skipped'), source: undefined },
+      ],
+      [
+        'done, но у строки осталось «определяется»',
+        doc('done', [{ categoryStatus: 'classified' }, { categoryStatus: 'pending' }]),
+      ],
+      [
+        'import и спокойный done: ручную УПД могли поправить, обход пере-поставил её в очередь',
+        doc('done', [{ categoryStatus: 'classified' }], 'import'),
+      ],
+    ])('перечитываем: %s', (_name, data) => {
+      expect(isEdoItemsUnfinished(edoQuery(data))).toBe(true);
+    });
+
+    it.each([
+      [
+        'categorization: null — старый документ',
+        { state: 'ready', categorization: null, items: [] },
+      ],
+      ['поля нет — старый сервер', { state: 'ready', items: [] }],
+      [
+        'спокойный done',
+        doc('done', [{ categoryStatus: 'classified' }, { categoryStatus: 'service' }]),
+      ],
+      [
+        'skipped у документа из реестра ЭДО — конечное состояние, обхода подписей нет',
+        doc('skipped'),
+      ],
+      [
+        'import, но categorization: null — старый документ',
+        { state: 'ready', source: 'import', categorization: null, items: [] },
+      ],
+      ['ответа ещё нет', undefined],
+    ])('не трогаем: %s', (_name, data) => {
+      expect(isEdoItemsUnfinished(edoQuery(data))).toBe(false);
+    });
+  });
+
+  describe('SSE delivery_updated', () => {
+    let invalidateQueries: ReturnType<typeof vi.fn>;
+    let teardown: () => void;
+    beforeEach(() => {
+      invalidateQueries = vi.fn().mockResolvedValue(undefined);
+      teardown = setupInvalidation({ invalidateQueries } as unknown as QueryClient);
+    });
+    afterEach(() => teardown());
+
+    const edoCalls = () =>
+      invalidateQueries.mock.calls
+        .map(([arg]) => arg as { queryKey: string[]; predicate?: unknown })
+        .filter((arg) => arg.queryKey[0] === 'delivery-edo-items');
+
+    it('событие с приёмкой: сбрасывается только её ключ и только с предикатом «незавершённые»', () => {
+      FakeEventSource.last!.emit('delivery_updated', { type: 'delivery_updated', entityId: 'd1' });
+      vi.advanceTimersByTime(500);
+      const calls = edoCalls();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.queryKey).toEqual(['delivery-edo-items', 'd1']);
+      expect(calls[0]!.predicate).toBe(isEdoItemsUnfinished);
+    });
+
+    it('пачка событий одной приёмки склеивается в одно перечитывание', () => {
+      for (let i = 0; i < 5; i += 1) {
+        FakeEventSource.last!.emit('delivery_updated', { entityId: 'd1' });
+      }
+      FakeEventSource.last!.emit('delivery_updated', { entityId: 'd2' });
+      vi.advanceTimersByTime(500);
+      expect(edoCalls().map((c) => c.queryKey)).toEqual([
+        ['delivery-edo-items', 'd1'],
+        ['delivery-edo-items', 'd2'],
+      ]);
+    });
+
+    it('в событии нет приёмки (или тело не разобрать) — все открытые приёмки, но тоже с предикатом', () => {
+      FakeEventSource.last!.emit('delivery_updated');
+      vi.advanceTimersByTime(500);
+      const calls = edoCalls();
+      expect(calls.map((c) => c.queryKey)).toEqual([['delivery-edo-items']]);
+      expect(calls[0]!.predicate).toBe(isEdoItemsUnfinished);
+    });
+
+    it.each(['delivery_deleted', 'shipment_updated', 'source_document_updated'])(
+      '%s строки УПД не перечитывает',
+      (type) => {
+        FakeEventSource.last!.emit(type, { entityId: 'd1' });
+        vi.advanceTimersByTime(500);
+        expect(edoCalls()).toHaveLength(0);
+      },
+    );
+
+    it('настоящий QueryClient: перечитывается только открытый «незавершённый» запрос этой приёмки', async () => {
+      const qc = new QueryClient();
+      teardown();
+      teardown = setupInvalidation(qc);
+      const queryFns = new Map<string, ReturnType<typeof vi.fn>>();
+      const observers: (() => void)[] = [];
+      const open = (deliveryId: string, matchId: string, data: unknown) => {
+        const key = ['delivery-edo-items', deliveryId, matchId];
+        qc.setQueryData(key, data);
+        const queryFn = vi.fn().mockResolvedValue(data);
+        queryFns.set(`${deliveryId}/${matchId}`, queryFn);
+        observers.push(
+          new QueryObserver(qc, { queryKey: key, queryFn, staleTime: Infinity }).subscribe(
+            () => undefined,
+          ),
+        );
+      };
+      open('d1', 'pending', doc('pending'));
+      open('d1', 'failed', doc('failed'));
+      open('d1', 'done', doc('done', [{ categoryStatus: 'classified' }]));
+      open('d1', 'old', { state: 'ready', categorization: null, items: [] });
+      open('d1', 'skipped', doc('skipped'));
+      // УПД, загруженная вручную, поправлена после done: кэш говорит «всё спокойно», а сервер уже пере-поставил
+      open('d1', 'manual', doc('done', [{ categoryStatus: 'classified' }], 'import'));
+      open('d2', 'pending', doc('pending'));
+
+      FakeEventSource.last!.emit('delivery_updated', { entityId: 'd1' });
+      await vi.advanceTimersByTimeAsync(500);
+
+      const calls = (id: string) => queryFns.get(id)!.mock.calls.length;
+      expect(calls('d1/pending')).toBe(1);
+      expect(calls('d1/failed')).toBe(1);
+      // спокойный done, старый документ и чужая приёмка — ни одного чтения (это поход в хранилище)
+      expect(calls('d1/done')).toBe(0);
+      expect(calls('d1/old')).toBe(0);
+      // skipped у документа из реестра — конечное состояние: тоже ни одного чтения
+      expect(calls('d1/skipped')).toBe(0);
+      // а ручная УПД перечитывается без условий (это чтение из БД)
+      expect(calls('d1/manual')).toBe(1);
+      expect(calls('d2/pending')).toBe(0);
+      observers.forEach((unsubscribe) => unsubscribe());
+      qc.clear();
+    });
+  });
+
+  describe('другие вкладки и роли без потока событий', () => {
+    class FakeBroadcastChannel {
+      static last: FakeBroadcastChannel | null = null;
+      onmessage: ((evt: { data: unknown }) => void) | null = null;
+      posted: unknown[] = [];
+      constructor() {
+        FakeBroadcastChannel.last = this;
+      }
+      postMessage(message: unknown): void {
+        this.posted.push(message);
+      }
+      close(): void {}
+    }
+    let invalidateQueries: ReturnType<typeof vi.fn>;
+    let teardown: () => void;
+    beforeEach(() => {
+      vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+      invalidateQueries = vi.fn().mockResolvedValue(undefined);
+      teardown = setupInvalidation({ invalidateQueries } as unknown as QueryClient);
+    });
+    afterEach(() => teardown());
+
+    it('вкладка пересылает остальным ключ с меткой фильтра — не предикат', () => {
+      FakeEventSource.last!.emit('delivery_updated', { entityId: 'd1' });
+      vi.advanceTimersByTime(500);
+      const posted = FakeBroadcastChannel.last!.posted as {
+        type: string;
+        key: string[];
+        filter?: string;
+      }[];
+      expect(posted).toContainEqual({
+        type: 'invalidate',
+        key: ['delivery-edo-items', 'd1'],
+        filter: 'edo-items-unfinished',
+      });
+      // обычные ключи уходят без метки
+      expect(posted).toContainEqual({ type: 'invalidate', key: ['deliveries'] });
+    });
+
+    it('принимающая вкладка применяет предикат у себя; без метки сбрасывает ключ целиком', () => {
+      const onmessage = FakeBroadcastChannel.last!.onmessage!;
+      onmessage({
+        data: {
+          type: 'invalidate',
+          key: ['delivery-edo-items', 'd1'],
+          filter: 'edo-items-unfinished',
+        },
+      });
+      onmessage({ data: { type: 'invalidate', key: ['deliveries'] } });
+      const [withFilter, plain] = invalidateQueries.mock.calls.map(
+        ([arg]) => arg as { queryKey: string[]; predicate?: unknown },
+      );
+      expect(withFilter).toEqual({
+        queryKey: ['delivery-edo-items', 'd1'],
+        predicate: isEdoItemsUnfinished,
+      });
+      expect(plain).toEqual({ queryKey: ['deliveries'] });
+    });
+
+    it('поток событий не подключён (роль без SSE) — раз в 5 минут перечитываются «незавершённые»', () => {
+      invalidateQueries.mockClear();
+      vi.advanceTimersByTime(5 * 60 * 1000);
+      const edo = invalidateQueries.mock.calls
+        .map(([arg]) => arg as { queryKey: string[]; predicate?: unknown })
+        .filter((arg) => arg.queryKey[0] === 'delivery-edo-items');
+      expect(edo).toEqual([{ queryKey: ['delivery-edo-items'], predicate: isEdoItemsUnfinished }]);
+    });
+
+    it('поток подключён — периодики нет', () => {
+      FakeEventSource.last!.onopen?.();
+      invalidateQueries.mockClear();
+      vi.advanceTimersByTime(5 * 60 * 1000);
+      expect(invalidateQueries).not.toHaveBeenCalled();
+    });
   });
 });

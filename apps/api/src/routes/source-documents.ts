@@ -1725,7 +1725,7 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
       preHandler: [app.authenticate],
       schema: {
         params: z.object({ id: z.string().uuid() }),
-        // `classify=1` / `debug=1` — сортировка строк (бета); прочие параметры, как и раньше, не отклоняются.
+        // `classify=1` / `debug=1` — сортировка строк (бета, только admin); прочие параметры, как и раньше, не отклоняются.
         querystring: SortingReadQuerySchema,
         response: { 200: SourceDocumentDetailSchema, 404: ErrorResponseSchema },
       },
@@ -1896,7 +1896,7 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
           ? null
           : await loadDuplicateTrail(app.db, sd);
 
-      // Сортировка строк по флагу `classify=1` (admin и manager, сортировка включена). Без
+      // Сортировка строк по флагу `classify=1` (только admin, сортировка включена). Без
       // флага поля нет вовсе: ответ не меняется ни на байт — его читает планшет.
       const classification = await classificationForRead({
         db: app.db,

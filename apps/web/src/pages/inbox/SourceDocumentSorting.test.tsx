@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
- * «Группы (бета)» в подвале карточки документа: видна admin и manager на уже распознанном
- * документе с позициями и только при `sortingEnabled`; нет у inspector_kpp (и запроса
- * настроек у него нет). Нажатие — `POST /sorting/run` с `target: source_document` (у admin —
+ * «Группы (бета)» в подвале карточки документа: видна только admin на уже распознанном
+ * документе с позициями и только при `sortingEnabled`; нет у manager и inspector_kpp (и запроса
+ * настроек у них нет). Нажатие — `POST /sorting/run` с `target: source_document` (у admin —
  * `?debug=1`), окно «Группы (бета)» с результатом; ошибка — `message` сервера. Закрытие —
  * результат сброшен, фокус возвращён обёртке карточки (ESC внешнего окна).
  */
@@ -135,9 +135,17 @@ const groupsButton = () => screen.queryByRole('button', { name: 'Группы (�
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
 describe('кнопка «Группы (бета)» — кому и когда', () => {
-  it.each(['admin', 'manager'])('%s: видна на распознанном документе', async (role) => {
-    open(role);
+  it('admin: видна на распознанном документе', async () => {
+    open('admin');
     expect(await screen.findByRole('button', { name: 'Группы (бета)' })).toBeTruthy();
+  });
+
+  it('manager: нет, хотя «Распознать в RD» у него есть; настройки не запрашиваются', async () => {
+    open('manager');
+    await footerReady();
+    await settle();
+    expect(groupsButton()).toBeNull();
+    expect(apiGet.mock.calls.some((c) => c[0] === '/admin/settings')).toBe(false);
   });
 
   it('inspector_kpp: нет, и настройки не запрашиваются', async () => {
@@ -192,7 +200,7 @@ describe('кнопка «Группы (бета)» — кому и когда', 
   });
 
   it.each(['needs_resolution', 'archived'])('распознан и %s — есть', async (status) => {
-    open('manager', makeDetail(status));
+    open('admin', makeDetail(status));
     expect(await screen.findByRole('button', { name: 'Группы (бета)' })).toBeTruthy();
   });
 });
@@ -226,21 +234,11 @@ describe('окно «Группы (бета)»', () => {
     expect(screen.getByRole('tab', { name: 'Отладка' })).toBeTruthy();
   });
 
-  it('manager: без debug, вкладок нет', async () => {
-    apiPost.mockResolvedValue({ classification: sortingClassification() });
-    open('manager');
-    fireEvent.click(await screen.findByRole('button', { name: 'Группы (бета)' }));
-    await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
-    expect(apiPost.mock.calls[0]![0]).toBe('/sorting/run');
-    expect(await screen.findByLabelText('JSON ответа сортировки')).toBeTruthy();
-    expect(screen.queryByRole('tab', { name: 'Отладка' })).toBeNull();
-  });
-
   it('ошибка сервера — Alert с его сообщением; «Повторить» шлёт тот же запрос', async () => {
     apiPost.mockRejectedValueOnce(
       new ApiError(409, 'sorting_disabled', 'Сортировка строк выключена в настройках'),
     );
-    open('manager');
+    open('admin');
     fireEvent.click(await screen.findByRole('button', { name: 'Группы (бета)' }));
     expect(await screen.findByText('Не удалось отсортировать строки')).toBeTruthy();
     expect(screen.getByText('Сортировка строк выключена в настройках')).toBeTruthy();
@@ -254,7 +252,7 @@ describe('окно «Группы (бета)»', () => {
 
   it('закрытие: фокус возвращается обёртке карточки, повторное открытие — новый запрос', async () => {
     apiPost.mockResolvedValue({ classification: sortingClassification() });
-    open('manager');
+    open('admin');
     fireEvent.click(await screen.findByRole('button', { name: 'Группы (бета)' }));
     await screen.findByLabelText('JSON ответа сортировки');
 

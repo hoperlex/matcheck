@@ -100,8 +100,9 @@ export type SortingRunQuery = z.infer<typeof SortingRunQuerySchema>;
 
 /**
  * Query маршрутов чтения (`GET /source-documents/:id`, `GET /admin/rd/runs/:id/result`):
- * `classify=1` добавляет к ответу блок `classification` (admin и manager, сортировка
- * включена), `debug=1` — его поле `debug` (только admin). Без флагов ответ не меняется.
+ * `classify=1` добавляет к ответу блок `classification` (только admin, сортировка включена;
+ * у остальных ролей, включая manager, блока нет), `debug=1` — его поле `debug` (тоже только
+ * admin). Без флагов ответ не меняется.
  * Прочие параметры строки запроса не отклоняются — как и до флагов.
  */
 export const SortingReadQuerySchema = z

@@ -2,7 +2,8 @@ import { useMemo, useState } from 'react';
 import { Alert, Button, Descriptions, Space, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { RdOrExtraction, SortingInputRow } from '@matcheck/contracts';
-import { useSortingEnabled } from '../../../services/sorting';
+import { canUseSorting, useSortingEnabled } from '../../../services/sorting';
+import { useAuthStore } from '../../../stores/auth';
 import { DASH, fmtMs, rdErrorLabel, rdPricingLabel } from './rdLabels';
 import {
   itemsToSortingRows,
@@ -45,7 +46,7 @@ const ITEM_COLUMNS: ColumnsType<ItemRow> = [
  * последней удачной). Значения — как вернула модель, без нормализации: числа не форматируются,
  * даты не переписываются. Позиции — таблицей в порядке ответа.
  *
- * Сортировка по «Категориям материалов» (бета; кнопки — только если она включена в
+ * Сортировка по «Категориям материалов» (бета; кнопки — только admin и только если она включена в
  * «Настройках»): «Сортировать строки» — все позиции сразу, «На сортировку (N)» — отмеченные.
  * Обе открывают панель с результатом вместо позиций; уходят наименование и единица.
  */
@@ -56,7 +57,10 @@ export function RdDocumentTab({ attempt }: { attempt: RdOrExtraction | null }) {
     rows: SortingInputRow[];
     scope: RdSortingPanelProps['scope'];
   } | null>(null);
-  const sortingEnabled = useSortingEnabled();
+  // Сортировка — только admin: у остальных (окно RD открыто и менеджеру) нет ни кнопок, ни
+  // отметок позиций, ни запроса настроек.
+  const canSort = useAuthStore((s) => canUseSorting(s.user?.role));
+  const sortingEnabled = useSortingEnabled(canSort);
 
   const rows = useMemo<ItemRow[]>(
     () => (doc?.items ?? []).map((it) => ({ ...it, key: it.index })),
@@ -66,7 +70,7 @@ export function RdDocumentTab({ attempt }: { attempt: RdOrExtraction | null }) {
   if (!attempt) {
     return <Typography.Text type="secondary">Извлечение ещё не выполнялось.</Typography.Text>;
   }
-  if (sorting) {
+  if (sorting && canSort) {
     return (
       <RdSortingPanel rows={sorting.rows} scope={sorting.scope} onBack={() => setSorting(null)} />
     );

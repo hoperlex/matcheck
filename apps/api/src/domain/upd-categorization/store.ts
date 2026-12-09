@@ -582,3 +582,41 @@ export async function releaseLeases(db: Executor, leaseTokens: readonly string[]
     .returning({ id: updCategorizations.id });
   return rows.length;
 }
+
+/** Что осталось у документа после `retryFailed` (поля, которые портал отдаёт в ответе). */
+export type RetriedDocument = {
+  finishedAt: Date | null;
+  directoryVersion: string | null;
+};
+
+/**
+ * «Повторить» (admin, портал): документ в `failed` — снова в очередь. ОДИН условный UPDATE
+ * `WHERE doc_key = … AND status = 'failed'`: `pending`, `attempts = 0`, `next_attempt_at = now()`
+ * (часы БД), аренда снята. Два одновременных нажатия — одно победит (вернёт документ), второе
+ * увидит уже не `failed` и получит null.
+ *
+ * `revision` НЕ трогается: она растёт, когда итоги строк записаны (`commitRun`), а не когда
+ * документ вернули в очередь. Строки `upd_categorization_lines` не удаляются: исполнитель сам
+ * досылает в модель только строки `failed` и строки без записи (`existingResultKeys` пропускает
+ * лишь итоги не `failed`), а готовые категории остаются. `finished_at` и `last_error_code`
+ * прошлого прогона не сбрасываются — их перезапишет следующая запись итога.
+ * null — документа нет или он не `failed`.
+ */
+export async function retryFailed(db: Executor, docKey: string): Promise<RetriedDocument | null> {
+  const [row] = await db
+    .update(updCategorizations)
+    .set({
+      status: 'pending',
+      attempts: 0,
+      nextAttemptAt: sql`now()`,
+      leaseToken: null,
+      leaseUntil: null,
+      updatedAt: sql`now()`,
+    })
+    .where(and(eq(updCategorizations.docKey, docKey), eq(updCategorizations.status, 'failed')))
+    .returning({
+      finishedAt: updCategorizations.finishedAt,
+      directoryVersion: updCategorizations.directoryVersion,
+    });
+  return row ?? null;
+}

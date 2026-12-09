@@ -159,7 +159,8 @@ export async function rdExtractionRoutes(rawApp: FastifyInstance): Promise<void>
   );
 
   // Результаты OCR по файлам (`result_raw` как пришло от RD) и сырые ответы OpenRouter.
-  // `?classify=1` — сортировка позиций последней попытки извлечения с результатом (бета).
+  // `?classify=1` — сортировка позиций последней попытки извлечения с результатом (бета, только
+  // admin: окно открыто и manager, но блока `classification` он не получает — решение владельца В4).
   app.get(
     '/api/v1/admin/rd/runs/:id/result',
     {

@@ -54,6 +54,44 @@ const FALLBACK_KEYS: string[][] = [
   ['reports'],
 ];
 
+// Строки УПД из ЭДО в карточке приёмки (`useDeliveryEdoItems`): ключ
+// ['delivery-edo-items', deliveryId, matchId], `staleTime: Infinity`, фокус не
+// перечитывает — каждое чтение это поход в хранилище. Поэтому общим префиксом их не
+// сбрасываем, а перечитываем только «незавершённые» (см. isEdoItemsUnfinished).
+const EDO_ITEMS_KEY = 'delivery-edo-items';
+
+/** Метка в сообщении BroadcastChannel: предикат не передать, его считает принимающая вкладка. */
+const EDO_UNFINISHED_FILTER = 'edo-items-unfinished';
+
+/**
+ * Нужно ли перечитать строки УПД после события приёмки. Только у документа с
+ * автокатегоризацией (`categorization` не null): у старого документа её нет и не будет,
+ * а чтение — поход в хранилище без пользы. Дальше по источнику:
+ *  - `import` (УПД, загруженная вручную, и карточка Диадока): строки читаются из БД, а
+ *    фоновый обход раз в минуту заново ставит в очередь ручную УПД, чьи строки поправили, —
+ *    даже после `done`. Кэшированное состояние устарело, не глядя на него: перечитываем;
+ *  - `export` (реестр ЭДО): `skipped` — конечное состояние (обхода подписей для них нет),
+ *    его не трогаем; остальное — по общему правилу;
+ *  - общее правило: категории не закончились — состояние не `done` (идёт, сбой: другой
+ *    человек мог нажать «Повторить») или у строки осталось «определяется».
+ * Спокойный `done` без «определяется» у документа из реестра не перечитываем.
+ */
+export function isEdoItemsUnfinished(query: { state: { data?: unknown } }): boolean {
+  const data = query.state.data as
+    | {
+        source?: string;
+        categorization?: { state?: string } | null;
+        items?: { categoryStatus?: string }[];
+      }
+    | undefined;
+  const categorization = data?.categorization;
+  if (!categorization) return false;
+  if (data?.source === 'import') return true;
+  if (data?.source === 'export' && categorization.state === 'skipped') return false;
+  if (categorization.state !== 'done') return true;
+  return (data?.items ?? []).some((item) => item.categoryStatus === 'pending');
+}
+
 const RECONNECT_MIN_MS = 5000;
 const RECONNECT_MAX_MS = 30000;
 
@@ -86,7 +124,10 @@ export function setupInvalidation(
     bc = new BroadcastChannel(CHANNEL_NAME);
     bc.onmessage = (evt) => {
       if (evt.data?.type === 'invalidate') {
-        qc.invalidateQueries({ queryKey: evt.data.key }).catch(() => undefined);
+        qc.invalidateQueries({
+          queryKey: evt.data.key,
+          ...(evt.data.filter === EDO_UNFINISHED_FILTER ? { predicate: isEdoItemsUnfinished } : {}),
+        }).catch(() => undefined);
       }
     };
   } catch {
@@ -97,6 +138,8 @@ export function setupInvalidation(
   // одинаковые приходящие пачкой события (10 delivery_updated подряд
   // → 1 invalidate ['deliveries']).
   const pending = new Set<string>();
+  // То же для строк УПД из ЭДО: ключи, к которым применяется isEdoItemsUnfinished.
+  const pendingEdoItems = new Set<string>();
   let timer: number | null = null;
 
   // Здоровье SSE + backoff переподключения. sseConnected гейтит
@@ -115,10 +158,19 @@ export function setupInvalidation(
       qc.invalidateQueries({ queryKey: key }).catch(() => undefined);
       bc?.postMessage({ type: 'invalidate', key });
     }
+    const edoKeys = Array.from(pendingEdoItems, (s) => JSON.parse(s) as string[]);
+    pendingEdoItems.clear();
+    for (const key of edoKeys) {
+      qc.invalidateQueries({ queryKey: key, predicate: isEdoItemsUnfinished }).catch(
+        () => undefined,
+      );
+      bc?.postMessage({ type: 'invalidate', key, filter: EDO_UNFINISHED_FILTER });
+    }
   }
 
-  function schedule(keys: string[][]) {
+  function schedule(keys: string[][], edoItemsKeys: string[][] = []) {
     for (const key of keys) pending.add(JSON.stringify(key));
+    for (const key of edoItemsKeys) pendingEdoItems.add(JSON.stringify(key));
     // Leading + trailing batch: таймер запускается единожды на пачку и
     // не сдвигается последующими событиями — иначе непрерывный поток
     // мог бы откладывать invalidate бесконечно.
@@ -166,8 +218,19 @@ export function setupInvalidation(
     };
   }
 
+  /** Приёмка из тела события (`{ type, entityId, siteId, ts }`); нет или не разобрать — null. */
+  function deliveryIdOf(evt: MessageEvent): string | null {
+    try {
+      const body = JSON.parse(String(evt.data)) as { entityId?: unknown };
+      return typeof body.entityId === 'string' && body.entityId ? body.entityId : null;
+    } catch {
+      return null;
+    }
+  }
+
   function handle(type: string, evt: MessageEvent) {
     let keys: string[][] = [];
+    let edoItemsKeys: string[][] = [];
     if (type === 'delivery_updated' || type === 'delivery_deleted') {
       // source-documents: вкладка «Ожидаемые» зависит от привязок в
       // delivery_sources — после создания/удаления приёмки список
@@ -194,6 +257,13 @@ export function setupInvalidation(
         ['delivery-reconciliation-sources'],
         ...DELIVERY_REPORTS,
       ];
+      // delivery-edo-items: категории строк УПД определяются в фоне, а повтор и пересчёт
+      // делают другие люди и воркер — открытая карточка узнаёт об этом только отсюда.
+      // Если событие назвало приёмку, перечитываем только её строки.
+      if (type === 'delivery_updated') {
+        const deliveryId = deliveryIdOf(evt);
+        edoItemsKeys = [deliveryId ? [EDO_ITEMS_KEY, deliveryId] : [EDO_ITEMS_KEY]];
+      }
     } else if (type === 'shipment_updated' || type === 'shipment_deleted') {
       keys = [['shipments'], ['source-documents'], ['photo-recognition'], ...SHIPMENT_REPORTS];
     } else if (type === 'source_document_updated') {
@@ -201,8 +271,7 @@ export function setupInvalidation(
       // в открытой карточке приёмки.
       keys = [['source-documents'], ['photo-recognition'], ['delivery-reconciliation-sources']];
     }
-    schedule(keys);
-    void evt;
+    schedule(keys, edoItemsKeys);
   }
 
   if (opts.sse !== false) connectSse();
@@ -218,6 +287,10 @@ export function setupInvalidation(
       for (const key of FALLBACK_KEYS) {
         qc.invalidateQueries({ queryKey: key }).catch(() => undefined);
       }
+      // Роли без потока событий (Мониторинг) узнают о смене категорий только так.
+      qc.invalidateQueries({ queryKey: [EDO_ITEMS_KEY], predicate: isEdoItemsUnfinished }).catch(
+        () => undefined,
+      );
     },
     5 * 60 * 1000,
   );

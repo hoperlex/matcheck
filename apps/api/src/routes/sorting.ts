@@ -6,9 +6,10 @@
  * (выбранные позиции окна RD). Справочник — только с сервера: категории от клиента не
  * принимаются. Ответ — `{ classification }`, ничего не сохраняется.
  *
- * Права: admin и manager (`always` в lib/permissions/route-map.ts, matrixOnly: NO —
- * галочкой не выдаётся: строки уходят во внешний сервис). `?debug=1` — сырые вызовы
- * OpenRouter, только admin: у manager поля `debug` нет даже с флагом.
+ * Права: только admin (решение владельца В4 от 08.12.2026: «Группы (бета)» остаются пробным
+ * прогоном для администратора; ранее было открыто и manager). `always` в
+ * lib/permissions/route-map.ts, matrixOnly: NO — галочкой не выдаётся: строки уходят во
+ * внешний сервис. `?debug=1` — сырые вызовы OpenRouter, тоже только admin.
  *
  * Ответы об ошибках — `{ error, message }`: 409 `sorting_disabled` (выключено в
  * «Настройках»), 404 `not_found`, 422 `sorting_no_rows` / `sorting_no_result` /
@@ -39,7 +40,7 @@ export async function sortingRoutes(rawApp: FastifyInstance): Promise<void> {
   app.post(
     '/api/v1/sorting/run',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      preHandler: [app.authenticate, app.authorize('admin')],
       schema: {
         querystring: SortingRunQuerySchema,
         body: SortingRunRequestSchema,

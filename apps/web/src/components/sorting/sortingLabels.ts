@@ -217,7 +217,7 @@ export function knownNames(classification: Classification): Map<string, string> 
   return names;
 }
 
-/** Ответ API без поля `debug`: то, что видит manager; отладка — отдельной вкладкой. */
+/** Ответ API без поля `debug`: то, что видит не-admin; отладка — отдельной вкладкой. */
 export function withoutDebug(classification: Classification): { classification: Classification } {
   const { debug: _debug, ...rest } = classification;
   return { classification: rest };

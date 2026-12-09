@@ -179,9 +179,10 @@ export async function runSorting(args: {
 
 /**
  * Флаг `?classify=1` маршрутов чтения: блок `classification` к основному ответу. Нет флага,
- * роль не admin/manager или сортировка выключена — `undefined`, ответ не меняется ни на
- * байт. Сбой самой сортировки основной ответ не ломает: ошибка в журнал (без текста — в нём
- * бывают значения запроса), блока нет.
+ * роль не admin (решение владельца В4 от 08.12.2026: «Группы (бета)» — только admin) или
+ * сортировка выключена — `undefined`, ответ не меняется ни на байт. Сбой самой сортировки
+ * основной ответ не ломает: ошибка в журнал (без текста — в нём бывают значения запроса),
+ * блока нет.
  */
 export async function classificationForRead(args: {
   db: Db;
@@ -192,7 +193,7 @@ export async function classificationForRead(args: {
   loadRows: () => Promise<SortRowInput[]>;
 }): Promise<Classification | undefined> {
   if (args.query.classify !== '1') return undefined;
-  if (args.role !== 'admin' && args.role !== 'manager') return undefined;
+  if (args.role !== 'admin') return undefined;
   try {
     if (!(await isSortingEnabled())) return undefined;
     return await runSorting({

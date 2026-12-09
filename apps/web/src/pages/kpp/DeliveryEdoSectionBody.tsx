@@ -1,9 +1,13 @@
-import { useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useMutation } from '@tanstack/react-query';
 import { Alert, Button, Collapse, Space, Spin, Tag, Typography } from 'antd';
 import { useAutoOpenKeys } from '../../shared/hooks/useAutoOpenKeys';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { formatDateRu, formatMoneyRu } from '../../shared/utils/formatRu';
+import { ApiError, api } from '../../services/api';
+import { useAuthStore } from '../../stores/auth';
 import { edoOperatorLabel, isManualUpd } from '../shared/edoOperator';
+import { EdoCategoryCell, hasCategoryCell } from './EdoCategoryCell';
 import { EdoCompareDrawer, type ComparePhoto } from './EdoCompareDrawer';
 import { deliveryNumbersText, type LinkedEdoDocument } from './LinkedEdoChips';
 import {
@@ -15,7 +19,12 @@ import {
   type FactRow,
 } from './edoSectionTotals';
 import type { SharedEdoFacts } from './useDeliveryEdoShared';
-import type { EdoItem, EdoItemsEntry, EdoItemsResponse } from './useDeliveryEdoItems';
+import type {
+  EdoCategorizationState,
+  EdoItem,
+  EdoItemsEntry,
+  EdoItemsResponse,
+} from './useDeliveryEdoItems';
 
 /**
  * Блок материалов с привязанной УПД из ЭДО/СБИС.
@@ -119,7 +128,30 @@ const columns = [
   },
 ];
 
-function itemCard(item: EdoItem) {
+// Столбец «Категория» — только у документа с автокатегоризацией (`categorization`
+// не null): у старых документов его нет совсем. Текст переносится по словам:
+// «ИЗОЛЯЦИЯ, УТЕПЛИТЕЛИ / …» в одну строку с «…» не прочитать.
+//
+// Числовые столбцы фиксированной ширины занимают 774 px, с «Категорией» — 964 px, а
+// наименование забирает остаток (раскладка `fixed`). Карточка приёмки — окно в 95 % ширины
+// (таблица в нём ≈ 1130 px на экране 1280 и ≈ 1210 на 1366), и остатка не хватало:
+// наименование сжималось до ~100 px. Поэтому у таблицы с «Категорией» есть минимальная
+// ширина: где места меньше, таблица прокручивается вбок, а наименование остаётся не уже
+// `CATEGORY_TABLE_MIN_WIDTH - 964` = 246 px.
+const CATEGORY_COLUMN_WIDTH = 190;
+const CATEGORY_TABLE_MIN_WIDTH = 1210;
+const categoryColumn = (documentState: EdoCategorizationState) => ({
+  title: 'Категория',
+  key: 'category',
+  width: CATEGORY_COLUMN_WIDTH,
+  ellipsis: false,
+  render: (_: unknown, item: EdoItem) => (
+    <EdoCategoryCell item={item} documentState={documentState} />
+  ),
+});
+
+/** `documentState` — состояние категоризации документа; null — столбца «Категория» нет. */
+function itemCard(item: EdoItem, documentState: EdoCategorizationState | null) {
   return (
     <div style={{ width: '100%' }}>
       <Typography.Text strong>№{item.lineNo ?? item.position + 1}</Typography.Text>{' '}
@@ -133,6 +165,12 @@ function itemCard(item: EdoItem) {
       <div>
         без НДС {formatMoneyRu(item.sumExVat)} · с НДС {formatMoneyRu(item.sum)}
       </div>
+      {documentState && hasCategoryCell(item) && (
+        <div style={{ marginTop: 4 }}>
+          <Typography.Text type="secondary">Категория</Typography.Text>
+          <EdoCategoryCell item={item} documentState={documentState} />
+        </div>
+      )}
     </div>
   );
 }
@@ -160,9 +198,71 @@ export type EdoFileActions = {
   onOpenPdf: (match: LinkedEdoDocument, event: MouseEvent<HTMLElement>) => void;
 };
 
+/**
+ * Что показать человеку, когда повтор категоризации отклонён. 404 приходит без
+ * `message` (`{ error: 'not_found' }`), и `api.ts` подставляет «HTTP 404»; у 409 без
+ * `message` — «Conflict». Такие заглушки не показываем: у 409 есть своё объяснение
+ * сервера, а без него — общий текст.
+ */
+function retryErrorText(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 404) return 'Привязка УПД не найдена — обновите карточку';
+    const bare = error.message === 'Conflict' || /^HTTP \d+$/.test(error.message);
+    if (error.message && !bare) return error.message;
+    if (error.status === 409) return 'Повтор уже запущен или не нужен';
+  }
+  return 'Не удалось повторить — попробуйте ещё раз';
+}
+
+/**
+ * «Повторить» для admin, когда категории УПД не получены (`failed` — попытки
+ * кончились). Повтор — на документ целиком, поэтому кнопка одна на блок УПД, а не
+ * на строку. После ответа строки перечитываются: ячейки уходят в «определяется…»
+ * и опрос (`useDeliveryEdoItems`) ведёт их дальше сам. Кнопка занята, пока строки
+ * не перечитаны: иначе второе нажатие, пришедшее раньше обновления, получило бы 409.
+ */
+function CategorizationRetry({ deliveryId, entry }: { deliveryId: string; entry: EdoItemsEntry }) {
+  const retry = useMutation({
+    mutationFn: () =>
+      api.post(`/deliveries/${deliveryId}/edo-matches/${entry.match.id}/categorization/retry`),
+    onSuccess: () => entry.refetch(),
+    // 409 — состояние документа уже иное (повтор идёт или не нужен): покажем актуальное.
+    // Текст ошибки показываем сразу, не дожидаясь перечитывания.
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) void entry.refetch();
+    },
+  });
+  return (
+    <Space size={8} wrap>
+      <Typography.Text type="secondary">Категории строк не получены</Typography.Text>
+      <Button size="small" loading={retry.isPending} onClick={() => retry.mutate()}>
+        Повторить
+      </Button>
+      {retry.isError && (
+        <Typography.Text type="danger">{retryErrorText(retry.error)}</Typography.Text>
+      )}
+    </Space>
+  );
+}
+
 /** Одна УПД из ЭДО: заголовок и строки — или то, почему строк нет. */
-function EdoDocumentLines({ entry, actions }: { entry: EdoItemsEntry; actions: EdoFileActions }) {
+function EdoDocumentLines({
+  deliveryId,
+  entry,
+  actions,
+}: {
+  deliveryId: string;
+  entry: EdoItemsEntry;
+  actions: EdoFileActions;
+}) {
   const { match, data } = entry;
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
+  const documentState = data?.categorization?.state ?? null;
+  const withCategory = documentState !== null;
+  const tableColumns = useMemo(
+    () => (documentState ? [...columns, categoryColumn(documentState)] : columns),
+    [documentState],
+  );
   const manual = isManualUpd(data?.label.operator ?? match.operator);
   // У УПД, загруженной вручную, оригинал — загруженный файл (PDF, скан, Excel).
   const xmlButton = (
@@ -186,7 +286,7 @@ function EdoDocumentLines({ entry, actions }: { entry: EdoItemsEntry; actions: E
         message="Строки УПД не загрузились"
         description="Файл УПД не получен — повторите. Факт приёмки ниже доступен как обычно."
         action={
-          <Button size="small" onClick={entry.refetch}>
+          <Button size="small" onClick={() => void entry.refetch()}>
             Повторить
           </Button>
         }
@@ -254,9 +354,10 @@ function EdoDocumentLines({ entry, actions }: { entry: EdoItemsEntry; actions: E
     body = (
       <ResponsiveTable<EdoItem>
         items={data.items}
-        columns={columns}
+        columns={tableColumns}
         rowKey={(item) => String(item.position)}
-        cardRender={itemCard}
+        cardRender={(item) => itemCard(item, documentState)}
+        scrollX={withCategory ? CATEGORY_TABLE_MIN_WIDTH : undefined}
         // Как у блоков материалов: собственный скролл у каждой таблицы
         // превратил бы карточку в набор окон.
         scrollY={false}
@@ -266,7 +367,14 @@ function EdoDocumentLines({ entry, actions }: { entry: EdoItemsEntry; actions: E
   }
   return (
     <div>
-      <Typography.Text strong>{documentTitle(entry)}</Typography.Text>
+      <Space size={12} wrap>
+        <Typography.Text strong>{documentTitle(entry)}</Typography.Text>
+        {/* Пока строки не показаны (сбой чтения файла и т. п.), «Повторить» уже занято
+            кнопкой перечитывания файла — вторую с другим смыслом не рисуем. */}
+        {isAdmin && data?.state === 'ready' && data.categorization?.state === 'failed' && (
+          <CategorizationRetry deliveryId={deliveryId} entry={entry} />
+        )}
+      </Space>
       <div style={{ marginTop: 6 }}>{body}</div>
     </div>
   );
@@ -454,7 +562,7 @@ export function DeliveryEdoSectionBody({
         const facts = shared?.get(entry.match.id);
         return (
           <Space key={entry.match.id} direction="vertical" size={4} style={{ width: '100%' }}>
-            <EdoDocumentLines entry={entry} actions={actions} />
+            <EdoDocumentLines deliveryId={deliveryId} entry={entry} actions={actions} />
             {facts && (
               <SharedEdoLine
                 entry={entry}
@@ -551,7 +659,7 @@ export function DeliveryEdoOnlyBlocks({
               const facts = shared?.get(entry.match.id);
               return facts ? (
                 <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                  <EdoDocumentLines entry={entry} actions={actions} />
+                  <EdoDocumentLines deliveryId={deliveryId} entry={entry} actions={actions} />
                   <SharedEdoLine
                     entry={entry}
                     shared={facts}
@@ -560,7 +668,7 @@ export function DeliveryEdoOnlyBlocks({
                   />
                 </Space>
               ) : (
-                <EdoDocumentLines entry={entry} actions={actions} />
+                <EdoDocumentLines deliveryId={deliveryId} entry={entry} actions={actions} />
               );
             })(),
           };

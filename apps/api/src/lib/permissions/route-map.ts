@@ -147,13 +147,25 @@ const SELF: MatrixOnlyPolicy = { mode: 'allow' };
 /** Закрыт роли без исторического доступа — выдать его галочкой нельзя. */
 const NO: MatrixOnlyPolicy = { mode: 'deny' };
 /**
- * Служебное окно RD и сортировка строк (бета): открыты admin и manager (решение
- * владельца 03.12.2026, план сортировки ред. 7) — authorize('admin', 'manager') в
- * маршруте. Страницы в матрице нет; строки документов уходят во внешний сервис,
- * поэтому другим ролям галочкой это не выдаётся.
+ * Служебное окно RD: открыто admin и manager (решение владельца 03.12.2026, план сортировки
+ * ред. 7) — authorize('admin', 'manager') в маршруте. Страницы в матрице нет; строки документов
+ * уходят во внешний сервис, поэтому другим ролям галочкой это не выдаётся.
  */
 const RD_STAFF_ONLY =
-  'Служебное окно RD и сортировка строк — admin и manager (authorize в маршруте), страницы в матрице нет и выдать галочкой нельзя.';
+  'Служебное окно RD — admin и manager (authorize в маршруте), страницы в матрице нет и выдать галочкой нельзя.';
+/**
+ * «Группы (бета)» — пробный прогон сортировки строк: только admin (решение владельца В4 от
+ * 08.12.2026, план автокатегоризации УПД; раньше был открыт и manager). authorize('admin') в
+ * маршруте; страницы в матрице нет, строки документов уходят во внешний сервис.
+ */
+const SORTING_ADMIN_ONLY =
+  'Сортировка строк («Группы (бета)») — только admin (authorize в маршруте), страницы в матрице нет и выдать галочкой нельзя.';
+/**
+ * «Повторить» автокатегоризацию УПД приёмки (этап Э2 плана автокатегоризации): только admin —
+ * authorize('admin') в маршруте. Страницы и ячейки в матрице нет, галочкой не выдаётся.
+ */
+const UPD_CATEGORIZATION_RETRY_ADMIN_ONLY =
+  'Повтор автокатегоризации УПД после сбоя — только admin (authorize в маршруте), страницы в матрице нет и выдать галочкой нельзя.';
 /** Открывается любой из перечисленных галочек. */
 const openedBy = (...openedByCells: { page: PageId; action: PageAction }[]): MatrixOnlyPolicy => ({
   mode: 'cells',
@@ -519,6 +531,11 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/deliveries/:id/edo-matches', EDO_READ],
   ['GET /api/v1/deliveries/:id/edo-matches/:matchId/file', EDO_READ],
   ['GET /api/v1/deliveries/:id/edo-matches/:matchId/items', EDO_READ],
+  // «Повторить» категории УПД после сбоя — только admin, вне матрицы (см. константу).
+  [
+    'POST /api/v1/deliveries/:id/edo-matches/:matchId/categorization/retry',
+    always(UPD_CATEGORIZATION_RETRY_ADMIN_ONLY, { matrixOnly: NO }),
+  ],
   ['GET /api/v1/deliveries/:id/edo-matches/shared', EDO_READ],
   ['GET /api/v1/deliveries/:id/edo-share-candidates', EDO_READ],
   ['GET /api/v1/deliveries/:id/edo-candidates', EDO_READ],
@@ -1067,8 +1084,8 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/admin/sort-categories', st('admin.sort_categories', 'view')],
   ['POST /api/v1/admin/sort-categories', st('admin.sort_categories', 'create')],
   ['PATCH /api/v1/admin/sort-categories/:id', st('admin.sort_categories', 'edit')],
-  // Служебное окно «Распознать в RD» и заготовка сортировки: диагностика админа
-  // без своей страницы в матрице — вне матрицы и закрыты всем, кроме admin.
+  // Служебное окно «Распознать в RD» (admin и manager) и «Группы (бета)» (только admin): диагностика
+  // без своей страницы в матрице — вне матрицы, прочим ролям галочкой не открываются.
   ['GET /api/v1/admin/rd/source-documents/:id/runs', always(RD_STAFF_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/rd/source-documents/:id/draft', always(RD_STAFF_ONLY, { matrixOnly: NO })],
   ['GET /api/v1/admin/rd/runs/:id', always(RD_STAFF_ONLY, { matrixOnly: NO })],
@@ -1076,7 +1093,7 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['POST /api/v1/admin/rd/runs/:id/send', always(RD_STAFF_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/rd/runs/:id/cancel', always(RD_STAFF_ONLY, { matrixOnly: NO })],
   ['POST /api/v1/admin/rd/runs/:id/extract', always(RD_STAFF_ONLY, { matrixOnly: NO })],
-  ['POST /api/v1/sorting/run', always(RD_STAFF_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/sorting/run', always(SORTING_ADMIN_ONLY, { matrixOnly: NO })],
   // «Заявки на доступ» единого входа su10 (routes/admin/identity-requests.ts).
   ['GET /api/v1/admin/identity-requests', st('admin.access_requests', 'view')],
   ['POST /api/v1/admin/identity-requests/sync', st('admin.access_requests', 'view')],

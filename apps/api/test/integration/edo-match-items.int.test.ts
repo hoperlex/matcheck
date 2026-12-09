@@ -25,6 +25,10 @@ import { parseUpdXml } from '../../src/domain/edo/upd.parser.js';
 import { UPD_PDF_MAX_ITEMS, UPD_PDF_MAX_XML_BYTES } from '../../src/domain/edo/upd-review-pdf.js';
 import type { AuthUser } from '../../src/plugins/auth.js';
 import type * as S3Signer from '../../src/domain/storage/s3.signer.js';
+import {
+  AUTO_UPD_ENABLED_KEY,
+  AUTO_UPD_SINCE_KEY,
+} from '../../src/domain/settings/app-settings.js';
 
 /** Файлы «хранилища» по ключу; нет ключа — чтение падает, как 404 у S3. */
 const s3 = vi.hoisted(() => ({ files: new Map<string, Buffer>() }));
@@ -41,6 +45,7 @@ vi.mock('../../src/domain/storage/s3.signer.js', async (importOriginal) => ({
 const { deliveryRoutes } = await import('../../src/routes/deliveries.js');
 const { getObject } = await import('../../src/domain/storage/s3.signer.js');
 const { readExportItems } = await import('../../src/domain/edo/linked-edo-items.js');
+const { resetExportItemsCache } = await import('../../src/domain/edo/linked-edo-items-cache.js');
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
@@ -101,6 +106,11 @@ type ItemsResponse = {
   state: string;
   totals: { totalSum: number | null; totalExVat: number | null; vatSum: number | null } | null;
   reasons: string[];
+  categorization: {
+    state: string;
+    finishedAt: string | null;
+    directoryVersion: string | null;
+  } | null;
   items: Record<string, unknown>[];
 };
 
@@ -108,6 +118,7 @@ suite('строки привязанной УПД из ЭДО (реальный 
   let app: FastifyInstance;
   let sql: ReturnType<typeof postgres>;
   let db: Db;
+  let savedSettings: { key: string; value: unknown }[] = [];
 
   const siteId = randomUUID();
   const managerId = randomUUID();
@@ -228,10 +239,19 @@ suite('строки привязанной УПД из ЭДО (реальный 
                 VALUES (${randomUUID()}, ${importCardId}, ${lineNo}, ${name}, ${qty}, 'шт',
                         ${price}, ${sum}, 22.00, 355.08)`;
     }
+
+    // Автокатегоризация: УПД теста получена в 2031 году, и любой оставшийся в базе
+    // `sorting.auto_upd_since` не позже 2031 перевёл бы её «в работу» и сломал ожидания
+    // `categorization: null`. Настройки закрепляем: сохраняем, убираем, в конце возвращаем.
+    savedSettings = await sql<{ key: string; value: unknown }[]>`
+      SELECT key, value FROM settings WHERE key IN (${AUTO_UPD_ENABLED_KEY}, ${AUTO_UPD_SINCE_KEY})`;
+    await sql`DELETE FROM settings WHERE key IN (${AUTO_UPD_ENABLED_KEY}, ${AUTO_UPD_SINCE_KEY})`;
   });
 
   beforeEach(() => {
     vi.mocked(getObject).mockClear();
+    // Маршрут кэширует разобранный файл реестра: у каждого теста — чистый кэш.
+    resetExportItemsCache();
   });
 
   afterAll(async () => {
@@ -244,6 +264,11 @@ suite('строки привязанной УПД из ЭДО (реальный 
     await sql`DELETE FROM edo_accounts WHERE id = ${accountId}`;
     await sql`DELETE FROM users WHERE id = ${managerId}`;
     await sql`DELETE FROM sites WHERE id = ${siteId}`;
+    await sql`DELETE FROM settings WHERE key IN (${AUTO_UPD_ENABLED_KEY}, ${AUTO_UPD_SINCE_KEY})`;
+    for (const row of savedSettings) {
+      await sql`INSERT INTO settings (key, value) VALUES (${row.key}, ${JSON.stringify(row.value)}::jsonb)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    }
     await sql.end({ timeout: 5 });
   });
 
@@ -292,6 +317,12 @@ suite('строки привязанной УПД из ЭДО (реальный 
                 mark: null,
                 effective: { kind: 'delivery', source: 'xml' },
               },
+        // Функцию автокатегоризации не включали (`since` нет): документ не в работе, поля есть всегда.
+        categoryStatus: 'not_categorized',
+        categoryReason: null,
+        category: null,
+        subcategory: null,
+        subcategorySkipped: null,
       })),
     );
     // Тип УПД и версия документа для записи правки.
@@ -299,6 +330,7 @@ suite('строки привязанной УПД из ЭДО (реальный 
       composition: 'mixed',
       documentVersion: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
+    expect(body.categorization).toBeNull();
     // Узнаваемые значения, чтобы сравнение не прошло на двух пустых массивах.
     expect(body.items).toHaveLength(2);
     expect(body.items[0]).toMatchObject({
@@ -309,6 +341,44 @@ suite('строки привязанной УПД из ЭДО (реальный 
     expect(body.items[1]).toMatchObject({ nameRaw: 'Доставка', itemKind: 3 });
     // Срок на чтение передан в хранилище.
     expect(getObject).toHaveBeenCalledWith(s3Key, { signal: expect.any(AbortSignal) });
+  });
+
+  it('повторное открытие той же УПД в пределах срока не читает файл из хранилища (опрос раз в 4 с)', async () => {
+    const { matchId, s3Key } = await linkedExport({});
+    const first = (await getItems(matchId)).json() as ItemsResponse;
+    expect(first.state).toBe('ready');
+    expect(getObject).toHaveBeenCalledTimes(1);
+    expect(getObject).toHaveBeenCalledWith(s3Key, { signal: expect.any(AbortSignal) });
+
+    // Опрос портала: ответ тот же, хранилище не трогается.
+    for (let i = 0; i < 3; i += 1) {
+      const again = (await getItems(matchId)).json() as ItemsResponse;
+      expect(again).toEqual(first);
+    }
+    expect(getObject).toHaveBeenCalledTimes(1);
+  });
+
+  it('файл не разбирается (parse_failed): итог детерминирован — опрос не читает хранилище заново', async () => {
+    const { matchId } = await linkedExport({ xml: '<?xml version="1.0"?><Другое/>' });
+    const first = (await getItems(matchId)).json() as ItemsResponse;
+    expect(first).toMatchObject({ state: 'parse_failed', items: [] });
+    expect(getObject).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 3; i += 1) {
+      expect(((await getItems(matchId)).json() as ItemsResponse).state).toBe('parse_failed');
+    }
+    expect(getObject).toHaveBeenCalledTimes(1);
+  });
+
+  it('сбой хранилища не кэшируется: следующий запрос снова читает файл и отдаёт строки', async () => {
+    const { matchId } = await linkedExport({});
+    vi.mocked(getObject).mockRejectedValueOnce(new Error('S3 недоступен'));
+    const failed = (await getItems(matchId)).json() as ItemsResponse;
+    expect(failed).toMatchObject({ state: 'storage_failed', items: [] });
+
+    const ok = (await getItems(matchId)).json() as ItemsResponse;
+    expect(ok.state).toBe('ready');
+    expect(ok.items).toHaveLength(2);
+    expect(getObject).toHaveBeenCalledTimes(2);
   });
 
   it('каждый сбой — свой state; подпись есть, итогов и строк нет', async () => {

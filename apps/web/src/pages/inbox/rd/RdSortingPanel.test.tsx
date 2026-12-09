@@ -3,7 +3,10 @@
  * Сортировка позиций в окне RD: панель «На сортировку» (число позиций, «Назад», «Сортировать» →
  * `POST /sorting/run` с `{ rows }`, результат прямо в панели) и кнопки вкладки «Документ»
  * («Сортировать строки» — все позиции сразу, «На сортировку (N)» — отмеченные; обе — только
- * при `sortingEnabled`). Подмена — `services/api`: сервер в тестах не нужен.
+ * при `sortingEnabled` и только у admin: у manager окно RD есть, а сортировки в нём нет).
+ * Подмена — `services/api`: сервер в тестах не нужен. Сама панель роль не проверяет — вход в неё
+ * закрыт во вкладке «Документ»; не-admin роль в тестах панели нужна, чтобы проверить, что
+ * `debug` не запрашивается.
  */
 import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -27,7 +30,7 @@ configure({ asyncUtilTimeout: 8_000 });
 const { apiGet, apiPost, state } = vi.hoisted(() => ({
   apiGet: vi.fn(),
   apiPost: vi.fn(),
-  state: { role: 'manager' },
+  state: { role: 'observer' },
 }));
 
 vi.mock('../../../services/api', () => {
@@ -76,7 +79,7 @@ const ROWS: SortingInputRow[] = itemsToSortingRows(
 let settings: AppSettings;
 
 beforeEach(() => {
-  state.role = 'manager';
+  state.role = 'observer';
   settings = SETTINGS;
   apiGet.mockReset().mockImplementation(async (url: string) => {
     if (url === '/admin/settings') return settings;
@@ -137,7 +140,7 @@ describe('панель «На сортировку»', () => {
 
     expect(await screen.findByLabelText('JSON ответа сортировки')).toBeTruthy();
     expect(screen.getByText('Бетон В25 П4 F150 W6')).toBeTruthy();
-    // у manager вкладок нет
+    // у не-admin вкладок нет
     expect(screen.queryByRole('tab', { name: 'Отладка' })).toBeNull();
     // можно отсортировать заново и вернуться
     expect(sortButton().textContent).toBe('Сортировать заново');
@@ -197,6 +200,10 @@ describe('панель «На сортировку»', () => {
 });
 
 describe('вкладка «Документ» окна RD', () => {
+  beforeEach(() => {
+    state.role = 'admin';
+  });
+
   function renderTabs() {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const run = doneRun({ extractions: [attempt(1)] });
@@ -253,6 +260,22 @@ describe('вкладка «Документ» окна RD', () => {
     expect(await screen.findByText('Цемент М500')).toBeTruthy();
     expect(toPanel().textContent).toBe('На сортировку (1)');
   });
+
+  it.each(['manager', 'monitor', 'observer'])(
+    '%s: окно RD есть, а кнопок сортировки и отметок нет — и настройки не запрашиваются',
+    async (role) => {
+      state.role = role;
+      renderTabs();
+      fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
+      await screen.findByText('Цемент М500');
+      await new Promise((r) => setTimeout(r, 50));
+      expect(screen.queryByRole('button', { name: 'Сортировать строки' })).toBeNull();
+      expect(screen.queryByRole('button', { name: /На сортировку/ })).toBeNull();
+      expect(active().querySelector('input[type=checkbox]')).toBeNull();
+      expect(apiGet).not.toHaveBeenCalledWith('/admin/settings');
+      expect(apiPost).not.toHaveBeenCalled();
+    },
+  );
 
   it('сортировка выключена в настройках — кнопок и отметок нет', async () => {
     settings = { ...SETTINGS, sortingEnabled: false };

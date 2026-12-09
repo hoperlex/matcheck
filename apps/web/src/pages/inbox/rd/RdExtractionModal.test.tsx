@@ -62,6 +62,13 @@ configure({ asyncUtilTimeout: 8_000 });
 
 const apiGet = vi.fn();
 const apiPost = vi.fn();
+/** Роль человека: окно RD открыто admin и manager, а сортировка строк — только admin. */
+const auth = { role: 'admin' };
+
+vi.mock('../../../stores/auth', () => ({
+  useAuthStore: (selector: (s: unknown) => unknown) =>
+    selector({ user: { id: 'u1', role: auth.role } }),
+}));
 
 vi.mock('../../../services/api', () => {
   class ApiError extends Error {
@@ -100,15 +107,17 @@ const getCalls = (path: string) => apiGet.mock.calls.filter((c) => c[0] === path
 const postCalls = (path: string) => apiPost.mock.calls.filter((c) => c[0] === path).length;
 const extractPath = (runId: string) => `/admin/rd/runs/${runId}/extract`;
 
+/** Сортировка строк открыта только admin, а он ходит с `?debug=1`: принимаем оба пути. */
+const isSortingRun = (url: unknown) => url === '/sorting/run' || url === '/sorting/run?debug=1';
+
 /** Сервер сортировки строк: `POST /sorting/run` отвечает готовым блоком `classification`. */
 function serverSorts() {
   apiPost.mockImplementation(async (url: string) => {
-    if (url !== '/sorting/run') throw new Error(`unexpected POST ${url}`);
+    if (!isSortingRun(url)) throw new Error(`unexpected POST ${url}`);
     return { classification: sortingClassification() };
   });
 }
-const sortingBodies = () =>
-  apiPost.mock.calls.filter((c) => c[0] === '/sorting/run').map((c) => c[1]);
+const sortingBodies = () => apiPost.mock.calls.filter((c) => isSortingRun(c[0])).map((c) => c[1]);
 
 beforeEach(() => {
   apiGet.mockReset().mockImplementation(async (url: string) => {
@@ -144,6 +153,7 @@ beforeEach(() => {
     throw new Error(`unexpected GET ${url}`);
   });
   apiPost.mockReset();
+  auth.role = 'admin';
   setWorld([]);
 });
 
@@ -1424,6 +1434,22 @@ describe('окно «Распознать в RD» — вкладки резул�
     fireEvent.click(screen.getByRole('button', { name: 'Назад' }));
     expect(await within(activePanel()).findByText('Цемент М500')).toBeTruthy();
     expect(sort().textContent).toBe('На сортировку (2)');
+  });
+
+  it('manager: окно RD и позиции есть, а кнопок и отметок сортировки нет; настройки не запрашиваются', async () => {
+    auth.role = 'manager';
+    multiFileWorld();
+    serverSorts();
+    renderModal();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Документ' }));
+    await within(activePanel()).findByText('Цемент М500');
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(screen.queryByRole('button', { name: 'Сортировать строки' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /На сортировку/ })).toBeNull();
+    expect(activePanel().querySelector('input[type=checkbox]')).toBeNull();
+    expect(getCalls('/admin/settings')).toBe(0);
+    expect(sortingBodies()).toHaveLength(0);
   });
 
   it('«Сортировать строки»: все позиции выбранной попытки разом', async () => {

@@ -20,8 +20,16 @@ export const RD_OR_MODEL_KEY = 'rd.or_model';
  */
 export const RD_OR_DEFAULT_MODEL = 'google/gemini-3-flash-preview';
 
-export async function getSetting<T>(key: string, fallback: T): Promise<T> {
-  const [row] = await db
+/**
+ * Читает настройку. `exec` — чем читать: по умолчанию боевое подключение; маршрут, у которого
+ * уже есть своё (`app.db`), передаёт его (так же работают тесты со своей базой).
+ */
+export async function getSetting<T>(
+  key: string,
+  fallback: T,
+  exec: Pick<typeof db, 'select'> = db,
+): Promise<T> {
+  const [row] = await exec
     .select({ value: settings.value })
     .from(settings)
     .where(eq(settings.key, key))
@@ -247,13 +255,16 @@ function parseAutoUpdSince(raw: unknown): string | null {
 }
 
 /**
- * Действующие настройки автокатегоризации УПД. Чтение не бросает: не boolean в `enabled` —
- * выключено; `since`, который не полное время ISO-8601 с поясом, — null (ручная правка БД).
+ * Действующие настройки автокатегоризации УПД (`exec` — как у `getSetting`). Чтение не бросает:
+ * не boolean в `enabled` — выключено; `since`, который не полное время ISO-8601 с поясом, —
+ * null (ручная правка БД).
  */
-export async function getAutoUpdSettings(): Promise<AutoUpdSettings> {
+export async function getAutoUpdSettings(
+  exec: Pick<typeof db, 'select'> = db,
+): Promise<AutoUpdSettings> {
   const [enabled, since] = await Promise.all([
-    getSetting<unknown>(AUTO_UPD_ENABLED_KEY, null),
-    getSetting<unknown>(AUTO_UPD_SINCE_KEY, null),
+    getSetting<unknown>(AUTO_UPD_ENABLED_KEY, null, exec),
+    getSetting<unknown>(AUTO_UPD_SINCE_KEY, null, exec),
   ]);
   return { enabled: enabled === true, since: parseAutoUpdSince(since) };
 }

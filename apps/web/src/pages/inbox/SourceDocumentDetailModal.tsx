@@ -293,7 +293,7 @@ export function SourceDocumentDetailModal({
   const [edit, setEdit] = useState<EditForm | null>(null);
   const [llmDrawerOpen, setLlmDrawerOpen] = useState(false);
   const [rdOpen, setRdOpen] = useState(false);
-  // «Группы (бета)» — сортировка строк по «Категориям материалов» (admin и manager, если
+  // «Группы (бета)» — сортировка строк по «Категориям материалов» (только admin, если
   // включена в «Настройках»). Результат живёт в мутации, видимость окна — отдельно:
   // сброс и возврат фокуса — в afterClose (вложенная модалка ломает ESC внешней).
   const canSort = canUseSorting(role);

@@ -37,7 +37,7 @@ import {
  * Сортировщик идёт в два захода (план `temp/material-groups/plan-two-pass.md`, ред. 3): у
  * категории и подкатегории — своя уверенность в своей колонке, «Статус» — итог строки.
  *
- * У admin — вкладки «Результат» | «Отладка» (сырые вызовы OpenRouter); у manager вкладок нет.
+ * У admin — вкладки «Результат» | «Отладка» (сырые вызовы OpenRouter); у остальных ролей вкладок нет.
  * Ничего не сохраняется: компонент только показывает ответ.
  */
 export function SortingResultView({ classification }: { classification: Classification }) {

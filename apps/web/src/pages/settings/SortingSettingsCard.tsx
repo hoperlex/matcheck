@@ -181,7 +181,7 @@ export function SortingSettingsCard({
       <Typography.Paragraph type="secondary">
         Строки распознанных документов раскладываются по справочнику «Категории материалов» моделью
         решений OpenRouter: кнопка «Группы (бета)» в карточке документа и сортировка позиций в окне
-        «Распознать в RD» (admin и manager). Результат нигде не сохраняется.
+        «Распознать в RD» (только admin). Результат нигде не сохраняется.
       </Typography.Paragraph>
       <Form layout="vertical">
         <Form.Item

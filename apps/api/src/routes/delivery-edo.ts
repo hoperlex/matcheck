@@ -44,13 +44,21 @@ import {
 } from '../domain/operations/edo-share.js';
 import { toIsoDate } from '../domain/edo/export-upd.js';
 import { edoGroupHasImported, edoGroupLinks, lockEdoDocGroup } from '../domain/edo/export-twins.js';
-import { readExportItems, readImportedItems } from '../domain/edo/linked-edo-items.js';
+import { readImportedItems } from '../domain/edo/linked-edo-items.js';
+import { readExportItemsCached } from '../domain/edo/linked-edo-items-cache.js';
 import { indexExportLinesQuietly, isIndexable } from '../domain/edo/export-line-index.js';
 import {
   documentExpenseView,
   type DocumentExpenseView,
   type LineExpenseView,
 } from '../domain/expenses/marks.js';
+import { notifyDocumentDeliveries } from '../domain/upd-categorization/notify.js';
+import {
+  attachPortalCategories,
+  portalCategorization,
+  readDocumentCategorization,
+} from '../domain/upd-categorization/portal.js';
+import { retryFailed } from '../domain/upd-categorization/store.js';
 import { decodeXmlBuffer } from '../domain/edo/upd-xml-decode.js';
 import { parseUpdXml, type UpdParsed } from '../domain/edo/upd.parser.js';
 import {
@@ -254,9 +262,29 @@ const LinkedEdoDocumentSchema = z.object({
 const nullableNumber = z.number().nullable();
 
 /**
+ * Категории строк УПД (автокатегоризация, domain/upd-categorization/portal.ts). Поля ЯВНО в
+ * схеме ответа: zod-схема ответа молча обрезает ключи, которых в ней нет.
+ */
+const CategoryRefSchema = z.object({
+  code: z.string(),
+  name: z.string(),
+  confidence: z.number().nullable(),
+});
+
+const CategorizationStateSchema = z.object({
+  state: z.enum(['pending', 'done', 'failed', 'skipped']),
+  // Окончание последнего прогона — только у закрытого документа; при `pending` всегда null.
+  finishedAt: z.string().nullable(),
+  directoryVersion: z.string().nullable(),
+});
+
+/**
  * Строки привязанной УПД для блока материалов (domain/edo/linked-edo-items.ts).
  * Подпись — из реестра или карточки и есть всегда; итоги и строки — из разбора
  * файла и при сбое пусты. null у числа — «неизвестно», не ноль.
+ *
+ * `categorization` и поля `category*` строк есть ВСЕГДА (в том числе у старых документов и
+ * при сбоях разбора): значения — в domain/upd-categorization/portal.ts.
  */
 const LinkedEdoItemsSchema = z.object({
   matchId: z.string().uuid(),
@@ -273,6 +301,8 @@ const LinkedEdoItemsSchema = z.object({
     .object({ totalSum: nullableNumber, totalExVat: nullableNumber, vatSum: nullableNumber })
     .nullable(),
   reasons: z.array(z.string()),
+  // null — документ не в работе у автокатегоризации (старый): столбца «Категория» нет.
+  categorization: CategorizationStateSchema.nullable(),
   items: z.array(
     z.object({
       position: z.number().int(),
@@ -290,6 +320,19 @@ const LinkedEdoItemsSchema = z.object({
       productCode: z.string().nullable(),
       // Доп. услуга: правило, правка диспетчера, итог (domain/expenses).
       expense: LineExpenseSchema,
+      categoryStatus: z.enum([
+        'classified',
+        'low_confidence',
+        'unclassified',
+        'service',
+        'failed',
+        'pending',
+        'not_categorized',
+      ]),
+      categoryReason: z.string().nullable(),
+      category: CategoryRefSchema.nullable(),
+      subcategory: CategoryRefSchema.nullable(),
+      subcategorySkipped: z.enum(['no_subcategories', 'category_not_assigned']).nullable(),
     }),
   ),
   // Версия документа для записи правки; null — строки не разобраны.
@@ -318,6 +361,9 @@ function withExpense<T extends { items: object[] }>(
     composition: expense.composition,
   };
 }
+
+/** Ответ «Повторить»: состояние документа после возврата в очередь (всегда `pending`). */
+const CategorizationRetryResponseSchema = z.object({ categorization: CategorizationStateSchema });
 
 const ShareCandidatesSchema = z.object({
   document: z.object({
@@ -609,7 +655,9 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           .where(eq(edoExportDocuments.id, match.exportDocumentId))
           .limit(1);
         if (!document) return reply.code(404).send({ error: 'not_found' });
-        const result = await readExportItems(document, { log: req.log });
+        // Портал переспрашивает строки раз в 4 с, пока категории `pending`: разобранный файл
+        // реестра (он неизменен) кэшируется на несколько минут, чтобы не читать S3 каждый раз.
+        const result = await readExportItemsCached(document, { log: req.log });
         // Индекс строк для лёгкого режима ② — лениво, раз на документ; сбой только в лог.
         await indexExportLinesQuietly(app.db, document, result, req.log);
         const expense = await documentExpenseView(
@@ -617,6 +665,14 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           { kind: 'export', id: document.id },
           isIndexable(result) ? result.items : null,
           document.contentSha256,
+        );
+        const lines = withExpense(result, expense);
+        // Категории — и при сбое чтения файла (строк нет, состояние документа всё равно есть).
+        const categories = await attachPortalCategories(
+          app.db,
+          { exportDocumentId: match.exportDocumentId, sourceDocumentId: null },
+          lines.items,
+          req.log,
         );
         return {
           matchId: match.id,
@@ -627,7 +683,9 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
             docDate: document.docDate?.toISOString().slice(0, 10) ?? null,
             correctionNumber: document.correctionNumber,
           },
-          ...withExpense(result, expense),
+          ...lines,
+          categorization: categories.categorization,
+          items: categories.items,
         };
       }
 
@@ -665,6 +723,14 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
         result.state === 'ready' || result.state === 'incomplete' ? result.items : null,
         null,
       );
+      const lines = withExpense(result, expense);
+      // Категории — и пока УПД распознаётся / не распозналась (строк нет, документ в работе).
+      const categories = await attachPortalCategories(
+        app.db,
+        { exportDocumentId: null, sourceDocumentId: match.sourceDocumentId },
+        lines.items,
+        req.log,
+      );
       return {
         matchId: match.id,
         source: 'import' as const,
@@ -674,7 +740,89 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           docDate: card.docDate?.toISOString().slice(0, 10) ?? null,
           correctionNumber: null,
         },
-        ...withExpense(result, expense),
+        ...lines,
+        categorization: categories.categorization,
+        items: categories.items,
+      };
+    },
+  );
+
+  // «Повторить» категоризацию УПД после сбоя (admin). Документ `failed` возвращается в очередь:
+  // исполнитель сам досылает в модель только строки `failed` и строки без итога, готовые
+  // категории остаются. Привязка ищется так же, как у маршрута строк выше (приёмка + привязка).
+  //  - 404 — такой привязки у приёмки нет;
+  //  - 409 — документ не в работе (старый), в очереди его ещё нет или он не `failed`, в том числе
+  //    когда другое нажатие успело раньше (одно из двух одновременных получает 200);
+  //  - 200 `{ categorization }` — состояние `pending`; приёмки документа оповещаются `delivery_updated`.
+  app.post(
+    '/api/v1/deliveries/:id/edo-matches/:matchId/categorization/retry',
+    {
+      preHandler: [app.authenticate, app.authorize('admin')],
+      schema: {
+        params: z.object({ id: z.string().uuid(), matchId: z.string().uuid() }),
+        response: {
+          200: CategorizationRetryResponseSchema,
+          404: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+        },
+      },
+    },
+    async (req, reply) => {
+      const [match] = await app.db
+        .select({
+          sourceDocumentId: deliveryEdoMatches.sourceDocumentId,
+          exportDocumentId: deliveryEdoMatches.exportDocumentId,
+        })
+        .from(deliveryEdoMatches)
+        .where(
+          and(
+            eq(deliveryEdoMatches.id, req.params.matchId),
+            eq(deliveryEdoMatches.deliveryId, req.params.id),
+          ),
+        )
+        .limit(1);
+      if (!match) return reply.code(404).send({ error: 'not_found' });
+
+      const state = await readDocumentCategorization(app.db, match);
+      if (!state.inScope) {
+        return reply.code(409).send({
+          error: 'categorization_not_in_scope',
+          message:
+            'Категории для этой УПД не определяются: функция не включалась или документ получен до её включения',
+        });
+      }
+      if (!state.row) {
+        return reply.code(409).send({
+          error: 'categorization_not_started',
+          message: 'Категории этой УПД ещё не начали определяться',
+        });
+      }
+      if (state.row.status !== 'failed') {
+        return reply.code(409).send({
+          error: 'categorization_not_failed',
+          message: 'Повторить можно только после сбоя определения категорий',
+        });
+      }
+
+      // Условный UPDATE: из двух одновременных нажатий документ вернёт одно, второе увидит
+      // уже не `failed`.
+      const retried = await retryFailed(app.db, state.docKey);
+      if (!retried) {
+        return reply.code(409).send({
+          error: 'categorization_not_failed',
+          message: 'Повторить можно только после сбоя определения категорий',
+        });
+      }
+      // После коммита: приёмки документа (их может быть несколько) перечитают состояние.
+      await notifyDocumentDeliveries(app.db, match, req.log);
+      // Документ снова `pending`: прошлое `finishedAt` (оно остаётся в базе) не отдаётся.
+      return {
+        categorization: portalCategorization({
+          id: state.row.id,
+          status: 'pending',
+          finishedAt: retried.finishedAt,
+          directoryVersion: retried.directoryVersion,
+        }),
       };
     },
   );

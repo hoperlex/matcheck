@@ -4,9 +4,10 @@
  * (она в NEVER_GRANTABLE), поэтому проверка — отдельная, на настоящем плагине
  * прав и с тем же allow-list маршрутов, что в бою.
  *
- * Служебные маршруты RD и сортировки строк (`always`, matrixOnly: NO) страницы в
- * матрице не имеют: их открывает только authorize('admin', 'manager') (решение
- * владельца 03.12), а галочка любой другой страницы их не открывает прочим ролям.
+ * Служебные маршруты RD (`always`, matrixOnly: NO) страницы в матрице не имеют: их открывает
+ * только authorize('admin', 'manager') (решение владельца 03.12), а галочка любой другой
+ * страницы их не открывает прочим ролям. «Группы (бета)» — `POST /api/v1/sorting/run` — только
+ * authorize('admin') (решение владельца В4, 08.12.2026): manager получает 403, как и прочие.
  *
  * Контроль: та же принудительная строка для расширяемой страницы (почта)
  * маршрут ОТКРЫВАЕТ — значит 403 ниже даёт именно запрет страницы, а не
@@ -56,10 +57,15 @@ const RD_ROUTES: [string, string][] = [
   ['POST', '/api/v1/admin/rd/runs/:id/send'],
   ['POST', '/api/v1/admin/rd/runs/:id/cancel'],
   ['POST', '/api/v1/admin/rd/runs/:id/extract'],
-  ['POST', '/api/v1/sorting/run'],
 ];
 
-const ROUTES = [...SORT_CATEGORY_ROUTES, ...RD_ROUTES];
+/** «Группы (бета)» и «Повторить» автокатегоризацию — только admin. */
+const ADMIN_ONLY_ROUTES: [string, string][] = [
+  ['POST', '/api/v1/sorting/run'],
+  ['POST', '/api/v1/deliveries/:id/edo-matches/:matchId/categorization/retry'],
+];
+
+const ROUTES = [...SORT_CATEGORY_ROUTES, ...RD_ROUTES, ...ADMIN_ONLY_ROUTES];
 
 async function buildApp(overrides: Row[], role: UserRole = 'manager'): Promise<FastifyInstance> {
   process.env.PERMISSIONS_ENFORCE = '1';
@@ -105,7 +111,7 @@ async function buildApp(overrides: Row[], role: UserRole = 'manager'): Promise<F
     instance.route({
       method: method as 'GET',
       url,
-      // Как в бою: окно RD и сортировка — admin и manager, справочник и почта — admin.
+      // Как в бою: окно RD — admin и manager; сортировка, «Повторить», справочник и почта — admin.
       preHandler: [
         RD_ROUTES.some(([m, u]) => m === method && u === url)
           ? authorize('admin', 'manager')
@@ -147,7 +153,7 @@ describe('Категории сортировки не выдаются мене
   );
 });
 
-describe('служебные маршруты RD и сортировки закрыты всем, кроме admin и manager', () => {
+describe('служебные маршруты RD закрыты всем, кроме admin и manager', () => {
   it.each(RD_ROUTES)(
     '%s %s — monitor 403 даже при выданных документах и категориях сортировки',
     async (method, url) => {
@@ -163,4 +169,56 @@ describe('служебные маршруты RD и сортировки зак�
       expect(res.statusCode).toBe(403);
     },
   );
+
+  it.each(RD_ROUTES)('%s %s — manager проходит (окно RD открыто manager)', async (method, url) => {
+    app = await buildApp([], 'manager');
+    const res = await app.inject({
+      method: method as 'GET',
+      url: url.replace(':id', ID),
+      payload: method === 'GET' ? undefined : {},
+    });
+    expect(res.statusCode).toBe(200);
+  });
+});
+
+describe('«Группы (бета)» и «Повторить» категории УПД — только admin', () => {
+  it.each(ADMIN_ONLY_ROUTES)(
+    '%s %s — manager 403, в том числе при выданных документах и категориях сортировки',
+    async (method, url) => {
+      app = await buildApp(
+        [
+          forced('admin.sort_categories'),
+          forced('documents.list'),
+          forced('operations.deliveries'),
+        ],
+        'manager',
+      );
+      const res = await app.inject({
+        method: method as 'GET',
+        url: url.replace(':id', ID).replace(':matchId', ID),
+        payload: method === 'GET' ? undefined : {},
+      });
+      expect(res.statusCode).toBe(403);
+    },
+  );
+
+  it.each(ADMIN_ONLY_ROUTES)('%s %s — monitor 403', async (method, url) => {
+    app = await buildApp([forced('documents.list', 'monitor')], 'monitor');
+    const res = await app.inject({
+      method: method as 'GET',
+      url: url.replace(':id', ID).replace(':matchId', ID),
+      payload: method === 'GET' ? undefined : {},
+    });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it.each(ADMIN_ONLY_ROUTES)('%s %s — admin проходит', async (method, url) => {
+    app = await buildApp([], 'admin');
+    const res = await app.inject({
+      method: method as 'GET',
+      url: url.replace(':id', ID).replace(':matchId', ID),
+      payload: method === 'GET' ? undefined : {},
+    });
+    expect(res.statusCode).toBe(200);
+  });
 });

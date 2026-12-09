@@ -13,7 +13,7 @@ vi.setConfig({ testTimeout: 30_000 });
 
 vi.mock('../../stores/auth', () => ({
   useAuthStore: (selector: (s: unknown) => unknown) =>
-    selector({ user: { id: 'u1', role: 'manager' } }),
+    selector({ user: { id: 'u1', role: 'admin' } }),
 }));
 
 const { SortingModal } = await import('./SortingOutcome');
