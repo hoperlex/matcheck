@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { settings } from '../../db/schema.js';
 import {
@@ -212,4 +212,69 @@ export async function setSortingSettings(patch: Partial<SortingSettings>): Promi
     const value = patch[key];
     if (value !== undefined) await setSetting(SORTING_SETTING_KEYS[key], value);
   }
+}
+
+// ─────────────────────── автокатегоризация УПД приёмок ───────────────────────
+
+/** Ключи таблицы `settings` автокатегоризации УПД (план «Автокатегоризация УПД», раздел 3.4). */
+export const AUTO_UPD_ENABLED_KEY = 'sorting.auto_upd_enabled';
+export const AUTO_UPD_SINCE_KEY = 'sorting.auto_upd_since';
+
+export interface AutoUpdSettings {
+  /** Включена ли автокатегоризация; по умолчанию выключена. */
+  enabled: boolean;
+  /**
+   * Момент первого включения (ISO-время по часам БД, UTC). Документ «новый», если получен
+   * (ЭДО) или загружен (ручная УПД) не раньше. Ставится один раз и больше не сдвигается:
+   * ни выключение, ни повторное включение его не трогают. null — функцию ещё не включали
+   * (либо в БД испорченное значение): новых документов нет.
+   */
+  since: string | null;
+}
+
+/** Полное время ISO-8601: дата, время и пояс (`Z` или смещение); одна дата не подходит. */
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Значение `since` из БД: полное время ISO-8601 с поясом, приведённое к UTC
+ * (`toISOString()`); всё остальное (только дата, `Date#toString()`, мусор, несуществующая
+ * дата) — null.
+ */
+function parseAutoUpdSince(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !ISO_TIMESTAMP_RE.test(raw)) return null;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
+/**
+ * Действующие настройки автокатегоризации УПД. Чтение не бросает: не boolean в `enabled` —
+ * выключено; `since`, который не полное время ISO-8601 с поясом, — null (ручная правка БД).
+ */
+export async function getAutoUpdSettings(): Promise<AutoUpdSettings> {
+  const [enabled, since] = await Promise.all([
+    getSetting<unknown>(AUTO_UPD_ENABLED_KEY, null),
+    getSetting<unknown>(AUTO_UPD_SINCE_KEY, null),
+  ]);
+  return { enabled: enabled === true, since: parseAutoUpdSince(since) };
+}
+
+/**
+ * Включает / выключает автокатегоризацию. При включении `since` ставится временем БД
+ * `now()` только если его ещё нет: вставка `ON CONFLICT DO NOTHING` атомарна, два
+ * одновременных первых включения момент не сдвинут, повторное включение тоже. `since`
+ * пишется раньше `enabled`: исполнитель, увидевший «включено», всегда видит и момент.
+ * Выключение `since` не трогает. Маршрут PUT настроек подключит Э3.
+ */
+export async function setAutoUpdEnabled(enabled: boolean): Promise<AutoUpdSettings> {
+  if (enabled) {
+    await db
+      .insert(settings)
+      .values({
+        key: AUTO_UPD_SINCE_KEY,
+        value: sql`to_jsonb(to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`,
+      })
+      .onConflictDoNothing({ target: settings.key });
+  }
+  await setSetting<boolean>(AUTO_UPD_ENABLED_KEY, enabled);
+  return getAutoUpdSettings();
 }

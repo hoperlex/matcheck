@@ -7,7 +7,8 @@
  * строк, вызовы (всего и по заходам), токены, стоимость, время, код ошибки. Наименований,
  * ответов и `debug` в журнале нет.
  *
- * Вызовы OpenRouter идут в обработчике API (не в цикле воркера).
+ * Вызовы OpenRouter идут в обработчике API; единственное исключение — фоновая
+ * автокатегоризация УПД (`source: 'upd_auto'`, цикл воркера с одним документом за раз).
  */
 import type { FastifyBaseLogger } from 'fastify';
 import {
@@ -26,8 +27,8 @@ import { buildSortDirectory, type SortDirectory } from './directory.js';
 import type { OpenRouterEndpoint } from './openrouter-endpoint.js';
 import { classifyRows, SORTER_DEFAULTS, type SortRowInput } from './sorter.js';
 
-/** Откуда строки — для учёта в журнале. */
-export type SortingSource = 'source_document' | 'rd_run' | 'rows';
+/** Откуда строки — для учёта в журнале. `upd_auto` — фоновая автокатегоризация УПД приёмок (воркер). */
+export type SortingSource = 'source_document' | 'rd_run' | 'rows' | 'upd_auto';
 
 export async function isSortingEnabled(): Promise<boolean> {
   return (await getSortingSettings()).enabled;
@@ -186,7 +187,7 @@ export async function classificationForRead(args: {
   db: Db;
   query: SortingReadQuery;
   role: string | undefined;
-  source: Exclude<SortingSource, 'rows'>;
+  source: Exclude<SortingSource, 'rows' | 'upd_auto'>;
   log: FastifyBaseLogger;
   loadRows: () => Promise<SortRowInput[]>;
 }): Promise<Classification | undefined> {

@@ -1177,6 +1177,13 @@
       "when": 1799600000000,
       "tag": "0168_rd_ocr_v1",
       "breakpoints": true
+    },
+    {
+      "idx": 169,
+      "version": "7",
+      "when": 1799700000000,
+      "tag": "0169_upd_categorizations",
+      "breakpoints": true
     }
   ]
 }

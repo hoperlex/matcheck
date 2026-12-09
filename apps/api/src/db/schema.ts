@@ -3957,3 +3957,125 @@ export const onecDetectionState = pgTable(
   },
   (t) => [check('onec_detection_state_singleton', sql`${t.id} = 1`)],
 );
+
+// ─── Автокатегоризация строк юридических УПД (0169) ────────────────────────
+
+export type UpdCategorizationStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+
+export type UpdCategorizationLineStatus =
+  | 'classified'
+  | 'low_confidence'
+  | 'unclassified'
+  | 'service'
+  | 'failed';
+
+export type UpdCategorizationSubcategorySkipped = 'no_subcategories' | 'category_not_assigned';
+
+/**
+ * Очередь и итог автокатегоризации: одна строка на ДОКУМЕНТ (УПД из ЭДО или ручную /
+ * импортированную карточку), не на привязку к приёмке. `doc_key` — `edo:<uuid>` или
+ * `src:<uuid>`, как у lineOwners в verified-body.ts. Исполнитель берёт документ с арендой
+ * (`lease_token`, `lease_until`); запись результата без своего токена отклоняется.
+ * Все времена ставит БД. Миграция 0169; функция выключена настройкой sorting.auto_upd_enabled.
+ */
+export const updCategorizations = pgTable(
+  'upd_categorizations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    docKey: text('doc_key').notNull(),
+    exportDocumentId: uuid('export_document_id').references(() => edoExportDocuments.id, {
+      onDelete: 'cascade',
+    }),
+    sourceDocumentId: uuid('source_document_id').references(() => sourceDocuments.id, {
+      onDelete: 'cascade',
+    }),
+    status: text('status').$type<UpdCategorizationStatus>().notNull().default('pending'),
+    /** +1 при каждой записи результатов; входит в отпечаток ② (этап Э3). */
+    revision: integer('revision').notNull().default(0),
+    enrolledAt: timestamp('enrolled_at', { withTimezone: true }).notNull().defaultNow(),
+    attempts: integer('attempts').notNull().default(0),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    leaseToken: uuid('lease_token'),
+    leaseUntil: timestamp('lease_until', { withTimezone: true }),
+    lastErrorCode: text('last_error_code'),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    directoryVersion: text('directory_version'),
+    decisionModel: text('decision_model'),
+    thresholds: jsonb('thresholds').$type<unknown>(),
+    /** Только src:: подпись набора строк при последнем прогоне. */
+    linesSignature: text('lines_signature'),
+    calls: integer('calls').notNull().default(0),
+    inputTokens: integer('input_tokens').notNull().default(0),
+    /** numeric приходит строкой. */
+    costUsd: numeric('cost_usd', { precision: 12, scale: 6 }).notNull().default('0'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('upd_categorizations_doc_key_uq').on(t.docKey),
+    check(
+      'upd_categorizations_one_document_chk',
+      sql`num_nonnulls(${t.exportDocumentId}, ${t.sourceDocumentId}) = 1`,
+    ),
+    check(
+      'upd_categorizations_doc_key_chk',
+      sql`${t.docKey} = CASE WHEN ${t.exportDocumentId} IS NOT NULL THEN 'edo:' || ${t.exportDocumentId}::text ELSE 'src:' || ${t.sourceDocumentId}::text END`,
+    ),
+    check(
+      'upd_categorizations_status_chk',
+      sql`${t.status} IN ('pending', 'running', 'done', 'failed', 'skipped')`,
+    ),
+    index('upd_categorizations_queue_idx')
+      .on(t.nextAttemptAt)
+      .where(sql`${t.status} IN ('pending', 'running')`),
+    index('upd_categorizations_export_idx')
+      .on(t.exportDocumentId)
+      .where(sql`${t.exportDocumentId} IS NOT NULL`),
+    index('upd_categorizations_source_idx')
+      .on(t.sourceDocumentId)
+      .where(sql`${t.sourceDocumentId} IS NOT NULL`),
+  ],
+);
+
+/**
+ * Итог по строке документа. `row_key` — sha256 от содержимого строки (наименование, единица,
+ * признак «услуга»): устойчивого id у строки УПД нет. Наименование не хранится. Коды без
+ * внешнего ключа: код записи справочника неизменяем. `steps` — оба захода сортировщика
+ * целиком, наружу не отдаётся.
+ *
+ * Соглашение для читателей (портал, снимок ②): у документа в `failed` строка документа без
+ * записи в этой таблице считается `failed`. Документ, закрытый как `failed` из-за истёкших
+ * аренд (исполнитель пять раз пропал), строк не пишет вовсе — он не читался.
+ */
+export const updCategorizationLines = pgTable(
+  'upd_categorization_lines',
+  {
+    categorizationId: uuid('categorization_id')
+      .notNull()
+      .references(() => updCategorizations.id, { onDelete: 'cascade' }),
+    rowKey: text('row_key').notNull(),
+    status: text('status').$type<UpdCategorizationLineStatus>().notNull(),
+    /** ClassificationReason итога строки, `service` либо код сбоя у failed. */
+    reason: text('reason'),
+    categoryCode: text('category_code'),
+    categoryConfidence: numeric('category_confidence', { precision: 5, scale: 4 }),
+    subcategoryCode: text('subcategory_code'),
+    subcategoryConfidence: numeric('subcategory_confidence', { precision: 5, scale: 4 }),
+    subcategorySkipped: text('subcategory_skipped').$type<UpdCategorizationSubcategorySkipped>(),
+    steps: jsonb('steps').$type<unknown>(),
+    directoryVersion: text('directory_version'),
+    /** В каком прогоне (ревизии документа) записана. */
+    revision: integer('revision').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ name: 'upd_categorization_lines_pk', columns: [t.categorizationId, t.rowKey] }),
+    check(
+      'upd_categorization_lines_status_chk',
+      sql`${t.status} IN ('classified', 'low_confidence', 'unclassified', 'service', 'failed')`,
+    ),
+    check(
+      'upd_categorization_lines_skipped_chk',
+      sql`${t.subcategorySkipped} IS NULL OR ${t.subcategorySkipped} IN ('no_subcategories', 'category_not_assigned')`,
+    ),
+  ],
+);

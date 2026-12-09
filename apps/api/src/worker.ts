@@ -159,6 +159,7 @@ import {
   mergeExcelStructuralWithVision,
 } from './domain/edo/excel-vision-fallback.js';
 import { publishSseEvent } from './domain/sse/redis-bridge.js';
+import { startCategorizationLoop } from './domain/upd-categorization/runner.js';
 import { sourceDocumentAttachments, bundleImportItems } from './db/schema.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { classifyFile, type FileClassification } from './domain/edo/document-router.js';
@@ -8625,8 +8626,37 @@ s3CleanupWorker.on('completed', (job) => {
   logger.info({ jobId: job.id, queue: S3_CLEANUP_QUEUE }, 's3 cleanup job completed');
 });
 
+// Автокатегоризация УПД приёмок (план «Автокатегоризация УПД», раздел 4): такт раз в 10 с
+// (постановка новых документов, захват, вызов сортировщика, запись) и обход подписей строк
+// ручных УПД раз в минуту. Оба — единичным полётом, работают только при включённом
+// `sorting.auto_upd_enabled`. Логика — в domain/upd-categorization/runner.ts.
+const categorizationLoop = startCategorizationLoop({
+  db,
+  log: logger.child({ task: 'upd-categorization' }),
+});
+
 async function shutdown(signal: string): Promise<void> {
   logger.info({ signal }, 'shutting down worker');
+  // Автокатегоризация: новые такты не запускаются, свои аренды документов — обратно в очередь
+  // без счёта попытки (иначе документ ждал бы истечения аренды 15 минут). Ожидание ограничено
+  // 5 с: при недоступной БД остановка не должна затянуться дольше срока контейнера. Незавершённый
+  // прогон модели обрывается выходом процесса.
+  let categorizationStopTimer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    categorizationLoop
+      .stop()
+      .then((released) => {
+        if (released > 0) logger.info({ released }, 'upd-categorization: аренды освобождены');
+      })
+      .catch((err) => logger.error({ err }, 'upd-categorization: не удалось освободить аренды')),
+    new Promise<void>((resolve) => {
+      categorizationStopTimer = setTimeout(() => {
+        logger.warn('upd-categorization: освобождение аренд не уложилось в 5 с, выходим');
+        resolve();
+      }, 5000);
+    }),
+  ]);
+  clearTimeout(categorizationStopTimer);
   await worker.close().catch(() => undefined);
   await s3CleanupWorker.close().catch(() => undefined);
   await queue.close().catch(() => undefined);
