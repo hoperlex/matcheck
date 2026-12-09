@@ -307,7 +307,7 @@ describe('тело для 1С без «Материалов подрядчика
   });
 });
 
-describe('вид для 1С: МОЛ без ФИО, цена с НДС из суммы', () => {
+describe('вид для 1С: ФИО МОЛ передаётся (с 09.12.2026), цена с НДС из суммы', () => {
   const mol = { kind: 'mol', inn: null, kpp: null, name: 'Асроров Азиз Анварович', molId: 'm-1' } as const;
   // Снимок до 07.12: ФИО МОЛ и цена с НДС «по ставке».
   const old = body({
@@ -315,10 +315,10 @@ describe('вид для 1С: МОЛ без ФИО, цена с НДС из су�
     documents: [doc({ recipient: mol, lines: [line({ priceWithVat: '7200.0020' })] })],
   });
 
-  it('у МОЛ ФИО не уходит ни у приёмки, ни у УПД, molId остаётся; подрядчик — с названием', () => {
+  it('у МОЛ ФИО уходит и у приёмки, и у УПД, вместе с molId; подрядчик — с названием', () => {
     const out = forOnec(old);
-    expect(out.recipient).toEqual({ ...mol, name: null });
-    expect(out.documents[0]!.recipient).toEqual({ ...mol, name: null });
+    expect(out.recipient).toEqual(mol);
+    expect(out.documents[0]!.recipient).toEqual(mol);
     expect(forOnec(body()).recipient.name).toBe('ООО «Подрядчик»');
   });
 
@@ -333,8 +333,8 @@ describe('вид для 1С: МОЛ без ФИО, цена с НДС из су�
     expect(verificationFingerprint(forOnec(old))).toBe(verificationFingerprint(old));
   });
 
-  it('новый снимок (onecBody) уже без ФИО МОЛ', () => {
-    expect(onecBody(old).recipient.name).toBeNull();
+  it('новый снимок (onecBody) хранит ФИО МОЛ', () => {
+    expect(onecBody(old).recipient.name).toBe('Асроров Азиз Анварович');
   });
 });
 

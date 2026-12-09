@@ -22,6 +22,7 @@ import type {
   OnecExportState,
   OnecLineV3,
   OnecQueueItem,
+  OnecRecipient,
   OnecVerifiedBody,
 } from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
@@ -276,6 +277,43 @@ function withPaths(body: OnecVerifiedBody, deliveryId: string): OnecVerifiedBody
   };
 }
 
+/**
+ * ФИО МОЛ-получателей по molId из справочника МОЛ — при выдаче (решение владельца
+ * 09.12.2026: ФИО передаётся; 07.12–09.12 его стирали, и в тех снимках его нет).
+ * Имени нет в хеше снимка (`recipientCore`): подстановка не меняет contentHash и
+ * очередь. Берётся текущее ФИО; МОЛ нет в справочнике — остаётся имя из снимка.
+ */
+async function loadMolNames(
+  ex: Executor,
+  bodies: readonly OnecVerifiedBody[],
+): Promise<Map<string, string>> {
+  const ids = new Set<string>();
+  for (const b of bodies) {
+    for (const r of [b.recipient, ...b.documents.map((d) => d.recipient)]) {
+      if (r.kind === 'mol' && r.molId) ids.add(r.molId);
+    }
+  }
+  if (ids.size === 0) return new Map();
+  const rows = [
+    ...(await ex.execute(sql`
+      select id::text as id, full_name from responsible_persons where id = any(${uuidList([...ids])})`)),
+  ] as { id: string; full_name: string | null }[];
+  return new Map(rows.filter((r) => r.full_name?.trim()).map((r) => [r.id, r.full_name!.trim()]));
+}
+
+function withMolNames(
+  body: OnecVerifiedBody,
+  names: ReadonlyMap<string, string>,
+): OnecVerifiedBody {
+  const fill = (r: OnecRecipient): OnecRecipient =>
+    r.kind === 'mol' && r.molId ? { ...r, name: names.get(r.molId) ?? r.name } : r;
+  return {
+    ...body,
+    recipient: fill(body.recipient),
+    documents: body.documents.map((d) => ({ ...d, recipient: fill(d.recipient) })),
+  };
+}
+
 export type DeliveriesReadV3Result = {
   snapshotAt: string;
   items: OnecDeliveryV3[];
@@ -348,19 +386,28 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
       for (const r of rows) deleted.add(r.id);
     }
 
-    const items: OnecDeliveryV3[] = [];
+    // Снимок уже без исключённых УПД; предпросмотр (без ②, но с ack) — через то же правило.
+    // forOnec — и к сохранённому снимку: снимки до 07.12 хранят цену с НДС по
+    // ставке; хеш от этого не зависит (contentHash тот же).
+    const bodies = new Map<string, OnecVerifiedBody>();
     for (const id of unique) {
       const h = byId.get(id);
       if (!h || hidden.has(id)) continue;
-      // Снимок уже без исключённых УПД; предпросмотр (без ②, но с ack) — через то же правило.
-      // forOnec — и к сохранённому снимку: снимки до 07.12 хранят ФИО МОЛ и
-      // цену с НДС по ставке; хеш от этого не зависит (contentHash тот же).
       const preview = previews.get(id)?.body;
       const raw = h.snapshot ?? (preview ? onecBody(preview) : undefined);
-      if (!raw) continue;
       // Поля категорий в ответе есть всегда (по умолчанию — `not_categorized`); и для снимка, и
       // для предпросмотра. Хеш считался от снимка — выдача его не трогает.
-      const body = withCategoryDefaults(forOnec(raw));
+      if (raw) bodies.set(id, withCategoryDefaults(forOnec(raw)));
+    }
+    const molNames = await loadMolNames(tx, [...bodies.values()]);
+
+    const items: OnecDeliveryV3[] = [];
+    for (const id of unique) {
+      const h = byId.get(id);
+      const base = bodies.get(id);
+      if (!h || !base) continue;
+      // ФИО МОЛ — по molId из справочника (в хеше имени нет).
+      const body = withMolNames(base, molNames);
       const contentHash = h.snapshot ? h.snapshot_hash : null;
       items.push({
         ...withPaths(body, id),

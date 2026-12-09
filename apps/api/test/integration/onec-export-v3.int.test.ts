@@ -343,32 +343,44 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     expect((await one(tok, blank)).vehiclePlate).toBeNull();
   });
 
-  it('для 1С: у МОЛ без ФИО (и в старом снимке), цена с НДС из суммы, название поставщика УПД', async () => {
+  it('для 1С: у МОЛ ФИО из справочника (и в снимке без имени), цена с НДС из суммы, название поставщика УПД', async () => {
     const tok = await token();
     const id = await delivery();
     const { docId } = await manualUpd(id);
     await sql`UPDATE source_documents SET supplier_id = ${supplierCpId} WHERE id = ${docId}`;
     await verify(id);
     const body = await one(tok, id);
-    expect(body.recipient).toMatchObject({ kind: 'mol', molId, name: null });
-    expect(body.documents[0].recipient).toMatchObject({ kind: 'mol', molId, name: null });
+    // С 09.12.2026 ФИО МОЛ передаётся (решение 07.12 «без ФИО» отменено владельцем).
+    expect(body.recipient).toMatchObject({ kind: 'mol', molId, name: 'МОЛ 1С v3' });
+    expect(body.documents[0].recipient).toMatchObject({ kind: 'mol', molId, name: 'МОЛ 1С v3' });
     expect(body.documents[0].supplier).toEqual({ inn: '7716965027', kpp: null, name: 'ООО «Газобетон»' });
     // 90000 / 12.5 — из суммы с НДС.
     expect(body.documents[0].lines[0].priceWithVat).toBe('7200.0000');
-    expect(JSON.stringify(body)).not.toContain('МОЛ 1С v3');
 
-    // Снимок до 07.12: ФИО МОЛ и цена «по ставке». 1С получает его в новом виде,
-    // хеш тот же, ② не устаревает, в очереди — как была.
+    // Снимок 07.12–09.12: ФИО стёрто (name: null), цена «по ставке». 1С получает ФИО
+    // из справочника по molId, цену — из суммы; хеш тот же, ② не устаревает, очередь — как была.
     await sql`UPDATE delivery_dispatcher_verifications
-         SET snapshot = jsonb_set(jsonb_set(snapshot, '{recipient,name}', '"Иванов Иван Иванович"'),
+         SET snapshot = jsonb_set(jsonb_set(jsonb_set(snapshot, '{recipient,name}', 'null'),
+                                            '{documents,0,recipient,name}', 'null'),
                                   '{documents,0,lines,0,priceWithVat}', '"7200.0020"')
        WHERE id = (SELECT dispatcher_verification_id FROM deliveries WHERE id = ${id})`;
     const again = await one(tok, id);
-    expect(again.recipient.name).toBeNull();
+    expect(again.recipient.name).toBe('МОЛ 1С v3');
+    expect(again.documents[0].recipient.name).toBe('МОЛ 1С v3');
     expect(again.documents[0].lines[0].priceWithVat).toBe('7200.0000');
     expect(again.contentHash).toBe(body.contentHash);
     expect(again.dispatcher.stale).toBe(false);
     expect(reasonOf(await queue(tok), id)).toBe('new');
+
+    // ФИО справочное: уточнили в справочнике — 1С получает текущее, хеш тот же.
+    await sql`UPDATE responsible_persons SET full_name = 'МОЛ 1С v3 (уточнено)' WHERE id = ${molId}`;
+    try {
+      const renamed = await one(tok, id);
+      expect(renamed.recipient.name).toBe('МОЛ 1С v3 (уточнено)');
+      expect(renamed.contentHash).toBe(body.contentHash);
+    } finally {
+      await sql`UPDATE responsible_persons SET full_name = 'МОЛ 1С v3' WHERE id = ${molId}`;
+    }
   });
 
   it('② снята до ack — из очереди уходит; удаление после ack — deleted без ②', async () => {

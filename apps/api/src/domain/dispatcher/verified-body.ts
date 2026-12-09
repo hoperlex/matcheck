@@ -655,26 +655,21 @@ export function onecBody(body: VerifiedBody): VerifiedBody {
   return forOnec(kept);
 }
 
-function withoutMolName(r: OnecRecipient): OnecRecipient {
-  return r.kind === 'mol' && r.name !== null ? { ...r, name: null } : r;
-}
-
 /**
  * Вид тела для 1С; хеш снимка и отпечаток не меняет (в core() нет ни имени
  * получателя, ни priceWithVat). Поэтому применяется и к новым снимкам
  * (onecBody), и к уже сохранённым — при выдаче (onec/v3.ts):
- *  - у получателя-МОЛ имя не передаётся, только molId (решение владельца
- *    07.12.2026: сотрудник 1С не нужен);
  *  - цена с НДС — по priceWithVatOf (в снимках до 07.12 — «цена × ставка»).
+ * ФИО МОЛ-получателя с 09.12.2026 снова передаётся (решение владельца; 07.12 его
+ * стирали) — в снимке хранится, а при выдаче проставляется по molId из справочника
+ * (onec/v3.ts `withMolNames`): у снимков 07.12–09.12 его нет.
  * Повторный вызов ничего не меняет.
  */
 export function forOnec(body: VerifiedBody): VerifiedBody {
   return {
     ...body,
-    recipient: withoutMolName(body.recipient),
     documents: body.documents.map((d) => ({
       ...d,
-      recipient: withoutMolName(d.recipient),
       lines: d.lines.map((l) => ({ ...l, priceWithVat: priceWithVatOf(l) })),
     })),
   };
