@@ -160,6 +160,7 @@ import { docNumberMatchSql } from '../lib/doc-number-search.js';
 import { MONEY_FMT, QTY_FMT, fmtDateTimeRu } from '../lib/xlsx-format.js';
 import { registerDeliveryEdoRoutes } from './delivery-edo.js';
 import { registerDeliveryDispatcherRoutes } from './delivery-dispatcher.js';
+import { registerDeliveryEdoExpenseRoutes } from './delivery-edo-expenses.js';
 import { recordDispatcherEvent, verificationStaleness } from '../domain/dispatcher/stages.js';
 import { registerDeliveryGroupRoutes } from './delivery-groups.js';
 import {
@@ -3449,6 +3450,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
   );
 
   registerDeliveryEdoRoutes(rawApp);
+  registerDeliveryEdoExpenseRoutes(rawApp);
   // Два этапа диспетчера: состояние и ② «Проверено» (① — dispatcher-check выше).
   registerDeliveryDispatcherRoutes(rawApp);
   registerDeliveryRecipientRoutes(rawApp);

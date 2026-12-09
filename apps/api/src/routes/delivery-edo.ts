@@ -5,8 +5,10 @@ import { z } from 'zod';
 import { asZod } from '../lib/fastify.js';
 import { dropEdoMatchContract } from '../domain/supplier-contracts/delivery-contract.js';
 import {
+  DocumentCompositionSchema,
   EdoBatchDeliveryGroupSchema,
   ErrorResponseSchema,
+  LineExpenseSchema,
   ReconciliationSourcesSchema,
 } from '@matcheck/contracts';
 import type { Db } from '../db/client.js';
@@ -43,7 +45,12 @@ import {
 import { toIsoDate } from '../domain/edo/export-upd.js';
 import { edoGroupHasImported, edoGroupLinks, lockEdoDocGroup } from '../domain/edo/export-twins.js';
 import { readExportItems, readImportedItems } from '../domain/edo/linked-edo-items.js';
-import { indexExportLinesQuietly } from '../domain/edo/export-line-index.js';
+import { indexExportLinesQuietly, isIndexable } from '../domain/edo/export-line-index.js';
+import {
+  documentExpenseView,
+  type DocumentExpenseView,
+  type LineExpenseView,
+} from '../domain/expenses/marks.js';
 import { decodeXmlBuffer } from '../domain/edo/upd-xml-decode.js';
 import { parseUpdXml, type UpdParsed } from '../domain/edo/upd.parser.js';
 import {
@@ -281,9 +288,36 @@ const LinkedEdoItemsSchema = z.object({
       sum: nullableNumber,
       itemKind: z.number().int().nullable(),
       productCode: z.string().nullable(),
+      // Доп. услуга: правило, правка диспетчера, итог (domain/expenses).
+      expense: LineExpenseSchema,
     }),
   ),
+  // Версия документа для записи правки; null — строки не разобраны.
+  documentVersion: z.string().nullable(),
+  // Тип УПД по итоговому виду строк; unknown — строки не разобраны.
+  composition: DocumentCompositionSchema,
 });
+
+/** Строки и их вид доп. услуги — в один ответ (порядок строк совпадает). */
+function withExpense<T extends { items: object[] }>(
+  result: T,
+  expense: DocumentExpenseView,
+): Omit<T, 'items'> & {
+  items: (T['items'][number] & { expense: LineExpenseView })[];
+  documentVersion: string | null;
+  composition: DocumentExpenseView['composition'];
+} {
+  const { items, ...rest } = result;
+  return {
+    ...rest,
+    items: items.map((item, i) => ({
+      ...item,
+      expense: expense.views[i] ?? { key: '', auto: null, mark: null, effective: null },
+    })),
+    documentVersion: expense.documentVersion,
+    composition: expense.composition,
+  };
+}
 
 const ShareCandidatesSchema = z.object({
   document: z.object({
@@ -567,6 +601,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
             docDate: edoExportDocuments.documentDate,
             correctionNumber: edoExportDocuments.correctionNumber,
             linesIndexedAt: edoExportDocuments.linesIndexedAt,
+            contentSha256: edoExportDocuments.contentSha256,
             operator: edoAccounts.provider,
           })
           .from(edoExportDocuments)
@@ -577,6 +612,12 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
         const result = await readExportItems(document, { log: req.log });
         // Индекс строк для лёгкого режима ② — лениво, раз на документ; сбой только в лог.
         await indexExportLinesQuietly(app.db, document, result, req.log);
+        const expense = await documentExpenseView(
+          app.db,
+          { kind: 'export', id: document.id },
+          isIndexable(result) ? result.items : null,
+          document.contentSha256,
+        );
         return {
           matchId: match.id,
           source: 'export' as const,
@@ -586,7 +627,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
             docDate: document.docDate?.toISOString().slice(0, 10) ?? null,
             correctionNumber: document.correctionNumber,
           },
-          ...result,
+          ...withExpense(result, expense),
         };
       }
 
@@ -618,6 +659,12 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
                 items: [],
               }
             : await readImportedItems(app.db, match.sourceDocumentId, card);
+      const expense = await documentExpenseView(
+        app.db,
+        { kind: 'source', id: match.sourceDocumentId },
+        result.state === 'ready' || result.state === 'incomplete' ? result.items : null,
+        null,
+      );
       return {
         matchId: match.id,
         source: 'import' as const,
@@ -627,7 +674,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           docDate: card.docDate?.toISOString().slice(0, 10) ?? null,
           correctionNumber: null,
         },
-        ...result,
+        ...withExpense(result, expense),
       };
     },
   );

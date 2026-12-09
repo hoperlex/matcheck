@@ -15,7 +15,12 @@
  * упаковка, тара, «загрузка» по одному названию НЕ ловятся — только когда
  * продавец сам пометил строку услугой (тогда словарь лишь называет вид).
  */
-import type { ExpenseKind, ExpenseMark, ExpenseSource } from '@matcheck/contracts';
+import type {
+  DocumentComposition,
+  ExpenseKind,
+  ExpenseMark,
+  ExpenseSource,
+} from '@matcheck/contracts';
 
 /** Версия правила: растёт при любой правке словаря (замер, отчёты). */
 export const EXPENSE_RULE_VERSION = 1;
@@ -147,7 +152,7 @@ export function effectiveExpense(
  * поведение. `content_category` реестра сюда НЕ подставляется: «services» там —
  * ПрТовРаб 2–5 или косвенные признаки, понятие другое.
  */
-export type DocumentComposition = 'materials' | 'mixed' | 'expenses_only' | 'empty' | 'unknown';
+export type { DocumentComposition };
 
 export function documentComposition(
   lines: readonly (EffectiveExpense | null)[] | null,

@@ -416,6 +416,9 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/deliveries/:id/dispatcher', st('operations.deliveries', 'review')],
   ['POST /api/v1/deliveries/:id/dispatcher-verify', st('operations.deliveries', 'review')],
   ['DELETE /api/v1/deliveries/:id/dispatcher-verify', st('operations.deliveries', 'review')],
+  // Разметка строк УПД «доп. услуга / материал» — часть проверки диспетчера (как ②).
+  ['PUT /api/v1/deliveries/:id/edo-matches/:matchId/items/:key/expense', st('operations.deliveries', 'review')],
+  ['PUT /api/v1/deliveries/:id/edo-matches/:matchId/expense-all', st('operations.deliveries', 'review')],
   // Группы приёмок (рейсы одной поставки): «Проверять», как «Диспетчер» —
   // по умолчанию менеджер и мониторинг. Привязка УПД к группе идёт прежним
   // POST …/edo-matches/batch со своим правом (link_source).

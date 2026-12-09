@@ -282,8 +282,23 @@ suite('строки привязанной УПД из ЭДО (реальный 
         sum: item.sum,
         itemKind: item.kind,
         productCode: item.productCode,
+        // Доп. услуга (0170): материал — без вида; «Доставка» с ПрТовРаб=3 — по XML.
+        expense:
+          position === 0
+            ? { key: 'p0', auto: null, mark: null, effective: null }
+            : {
+                key: 'p1',
+                auto: { kind: 'delivery', source: 'xml' },
+                mark: null,
+                effective: { kind: 'delivery', source: 'xml' },
+              },
       })),
     );
+    // Тип УПД и версия документа для записи правки.
+    expect(body).toMatchObject({
+      composition: 'mixed',
+      documentVersion: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
     // Узнаваемые значения, чтобы сравнение не прошло на двух пустых массивах.
     expect(body.items).toHaveLength(2);
     expect(body.items[0]).toMatchObject({

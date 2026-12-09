@@ -38,6 +38,9 @@ export const MONITOR_WRITE_ROUTES = new Set([
   '/api/v1/deliveries/:id/dispatcher-check',
   '/api/v1/deliveries/bulk-dispatcher-check',
   '/api/v1/deliveries/:id/dispatcher-verify',
+  // Разметка строк УПД «доп. услуга / материал» — часть проверки диспетчера (как ②).
+  '/api/v1/deliveries/:id/edo-matches/:matchId/items/:key/expense',
+  '/api/v1/deliveries/:id/edo-matches/:matchId/expense-all',
   // Группы приёмок — тоже действие «Проверять» (менеджер и мониторинг).
   '/api/v1/delivery-groups',
   '/api/v1/delivery-groups/leave',
