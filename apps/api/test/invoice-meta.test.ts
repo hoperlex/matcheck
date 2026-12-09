@@ -4,12 +4,12 @@
  * слияние источников, КПП только «своего» продавца, хеш и отпечаток ②.
  */
 import { describe, expect, it } from 'vitest';
-import type { OnecVerifiedBody } from '@matcheck/contracts';
 import { invoiceMetaOf, invoiceStatus, mergeInvoiceMeta } from '../src/domain/edo/invoice-meta.js';
 import {
   buildInvoice,
   snapshotHash,
   verificationFingerprint,
+  type VerifiedBody,
 } from '../src/domain/dispatcher/verified-body.js';
 import type { RawEdo } from '../src/domain/onec/export-payload.js';
 
@@ -153,7 +153,7 @@ describe('buildInvoice', () => {
 });
 
 describe('хеш и отпечаток ②', () => {
-  const body = (invoice?: object): OnecVerifiedBody =>
+  const body = (invoice?: object): VerifiedBody =>
     ({
       bodyVersion: 3,
       id: 'd1',
@@ -191,7 +191,7 @@ describe('хеш и отпечаток ②', () => {
         },
       ],
       totals: { linesTotal: 0 },
-    }) as unknown as OnecVerifiedBody;
+    }) as unknown as VerifiedBody;
   const inv = buildInvoice(edo(), {
     function: 'СЧФДОП',
     correction: null,

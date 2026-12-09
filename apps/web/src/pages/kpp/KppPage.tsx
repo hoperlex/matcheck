@@ -117,7 +117,7 @@ import { contractQueryKeys, LinkContractModal } from './LinkContractModal';
 import { useDeliveryContract } from './useDeliveryContract';
 import { LinkedEdoChips, type LinkedEdoDocument } from './LinkedEdoChips';
 import { computeVatSum, toNum } from './itemMoney';
-import { useDeliveryEdoItems, type EdoItemsEntry } from './useDeliveryEdoItems';
+import { invalidateEdoItems, useDeliveryEdoItems, type EdoItemsEntry } from './useDeliveryEdoItems';
 import { useDeliveryEdoShared } from './useDeliveryEdoShared';
 import { useReconciliationSources } from './useReconciliationSources';
 import {
@@ -1542,6 +1542,10 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
       queryKey: ['deliveries'],
       predicate: (q) => q.queryKey[1] !== deliveryId,
     });
+    // Признак приёмки / документа (и получатель, и режим «Разные получатели», которые его
+    // пересчитывают) решает, показывает ли сервер категории строк УПД: «Материалы подрядчика» —
+    // нет. Строки УПД кэшируются навсегда и SSE этого не заметит — перечитываем явно.
+    void invalidateEdoItems(queryClient, deliveryId);
   };
 
   const patchPurpose = useMutation({

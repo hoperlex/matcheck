@@ -63,6 +63,7 @@ import { vatFieldsOf } from '../domain/edo/vat-fields.js';
 import { mergePersistentUpdWarnings, validateUpdTotals } from '../domain/edo/upd-validation.js';
 import { withSupplierInnWarning } from '../domain/sourceDocuments/supplier-inn-check.js';
 import { withPartyRolesWarning } from '../domain/sourceDocuments/party-roles.js';
+import { carryItemKinds } from '../domain/sourceDocuments/item-kind-carry.js';
 import { deriveUpdParseOutcome, expectedItemsCountOf } from '../domain/edo/upd-outcome.js';
 import {
   partyCanonicalDisplayOn,
@@ -4308,12 +4309,34 @@ export async function sourceDocumentRoutes(rawApp: FastifyInstance): Promise<voi
             ...(dateTransfer.changed ? { expectedDate: dateTransfer.toDateKey } : {}),
           });
           if (req.body.items) {
+            // ПрТовРаб (0170) в теле запроса нет, а позиции заменяются целиком: переносим его у
+            // совпавших строк того же документа (item-kind-carry.ts), иначе любое сохранение
+            // стирало бы признак «услуга», и документ возвращался бы в категоризацию. Старые
+            // позиции читаем в этой же транзакции до удаления.
+            const oldItems =
+              itemRows && itemRows.length > 0
+                ? await tx
+                    .select({
+                      nameRaw: sourceDocumentItems.nameRaw,
+                      unit: sourceDocumentItems.unit,
+                      itemKind: sourceDocumentItems.itemKind,
+                    })
+                    .from(sourceDocumentItems)
+                    .where(eq(sourceDocumentItems.sourceDocumentId, sd.id))
+                    .orderBy(sourceDocumentItems.lineNo, sourceDocumentItems.id)
+                : [];
+            const carriedKinds = carryItemKinds(oldItems, itemRows ?? []);
             // Полная замена позиций. Старые удаляются каскадом по delete + insert.
             await tx
               .delete(sourceDocumentItems)
               .where(eq(sourceDocumentItems.sourceDocumentId, sd.id));
             if (itemRows && itemRows.length > 0) {
-              await tx.insert(sourceDocumentItems).values(itemRows);
+              await tx.insert(sourceDocumentItems).values(
+                itemRows.map((row, index) => ({
+                  ...row,
+                  itemKind: carriedKinds[index] ?? null,
+                })),
+              );
             }
           }
 

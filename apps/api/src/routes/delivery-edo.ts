@@ -55,9 +55,13 @@ import {
 import { notifyDocumentDeliveries } from '../domain/upd-categorization/notify.js';
 import {
   attachPortalCategories,
+  NOT_CATEGORIZED,
   portalCategorization,
   readDocumentCategorization,
+  type CategorizableItem,
+  type CategorizedDocumentRef,
 } from '../domain/upd-categorization/portal.js';
+import { categorizationHiddenByPurpose } from '../domain/upd-categorization/purpose-scope.js';
 import { retryFailed } from '../domain/upd-categorization/store.js';
 import { decodeXmlBuffer } from '../domain/edo/upd-xml-decode.js';
 import { parseUpdXml, type UpdParsed } from '../domain/edo/upd.parser.js';
@@ -303,6 +307,10 @@ const LinkedEdoItemsSchema = z.object({
   reasons: z.array(z.string()),
   // null — документ не в работе у автокатегоризации (старый): столбца «Категория» нет.
   categorization: CategorizationStateSchema.nullable(),
+  // Почему `categorization` скрыт на сервере: `excluded_purpose` — у УПД в этой приёмке признак
+  // «Материалы подрядчика» (② и 1С категорий не несут). Карточка принимает `categorization: null`
+  // при уже известном состоянии категорий ТОЛЬКО с этим полем: без него это разовый сбой чтения.
+  categorizationHidden: z.enum(['excluded_purpose']).nullable(),
   items: z.array(
     z.object({
       position: z.number().int(),
@@ -604,6 +612,51 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
     },
   );
 
+  /**
+   * Категории строк для портала с оглядкой на признак приёмки. УПД, чей эффективный признак в ЭТОЙ
+   * приёмке «Материалы подрядчика» (`isOnecExcludedPurpose`), портал показывает как не
+   * категоризируемую — `categorization: null`, все строки `not_categorized`: ② и 1С категорий этой
+   * УПД не несут (`buildOne`), и карточка не должна обещать «определяются» и звать «Повторить».
+   * Постановка в очередь от признака не зависит (признак приёмки может смениться позже — тогда
+   * результаты уже готовы), скрывается только показ. Сбой чтения признака не ломает список строк:
+   * как и при сбое чтения категорий, документ показывается как не категоризируемый.
+   */
+  async function portalCategoriesFor<I extends CategorizableItem>(
+    deliveryId: string,
+    matchId: string,
+    doc: CategorizedDocumentRef,
+    items: readonly I[],
+    log: FastifyBaseLogger,
+  ) {
+    let hidden: boolean;
+    try {
+      hidden = await categorizationHiddenByPurpose(app.db, deliveryId, matchId);
+    } catch (err) {
+      // Разовый сбой, не решение сервера: `categorizationHidden` остаётся null, и открытая карточка
+      // (она уже знала состояние категорий) считает такой ответ ошибкой чтения, а не «скрыто».
+      log.error(
+        { err, deliveryId, matchId },
+        'upd-categorization: не удалось определить признак УПД в приёмке, категории скрыты',
+      );
+      return {
+        categorization: null,
+        categorizationHidden: null,
+        items: items.map((item) => ({ ...item, ...NOT_CATEGORIZED })),
+      };
+    }
+    if (hidden) {
+      return {
+        categorization: null,
+        categorizationHidden: 'excluded_purpose' as const,
+        items: items.map((item) => ({ ...item, ...NOT_CATEGORIZED })),
+      };
+    }
+    return {
+      ...(await attachPortalCategories(app.db, doc, items, log)),
+      categorizationHidden: null,
+    };
+  }
+
   // Строки привязанной УПД — основной список блока материалов в карточке.
   // По одной УПД на запрос: медленная или сбойная не задерживает соседние.
   // Только чтение; позиции приёмки (факт инспектора) не трогаются.
@@ -668,8 +721,9 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
         );
         const lines = withExpense(result, expense);
         // Категории — и при сбое чтения файла (строк нет, состояние документа всё равно есть).
-        const categories = await attachPortalCategories(
-          app.db,
+        const categories = await portalCategoriesFor(
+          req.params.id,
+          match.id,
           { exportDocumentId: match.exportDocumentId, sourceDocumentId: null },
           lines.items,
           req.log,
@@ -685,6 +739,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           },
           ...lines,
           categorization: categories.categorization,
+          categorizationHidden: categories.categorizationHidden,
           items: categories.items,
         };
       }
@@ -725,8 +780,9 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
       );
       const lines = withExpense(result, expense);
       // Категории — и пока УПД распознаётся / не распозналась (строк нет, документ в работе).
-      const categories = await attachPortalCategories(
-        app.db,
+      const categories = await portalCategoriesFor(
+        req.params.id,
+        match.id,
         { exportDocumentId: null, sourceDocumentId: match.sourceDocumentId },
         lines.items,
         req.log,
@@ -742,6 +798,7 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
         },
         ...lines,
         categorization: categories.categorization,
+        categorizationHidden: categories.categorizationHidden,
         items: categories.items,
       };
     },
@@ -789,6 +846,15 @@ export function registerDeliveryEdoRoutes(rawApp: FastifyInstance): void {
           error: 'categorization_not_in_scope',
           message:
             'Категории для этой УПД не определяются: функция не включалась или документ получен до её включения',
+        });
+      }
+      // УПД «Материалы подрядчика» в этой приёмке: ② и 1С категорий не несут, портал их не показывает —
+      // и повторять нечего (в очереди документ остаётся: признак приёмки может смениться).
+      if (await categorizationHiddenByPurpose(app.db, req.params.id, req.params.matchId)) {
+        return reply.code(409).send({
+          error: 'categorization_not_in_scope',
+          message:
+            'Категории для этой УПД не определяются: в приёмке указан признак «Материалы подрядчика», такие УПД в 1С не передаются',
         });
       }
       if (!state.row) {

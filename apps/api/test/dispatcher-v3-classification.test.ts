@@ -9,14 +9,25 @@
  * `core()` ведёт себя так, как сказано в списке (ядро — хеш и отпечаток меняются, только хеш —
  * меняется хеш, а отпечаток нет, вне ядра — не меняется ни то ни другое). Названия категорий
  * («название из справочника») — вне ядра.
+ *
+ * Э4 (поля категорий в ответе 1С, черновик): ответ требует их всегда (`OnecLineV3`,
+ * `OnecUpdDocument.categorization`), а хранимое тело — только у документа «в работе» (`VerifiedBody`).
+ * Поэтому образец проверяется компилятором дважды — по хранимому типу и по типу ответа: новое
+ * поле ответа без значения в образце не соберётся. Значения по умолчанию (`null`,
+ * `not_categorized`) — не отдельные поля, а значения тех же путей: пути в ядре, а значения
+ * подставляет только выдача (`withCategoryDefaults`), в снимок и хеш они не попадают.
  */
 import { describe, expect, it } from 'vitest';
-import type {
-  OnecContract,
-  OnecDeliveryV3,
-  OnecInvoice,
-  OnecVerifiedBody,
+import {
+  OnecDeliveryV3Schema,
+  type OnecContract,
+  type OnecDeliveryV3,
+  type OnecInvoice,
+  type OnecLineV3,
+  type OnecUpdDocument,
+  type OnecVerifiedBody,
 } from '@matcheck/contracts';
+import { withCategoryDefaults } from '../src/domain/onec/v3.js';
 import {
   snapshotHash,
   verificationFingerprint,
@@ -98,6 +109,14 @@ const SHARED_DOCUMENT = {
   linesIn: { id: 'd0', displayId: 28900 },
   lines: [],
 } satisfies DeepRequired<VerifiedDocument>;
+
+/**
+ * Тип ответа 1С: образец документа и строки обязан содержать каждое поле `OnecUpdDocument` /
+ * `OnecLineV3` — в том числе будущие поля строки, которых нет в хранимом `VerifiedLine`
+ * (он наследует строку версии 2). Ошибка компиляции, а не тихий пропуск.
+ */
+const RESPONSE_DOCUMENTS: DeepRequired<OnecUpdDocument>[] = [OWN_LINES_DOCUMENT, SHARED_DOCUMENT];
+const RESPONSE_LINE: DeepRequired<OnecLineV3> = CATEGORIZED_LINE;
 
 /** Поля ответа 1С версии 3 сверх тела (`readDeliveriesV3`). */
 const RESPONSE_EXTRAS = {
@@ -240,6 +259,62 @@ describe('классификация полей тела версии 3', () => 
     expect(CORE).toContain('documents[].lines[].categoryStatus');
     expect(CORE).toContain('documents[].categorization.state');
     expect(CORE).toContain('documents[].categorization.revision');
+  });
+
+  it('поля категорий в ответе 1С (Э4): коды и статус — ядро, названия — вне ядра; образец проходит схему ответа', () => {
+    // Те же пути, что и в теле: ответ добавил значения по умолчанию, но не новые пути.
+    for (const path of [
+      'documents[].categorization.state',
+      'documents[].categorization.revision',
+      'documents[].lines[].category.code',
+      'documents[].lines[].subcategory.code',
+      'documents[].lines[].categoryStatus',
+    ]) {
+      expect(CORE, path).toContain(path);
+      expect(leaves, path).toContain(path);
+    }
+    for (const path of [
+      'documents[].lines[].category.name',
+      'documents[].lines[].subcategory.name',
+    ]) {
+      expect(EXCLUDED, path).toContain(path);
+      expect(leaves, path).toContain(path);
+    }
+    expect(RESPONSE_DOCUMENTS).toHaveLength(2);
+    expect(Object.keys(RESPONSE_LINE)).toEqual(
+      expect.arrayContaining(['category', 'subcategory', 'categoryStatus']),
+    );
+    // Образец — ответ 1С по контракту: схема не обрежет и не отвергнет ни одно поле.
+    expect(OnecDeliveryV3Schema.parse(sample())).toEqual(sample());
+  });
+
+  it('значения по умолчанию ответа — те же пути: ответ по старому телу не вводит ни одного нового поля', () => {
+    const old = body({ documents: [doc({ lines: [line()] }), edoDoc()] });
+    const response = withCategoryDefaults(old);
+    const responseLeaves = new Set<string>();
+    leafPaths({ ...response, ...RESPONSE_EXTRAS }, '', responseLeaves);
+    expect([...responseLeaves].filter((p) => !CLASSIFIED.has(p))).toEqual([]);
+    expect(response.documents[0]!.categorization).toBeNull();
+    expect(response.documents[0]!.lines[0]).toMatchObject({
+      category: null,
+      subcategory: null,
+      categoryStatus: 'not_categorized',
+    });
+  });
+
+  it('значения по умолчанию не пишутся в снимок: хеш от них другой, поэтому их подставляет только выдача', () => {
+    const old = body({ documents: [doc({ lines: [line()] }), edoDoc()] });
+    const hash = snapshotHash(old);
+    const fingerprint = verificationFingerprint(old);
+    const response = withCategoryDefaults(old);
+    // Выдача не трогает хранимое тело: ни хеш, ни отпечаток, ни ключи полей.
+    expect(snapshotHash(old)).toBe(hash);
+    expect(verificationFingerprint(old)).toBe(fingerprint);
+    expect(Object.keys(old.documents[0]!)).not.toContain('categorization');
+    expect(Object.keys(old.documents[0]!.lines[0]!)).not.toContain('categoryStatus');
+    // Хеш тела с подставленными значениями — другой: запиши их в снимок, повторная ② старой приёмки
+    // дала бы другой хеш и вернула бы её в очередь.
+    expect(snapshotHash(response as unknown as VerifiedBody)).not.toBe(hash);
   });
 
   describe('списки соответствуют core(): поле меняют — хеш и отпечаток ведут себя как заявлено', () => {

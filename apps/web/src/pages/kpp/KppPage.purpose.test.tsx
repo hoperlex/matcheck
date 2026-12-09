@@ -486,6 +486,41 @@ describe('режим получателей: УПД из ЭДО без скан�
     fireEvent.click(label.parentElement!.querySelector('[role="switch"]')!);
     expect(await screen.findByText('У 1 документов свой получатель, признак или договор — сбросить?')).toBeTruthy();
   });
+
+  it('смена признака УПД из ЭДО перечитывает строки УПД приёмки: от признака зависят категории («Материалы подрядчика» их скрывают)', async () => {
+    authUser.role = 'manager';
+    current = {
+      ...delivery(3, [], []),
+      recipientsPerDocument: true,
+      recipientDocumentCount: 2,
+      edoDocuments: [edoDoc(E1, '201/21126982-2332'), edoDoc(E2, '201/21128196-2')],
+    } as Delivery;
+    edoMatchesResponse = { items: [linked(E1, '201/21126982-2332'), linked(E2, '201/21128196-2')] };
+    vi.mocked(api.patch).mockResolvedValue(current);
+    renderCard();
+    const itemsCalls = (matchId: string) =>
+      mocks.apiGet.mock.calls.filter(
+        ([url]) => url === `/deliveries/${ID}/edo-matches/${matchId}/items`,
+      ).length;
+    await waitFor(() => {
+      expect(itemsCalls(E1)).toBe(1);
+      expect(itemsCalls(E2)).toBe(1);
+    });
+
+    const purposeTags = await screen.findAllByText(chipText(/Признак: как у приёмки/));
+    fireEvent.click(purposeTags[purposeTags.length - 1]!);
+    fireEvent.click(await screen.findByText('4 Материалы подрядчика'));
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith(`/deliveries/${ID}/edo-matches/${E2}/purpose`, {
+        purpose: 'contractor_materials',
+      }),
+    );
+    // Строки обеих УПД перечитаны: сервер теперь скрывает (или возвращает) категории.
+    await waitFor(() => {
+      expect(itemsCalls(E1)).toBe(2);
+      expect(itemsCalls(E2)).toBe(2);
+    });
+  });
 });
 
 describe('карточка приёмки: признак зависит от получателя', () => {
@@ -510,6 +545,48 @@ describe('карточка приёмки: признак зависит от п
         purpose: 'tolling_act',
       }),
     );
+  });
+
+  it('смена общего признака перечитывает строки УПД из ЭДО приёмки (категории зависят от признака)', async () => {
+    const MATCH = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    current = {
+      ...delivery(3, []),
+      contractorId: CONTRACTOR,
+      contractorName: 'ООО «Альфа»',
+    } as Delivery;
+    edoMatchesResponse = {
+      items: [
+        {
+          id: MATCH,
+          documentId: MATCH,
+          source: 'export',
+          docNumber: '201',
+          docDate: '2026-10-29',
+          supplierName: null,
+          supplierInn: null,
+          totalSum: null,
+          linkedAt: '2026-11-18T08:25:36.542Z',
+          sectionDocumentId: null,
+          alsoIn: [],
+          alsoInCount: 0,
+          operator: 'diadoc',
+        },
+      ],
+    };
+    vi.mocked(api.patch).mockResolvedValue({ ...current, purpose: 'contractor_materials' });
+    renderCard();
+    const itemsUrl = `/deliveries/${ID}/edo-matches/${MATCH}/items`;
+    const itemsCalls = () => mocks.apiGet.mock.calls.filter(([url]) => url === itemsUrl).length;
+    await waitFor(() => expect(itemsCalls()).toBe(1));
+
+    fireEvent.click(await readyPurposeButton());
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Материалы подрядчика/ }));
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith(`/deliveries/${ID}/purpose`, {
+        purpose: 'contractor_materials',
+      }),
+    );
+    await waitFor(() => expect(itemsCalls()).toBe(2));
   });
 
   it('без получателя доступны все пять пунктов', async () => {

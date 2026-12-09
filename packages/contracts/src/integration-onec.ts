@@ -244,6 +244,48 @@ export const OnecInvoiceSchema = z.object({
 });
 export type OnecInvoice = z.infer<typeof OnecInvoiceSchema>;
 
+/**
+ * Категория или подкатегория строки УПД (справочник «Категории материалов»). Название — как в
+ * справочнике на момент «② Проверено»; сопоставлять по `code`.
+ */
+export const OnecCategoryRefSchema = z.object({ code: z.string(), name: z.string() });
+export type OnecCategoryRef = z.infer<typeof OnecCategoryRefSchema>;
+
+/**
+ * Итог категоризации строки УПД (черновик, согласуется с 1С): classified — категория назначена
+ * уверенно; low_confidence — назначена, но с низкой уверенностью; unclassified — подходящей нет;
+ * service — строка-услуга или работа (категория не определяется); failed — сбой после всех попыток;
+ * pending — ещё определяется; not_categorized — УПД получена до включения автокатегоризации.
+ */
+export const OnecCategoryStatusSchema = z.enum([
+  'classified',
+  'low_confidence',
+  'unclassified',
+  'service',
+  'failed',
+  'pending',
+  'not_categorized',
+]);
+export type OnecCategoryStatus = z.infer<typeof OnecCategoryStatusSchema>;
+
+/** Строка УПД версии 3: строка версии 2 плюс категории (в ответе есть всегда; уверенности модели нет). */
+export const OnecLineV3Schema = OnecLineSchema.extend({
+  category: OnecCategoryRefSchema.nullable(),
+  subcategory: OnecCategoryRefSchema.nullable(),
+  categoryStatus: OnecCategoryStatusSchema,
+});
+export type OnecLineV3 = z.infer<typeof OnecLineV3Schema>;
+
+/**
+ * Автокатегоризация документа: pending — идёт; done — закрыта; failed — сбой после всех попыток;
+ * skipped — пропущена. `revision` растёт при каждом пересчёте (повтор, правка ручной УПД).
+ */
+export const OnecCategorizationSchema = z.object({
+  state: z.enum(['pending', 'done', 'failed', 'skipped']),
+  revision: z.number().int(),
+});
+export type OnecCategorization = z.infer<typeof OnecCategorizationSchema>;
+
 export const OnecUpdDocumentSchema = z.object({
   /** Ключ документа 1С: edo:<строка реестра> | edo-import:<карточка> | manual:<документ>. */
   key: z.string(),
@@ -274,10 +316,16 @@ export const OnecUpdDocumentSchema = z.object({
    * наименьшим номером. У остальных `lines: []` и ссылка, где строки.
    */
   linesIn: z.object({ id: z.string(), displayId: z.number().int() }).nullable(),
-  lines: z.array(OnecLineSchema),
+  lines: z.array(OnecLineV3Schema),
   totals: OnecTotalsSchema,
   /** Реквизиты счёта-фактуры (см. OnecInvoiceSchema); в снимках до 09.12.2026 нет. */
   invoice: OnecInvoiceSchema.optional(),
+  /**
+   * Автокатегоризация строк (черновик, согласуется с 1С). В ответе поле есть всегда: null — УПД
+   * получена до включения автокатегоризации (у её строк `categoryStatus: "not_categorized"`).
+   * В сохранённом снимке ② у старых документов поля нет — при выдаче подставляется null.
+   */
+  categorization: OnecCategorizationSchema.nullable(),
 });
 export type OnecUpdDocument = z.infer<typeof OnecUpdDocumentSchema>;
 

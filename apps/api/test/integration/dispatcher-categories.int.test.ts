@@ -16,8 +16,10 @@
  *   - старые документы и ② без категорий: после включения функции ② свежа, отпечаток прежний;
  *   - число запросов чтения категорий не растёт с числом приёмок;
  *   - название категории в снимке — на момент ②, переименование ② не устаревает;
- *   - выдача 1С по HTTP (`/deliveries/:id`, `?ids=`, `by-number`) и `readDeliveriesV3` — без
- *     полей категорий ни из снимка, ни из предпросмотра по базе; версия 2 категорий не знает.
+ *   - выдача 1С по HTTP (`/deliveries/:id`, `?ids=`, `by-number`) и `readDeliveriesV3` (Э4,
+ *     черновик): поля категорий есть всегда — со значениями у документа «в работе», `null` /
+ *     `not_categorized` у старого; и из снимка, и из предпросмотра по базе; хеш и ack прежние;
+ *     версия 2 категорий не знает.
  *
  * Запуск: TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5444/<своя база>
  * Без переменной набор пропускается. Живых вызовов нет: сортировщик — поддельный, S3 — в памяти.
@@ -25,6 +27,7 @@
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
+import multipart from '@fastify/multipart';
 import { eq, sql as drSql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod';
@@ -37,6 +40,7 @@ import type { Db } from '../../src/db/client.js';
 import authPlugin from '../../src/plugins/auth.js';
 import type { AuthUser } from '../../src/plugins/auth.js';
 import { deliveryRoutes } from '../../src/routes/deliveries.js';
+import { sourceDocumentRoutes } from '../../src/routes/source-documents.js';
 import { integrationTokenRoutes } from '../../src/routes/integration-token.js';
 import { integrationOnecRoutes } from '../../src/routes/integration-onec.js';
 import { hashClientSecret } from '../../src/domain/auth/service-accounts.js';
@@ -54,7 +58,7 @@ import {
   type VerifiedBody,
 } from '../../src/domain/dispatcher/verified-body.js';
 import { readExportItems } from '../../src/domain/edo/linked-edo-items.js';
-import { readDeliveriesV3 } from '../../src/domain/onec/v3.js';
+import { detectChangesV3, readDeliveriesV3 } from '../../src/domain/onec/v3.js';
 import {
   AUTO_UPD_ENABLED_KEY,
   AUTO_UPD_SINCE_KEY,
@@ -67,6 +71,7 @@ import {
 import { currentLinesSignatureSql } from '../../src/domain/upd-categorization/signature.js';
 import { retryFailed, type Claimed } from '../../src/domain/upd-categorization/store.js';
 import { itemRowKey } from '../../src/domain/upd-categorization/portal.js';
+import { effectiveEdoMatchPurpose } from '../../src/domain/upd-categorization/purpose-scope.js';
 import { categorizationRowKey } from '../../src/domain/upd-categorization/row-key.js';
 import type * as S3Signer from '../../src/domain/storage/s3.signer.js';
 import type * as RedisBridge from '../../src/domain/sse/redis-bridge.js';
@@ -164,6 +169,8 @@ suite('категории строк УПД в ② «Проверено» (ре�
   let appV2: FastifyInstance;
   /** Маршруты приёмки (портал): строки привязанной УПД с категориями. */
   let appPortal: FastifyInstance;
+  /** Маршрут правки документа из карточки (PATCH /api/v1/source-documents/:id). */
+  let appDocs: FastifyInstance;
   let sql: ReturnType<typeof postgres>;
   let db: Db;
   let savedSettings: { key: string; value: unknown }[] = [];
@@ -533,6 +540,21 @@ suite('категории строк УПД в ② «Проверено» (ре�
     appPortal.decorate('authorize', () => async () => undefined);
     await appPortal.register(deliveryRoutes);
     await appPortal.ready();
+    appDocs = Fastify({ logger: false });
+    appDocs.setValidatorCompiler(validatorCompiler);
+    appDocs.setSerializerCompiler(serializerCompiler);
+    await appDocs.register(multipart, { limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
+    appDocs.decorate('db', db as never);
+    appDocs.decorate('queues', {
+      updParse: { add: vi.fn() },
+      s3Cleanup: { add: vi.fn() },
+    } as never);
+    appDocs.decorate('authenticate', async (req: { user?: AuthUser }) => {
+      req.user = { id: userId, role: 'admin', siteId: null } as unknown as AuthUser;
+    });
+    appDocs.decorate('authorize', () => async () => undefined);
+    await appDocs.register(sourceDocumentRoutes);
+    await appDocs.ready();
 
     await sql`INSERT INTO sites (id, code, name) VALUES (${siteId}, ${`DC${RUN.slice(0, 6)}`}, 'Категории в ②')`;
     await sql`INSERT INTO users (id, email, password_hash, role) VALUES (${userId}, ${`dcat-${RUN}@t.local`}, 'x', 'monitor')`;
@@ -573,6 +595,7 @@ suite('категории строк УПД в ② «Проверено» (ре�
     await app?.close();
     await appV2?.close();
     await appPortal?.close();
+    await appDocs?.close();
     if (!sql) return;
     await sql`DELETE FROM delivery_onec_exports WHERE delivery_id = ANY(${created})`;
     await sql`DELETE FROM delivery_edo_matches WHERE delivery_id = ANY(${created})`;
@@ -581,6 +604,7 @@ suite('категории строк УПД в ② «Проверено» (ре�
     await sql`DELETE FROM deliveries WHERE id = ANY(${created})`;
     await sql`DELETE FROM edo_export_documents WHERE edo_account_id = ${accountId}`;
     await sql`DELETE FROM source_documents WHERE site_id = ${siteId}`;
+    await sql`DELETE FROM materials WHERE name LIKE ${`%${RUN}%`}`;
     await sql`DELETE FROM edo_accounts WHERE id = ${accountId}`;
     await sql`DELETE FROM service_accounts WHERE id = ${serviceAccountId}`;
     await sql`DELETE FROM auth_events WHERE meta->>'clientId' = ${CLIENT_ID}`;
@@ -1040,6 +1064,424 @@ suite('категории строк УПД в ② «Проверено» (ре�
     });
   });
 
+  describe('правка ручной УПД из карточки: ПрТовРаб переносится у совпавших строк (PATCH заменяет позиции целиком)', () => {
+    // Свои наименования с RUN: PATCH заводит материалы справочника, их убирает afterAll.
+    const SVC = { name: `Доставка материалов ${RUN}`, unit: 'усл', kind: 3 };
+    const GOOD = { name: `Блок газобетонный ${RUN}`, unit: 'м3', kind: 1 };
+    type Item = { name: string; unit: string; kind: number | null };
+    type PatchItem = {
+      nameRaw: string;
+      qty: number;
+      unit: string;
+      price: number;
+      sum: number;
+      vatRate: number;
+    };
+
+    /** Позиция в теле PATCH, как её шлёт модальное окно карточки (qty / сумма / ставка НДС). */
+    const patchItem = (it: { name: string; unit: string }, qty = 1): PatchItem => ({
+      nameRaw: it.name,
+      qty,
+      unit: it.unit,
+      price: 100,
+      sum: 120 * qty,
+      vatRate: 20,
+    });
+
+    async function patch(docId: string, payload: Record<string, unknown>) {
+      const res = await appDocs.inject({
+        method: 'PATCH',
+        url: `/api/v1/source-documents/${docId}`,
+        payload,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      return res;
+    }
+
+    /** ПрТовРаб позиций документа по порядку строк. */
+    async function kinds(docId: string) {
+      const rows = await sql<{ name_raw: string; item_kind: number | null }[]>`
+        SELECT name_raw, item_kind FROM source_document_items
+         WHERE source_document_id = ${docId} ORDER BY line_no, id`;
+      return rows.map((r) => [r.name_raw, r.item_kind] as const);
+    }
+
+    async function signature(docId: string) {
+      const [row] = Array.from(
+        await db.execute(drSql`SELECT ${currentLinesSignatureSql(drSql`${docId}::uuid`)} AS sig`),
+      ) as { sig: string | null }[];
+      return row!.sig;
+    }
+
+    /** Закрытая категоризацией ручная УПД с двумя строками; итоги шапки сведены к строкам (PATCH не уйдёт в «расхождение»). */
+    async function closedDoc(items: Item[]) {
+      await setFeature(true);
+      const id = await delivery();
+      const src = await srcDoc(id, { items });
+      await sql`UPDATE source_documents SET total_sum = ${120 * items.length}, vat_sum = ${20 * items.length}
+                 WHERE id = ${src.id}`;
+      await enrollAndRun(src);
+      classifyCalls = [];
+      return { id, src };
+    }
+
+    it('сохранение карточки с теми же позициями и правкой шапки: ПрТовРаб на месте, подпись та же, обход ничего не возвращает, услуга остаётся услугой, сортировщик не вызван', async () => {
+      const { id, src } = await closedDoc([SVC, GOOD]);
+      const before = await signature(src.id);
+      expect(await kinds(src.id)).toEqual([
+        [SVC.name, 3],
+        [GOOD.name, 1],
+      ]);
+
+      await patch(src.id, { docNumber: `П-${RUN}`, items: [patchItem(SVC), patchItem(GOOD)] });
+
+      expect(await kinds(src.id)).toEqual([
+        [SVC.name, 3],
+        [GOOD.name, 1],
+      ]);
+      expect(await signature(src.id)).toBe(before);
+      expect((await requeueChangedSourceDocs(db)).map((d) => d.docKey)).not.toContain(src.docKey);
+      // Документ закрыт как был: причины ② нет, состояние done, ревизия прежняя.
+      expect((await dispatcherState(db, id))!.blockers).toEqual([]);
+      expect((await liveBody(id)).docs[0]!.categorization).toEqual({ state: 'done', revision: 1 });
+
+      // Портал: строка-услуга остаётся услугой, а не «определяется» и не категорией модели.
+      const res = await appPortal.inject({
+        method: 'GET',
+        url: `/api/v1/deliveries/${id}/edo-matches/${src.matchId}/items`,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      const portal = res.json() as {
+        categorization: { state: string };
+        items: { nameRaw: string; categoryStatus: string }[];
+      };
+      expect(portal.categorization.state).toBe('done');
+      const status = new Map(portal.items.map((i) => [i.nameRaw, i.categoryStatus]));
+      expect(status.get(SVC.name)).toBe('service');
+      expect(status.get(GOOD.name)).toBe('classified');
+      // Сортировщик (поддельный клиент) не вызывался.
+      expect(classifyCalls).toEqual([]);
+    });
+
+    it('правка количества товарной строки: ПрТовРаб услуги сохраняется, подпись та же', async () => {
+      const { src } = await closedDoc([SVC, GOOD]);
+      const before = await signature(src.id);
+      await patch(src.id, { items: [patchItem(SVC), patchItem(GOOD, 5)] });
+      expect(await kinds(src.id)).toEqual([
+        [SVC.name, 3],
+        [GOOD.name, 1],
+      ]);
+      expect(await signature(src.id)).toBe(before);
+      expect((await requeueChangedSourceDocs(db)).map((d) => d.docKey)).not.toContain(src.docKey);
+    });
+
+    it('позиции пришли в другом порядке: признак идёт за парой «наименование + единица», а не за номером строки', async () => {
+      const { src } = await closedDoc([SVC, GOOD]);
+      const before = await signature(src.id);
+      await patch(src.id, { items: [patchItem(GOOD), patchItem(SVC)] });
+      expect(await kinds(src.id)).toEqual([
+        [GOOD.name, 1],
+        [SVC.name, 3],
+      ]);
+      expect(await signature(src.id)).toBe(before);
+    });
+
+    it('переименование строки-услуги: её ПрТовРаб становится NULL (принятое поведение), остальные строки сохраняют свой', async () => {
+      const { src } = await closedDoc([SVC, GOOD]);
+      const renamed = { name: `${SVC.name} (перевозка)`, unit: SVC.unit };
+      await patch(src.id, { items: [patchItem(renamed), patchItem(GOOD)] });
+      expect(await kinds(src.id)).toEqual([
+        [renamed.name, null],
+        [GOOD.name, 1],
+      ]);
+      // Подпись изменилась — обход вернёт документ в очередь (как после любой правки строки).
+      expect((await requeueChangedSourceDocs(db)).map((d) => d.docKey)).toContain(src.docKey);
+    });
+
+    it('смена единицы строки-услуги: пара другая — ПрТовРаб NULL; новая строка без пары — тоже NULL', async () => {
+      const { src } = await closedDoc([SVC, GOOD]);
+      const extra = { name: `Разгрузка ${RUN}`, unit: 'усл' };
+      await patch(src.id, {
+        items: [patchItem({ ...SVC, unit: 'рейс' }), patchItem(GOOD), patchItem(extra)],
+      });
+      expect(await kinds(src.id)).toEqual([
+        [SVC.name, null],
+        [GOOD.name, 1],
+        [extra.name, null],
+      ]);
+    });
+
+    it('одинаковые наименование и единица у нескольких строк: каждая берёт свой признак по порядку, лишняя — NULL', async () => {
+      const { src } = await closedDoc([
+        { ...SVC, kind: 3 },
+        { ...SVC, kind: 1 },
+      ]);
+      // Те же две строки: признаки по порядку вхождений.
+      await patch(src.id, { items: [patchItem(SVC), patchItem(SVC)] });
+      expect(await kinds(src.id)).toEqual([
+        [SVC.name, 3],
+        [SVC.name, 1],
+      ]);
+      // Третья строка той же пары — без старой пары по порядку, NULL.
+      await patch(src.id, { items: [patchItem(SVC), patchItem(SVC), patchItem(SVC)] });
+      expect(await kinds(src.id)).toEqual([
+        [SVC.name, 3],
+        [SVC.name, 1],
+        [SVC.name, null],
+      ]);
+      // Одну строку убрали: остаётся первая по порядку.
+      await patch(src.id, { items: [patchItem(SVC)] });
+      expect(await kinds(src.id)).toEqual([[SVC.name, 3]]);
+    });
+
+    it('пробелы по краям наименования не мешают сопоставлению', async () => {
+      const { src } = await closedDoc([SVC, GOOD]);
+      await patch(src.id, {
+        items: [patchItem({ ...SVC, name: `${SVC.name} ` }), patchItem(GOOD)],
+      });
+      expect((await kinds(src.id)).map(([, kind]) => kind)).toEqual([3, 1]);
+    });
+  });
+
+  describe('«Материалы подрядчика»: портал следует за ② и 1С — категорий не показывает и «Повторить» не принимает', () => {
+    type PortalItems = {
+      categorization: { state: string } | null;
+      categorizationHidden: string | null;
+      items: { nameRaw: string; categoryStatus: string; category: unknown }[];
+    };
+
+    async function portalItems(deliveryId: string, matchId: string) {
+      const res = await appPortal.inject({
+        method: 'GET',
+        url: `/api/v1/deliveries/${deliveryId}/edo-matches/${matchId}/items`,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json() as PortalItems;
+    }
+    const retry = (deliveryId: string, matchId: string) =>
+      appPortal.inject({
+        method: 'POST',
+        url: `/api/v1/deliveries/${deliveryId}/edo-matches/${matchId}/categorization/retry`,
+      });
+    const queueStatus = async (docKey: string) =>
+      (
+        await sql<
+          { status: string }[]
+        >`SELECT status FROM upd_categorizations WHERE doc_key = ${docKey}`
+      )[0]?.status;
+
+    /** Документ приёмки внутри блока: строка `delivery_sources` и привязка с `section_document_id`. */
+    async function inSection(
+      deliveryId: string,
+      matchId: string,
+      link: { ownPurpose: boolean; purpose: string | null } | null,
+    ) {
+      const sectionId = randomUUID();
+      await sql`INSERT INTO source_documents (id, kind, direction, status, origin, site_id, doc_number, doc_date,
+                                              supplier_inn_raw, total_sum, vat_sum, content_hash)
+        VALUES (${sectionId}, 'upd', 'inbound', 'parsed', 'manual_pdf', ${siteId}, ${`Б-${RUN}`}, '2095-06-02',
+                '7716965027', 90000, 15000, ${'b'.repeat(64)})`;
+      if (link) {
+        await sql`INSERT INTO delivery_sources (delivery_id, source_document_id, own_purpose, purpose)
+                    VALUES (${deliveryId}, ${sectionId}, ${link.ownPurpose}, ${link.purpose})`;
+      }
+      await sql`UPDATE delivery_edo_matches SET section_document_id = ${sectionId} WHERE id = ${matchId}`;
+      return sectionId;
+    }
+
+    it('общий признак «Материалы подрядчика»: нет категорий и «определяются», строки not_categorized; признак сменили — результаты уже готовы', async () => {
+      await setFeature(true);
+      const id = await delivery('contractor_materials', { recipient: false });
+      const src = await srcDoc(id);
+      await enrollAndRun(src);
+
+      const hidden = await portalItems(id, src.matchId);
+      expect(hidden.categorization).toBeNull();
+      // Решение сервера названо явно (карточка принимает `null` только с ним) и схема ответа его не режет.
+      expect(hidden.categorizationHidden).toBe('excluded_purpose');
+      expect(hidden.items.length).toBeGreaterThan(0);
+      for (const item of hidden.items) {
+        expect(item.categoryStatus).toBe('not_categorized');
+        expect(item.category).toBeNull();
+      }
+
+      // Признак приёмки сменили на обычный: документ в очереди был и закрыт, портал показывает итог.
+      await sql`UPDATE deliveries SET purpose = 'tolling_act' WHERE id = ${id}`;
+      const shown = await portalItems(id, src.matchId);
+      expect(shown.categorization?.state).toBe('done');
+      expect(shown.categorizationHidden).toBeNull();
+      expect(shown.items.map((i) => i.categoryStatus)).toEqual(['classified']);
+    });
+
+    it('«Материалы подрядчика» и не закрытый документ (pending): без «определяются» и без опроса — categorization null', async () => {
+      await setFeature(true);
+      const id = await delivery('contractor_materials', { recipient: false });
+      const src = await srcDoc(id);
+      // Строки очереди ещё нет: у обычной приёмки это `pending` («определяются»).
+      expect((await portalItems(id, src.matchId)).categorization).toBeNull();
+      await sql`UPDATE deliveries SET purpose = 'tolling_act' WHERE id = ${id}`;
+      expect((await portalItems(id, src.matchId)).categorization?.state).toBe('pending');
+    });
+
+    it('старый документ (до включения): categorization и categorizationHidden — оба null, поле не пропадает из ответа', async () => {
+      await setFeature(true);
+      const id = await delivery('tolling_act');
+      const src = await srcDoc(id, { createdAt: OLD_AT });
+      const res = await appPortal.inject({
+        method: 'GET',
+        url: `/api/v1/deliveries/${id}/edo-matches/${src.matchId}/items`,
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      const json = res.json() as Record<string, unknown>;
+      expect(json).toHaveProperty('categorization', null);
+      expect(json).toHaveProperty('categorizationHidden', null);
+    });
+
+    it('УПД реестра ЭДО при признаке «Материалы подрядчика»: тот же ответ, поле — excluded_purpose', async () => {
+      await setFeature(true);
+      const id = await delivery('contractor_materials', { recipient: false });
+      const edo = await edoDoc(id);
+      const [match] = await sql<{ id: string }[]>`
+        SELECT id FROM delivery_edo_matches WHERE delivery_id = ${id} AND export_document_id = ${edo.id}`;
+      const hidden = await portalItems(id, match!.id);
+      expect(hidden.categorization).toBeNull();
+      expect(hidden.categorizationHidden).toBe('excluded_purpose');
+      for (const item of hidden.items) expect(item.categoryStatus).toBe('not_categorized');
+      await sql`UPDATE deliveries SET purpose = 'tolling_act' WHERE id = ${id}`;
+      const shown = await portalItems(id, match!.id);
+      expect(shown.categorizationHidden).toBeNull();
+      expect(shown.categorization?.state).toBe('pending');
+    });
+
+    it('«Повторить»: при «Материалы подрядчика» — 409 categorization_not_in_scope, документ остаётся failed; при обычном признаке — 200', async () => {
+      await setFeature(true);
+      const id = await delivery('contractor_materials', { recipient: false });
+      const src = await srcDoc(id);
+      await queueRow(src, 'failed', 1);
+
+      const refused = await retry(id, src.matchId);
+      expect(refused.statusCode, refused.body).toBe(409);
+      expect(refused.json()).toMatchObject({ error: 'categorization_not_in_scope' });
+      expect(await queueStatus(src.docKey)).toBe('failed');
+
+      await sql`UPDATE deliveries SET purpose = 'tolling_act' WHERE id = ${id}`;
+      const accepted = await retry(id, src.matchId);
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      expect(accepted.json()).toMatchObject({ categorization: { state: 'pending' } });
+      expect(await queueStatus(src.docKey)).toBe('pending');
+    });
+
+    it('обычный признак: столбец и «определяются» на месте (приёмка без изменений)', async () => {
+      await setFeature(true);
+      const id = await delivery('tolling_act');
+      const src = await srcDoc(id);
+      const pending = await portalItems(id, src.matchId);
+      expect(pending.categorization?.state).toBe('pending');
+      expect(pending.categorizationHidden).toBeNull();
+      await enrollAndRun(src);
+      const done = await portalItems(id, src.matchId);
+      expect(done.categorization?.state).toBe('done');
+      expect(done.categorizationHidden).toBeNull();
+      expect(done.items.map((i) => i.categoryStatus)).toEqual(['classified']);
+    });
+
+    it('собственный признак привязки: «МП» у УПД при обычном общем — скрыто; обычный у УПД при общем «МП» — показано', async () => {
+      await setFeature(true);
+      const a = await delivery('tolling_act');
+      const srcA = await srcDoc(a);
+      await sql`UPDATE delivery_edo_matches SET own_purpose = true, purpose = 'contractor_materials' WHERE id = ${srcA.matchId}`;
+      await enrollAndRun(srcA);
+      expect((await portalItems(a, srcA.matchId)).categorization).toBeNull();
+
+      const b = await delivery('contractor_materials', { recipient: false });
+      const srcB = await srcDoc(b);
+      await sql`UPDATE delivery_edo_matches SET own_purpose = true, purpose = 'tolling_act' WHERE id = ${srcB.matchId}`;
+      await enrollAndRun(srcB);
+      expect((await portalItems(b, srcB.matchId)).categorization?.state).toBe('done');
+    });
+
+    it('признак блока документа: у блока «МП» — скрыто; у блока без собственного признака — общий приёмки', async () => {
+      await setFeature(true);
+      const a = await delivery('tolling_act');
+      const srcA = await srcDoc(a);
+      await inSection(a, srcA.matchId, { ownPurpose: true, purpose: 'contractor_materials' });
+      await enrollAndRun(srcA);
+      expect((await portalItems(a, srcA.matchId)).categorization).toBeNull();
+
+      const b = await delivery('contractor_materials', { recipient: false });
+      const srcB = await srcDoc(b);
+      await inSection(b, srcB.matchId, { ownPurpose: false, purpose: null });
+      await enrollAndRun(srcB);
+      expect((await portalItems(b, srcB.matchId)).categorization).toBeNull();
+
+      const c = await delivery('contractor_materials', { recipient: false });
+      const srcC = await srcDoc(c);
+      await inSection(c, srcC.matchId, { ownPurpose: true, purpose: 'tolling_act' });
+      await enrollAndRun(srcC);
+      expect((await portalItems(c, srcC.matchId)).categorization?.state).toBe('done');
+    });
+
+    it('признак УПД в приёмке — тот же, что у тела ② (buildOne): общий, свой у привязки, свой у блока, блок без строки', async () => {
+      await setFeature(true);
+      type Case = {
+        name: string;
+        general: string | null;
+        apply?: (id: string, matchId: string) => Promise<unknown>;
+      };
+      const cases: Case[] = [
+        { name: 'общий «МП»', general: 'contractor_materials' },
+        { name: 'общий обычный', general: 'tolling_act' },
+        { name: 'общий не задан', general: null },
+        {
+          name: 'свой у привязки «МП»',
+          general: 'tolling_act',
+          apply: (id, m) =>
+            sql`UPDATE delivery_edo_matches SET own_purpose = true, purpose = 'contractor_materials' WHERE id = ${m}`,
+        },
+        {
+          name: 'свой пустой у привязки при общем «МП»',
+          general: 'contractor_materials',
+          apply: (id, m) =>
+            sql`UPDATE delivery_edo_matches SET own_purpose = true, purpose = NULL WHERE id = ${m}`,
+        },
+        {
+          name: 'свой у блока',
+          general: 'tolling_act',
+          apply: (id, m) => inSection(id, m, { ownPurpose: true, purpose: 'contractor_materials' }),
+        },
+        {
+          name: 'блок без собственного признака',
+          general: 'contractor_materials',
+          apply: (id, m) => inSection(id, m, { ownPurpose: false, purpose: null }),
+        },
+        {
+          name: 'блок без строки в delivery_sources',
+          general: 'contractor_materials',
+          apply: (id, m) => inSection(id, m, null),
+        },
+      ];
+      for (const c of cases) {
+        const id = await delivery(c.general, { recipient: false });
+        const src = await srcDoc(id);
+        await c.apply?.(id, src.matchId);
+        // Тело ② строит `buildOne`: у приёмки ровно одна УПД.
+        const [bodyDoc] = (await liveBody(id)).docs as unknown as { purpose: string | null }[];
+        const fromHelper = await effectiveEdoMatchPurpose(db, id, src.matchId);
+        expect(fromHelper.found, c.name).toBe(true);
+        expect(fromHelper.purpose, c.name).toBe(bodyDoc!.purpose);
+      }
+    });
+
+    it('привязки нет — признак не найден (404 отвечает маршрут)', async () => {
+      await setFeature(true);
+      const id = await delivery('tolling_act');
+      expect(await effectiveEdoMatchPurpose(db, id, randomUUID())).toEqual({
+        found: false,
+        purpose: null,
+      });
+    });
+  });
+
   describe('что в 1С не уходит и что не менялось', () => {
     it('«Материалы подрядчика»: ни полей категорий, ни причины; итог категоризации ② не устаревает', async () => {
       await setFeature(true);
@@ -1120,7 +1562,19 @@ suite('категории строк УПД в ② «Проверено» (ре�
 
   // ── выдача 1С ─────────────────────────────────────────────────────────────
 
-  describe('выдача 1С до этапа Э4: без полей категорий', () => {
+  describe('выдача 1С: поля категорий в ответе (Э4, черновик)', () => {
+    type OnecLine = {
+      name: string;
+      category: { code: string; name: string } | null;
+      subcategory: { code: string; name: string } | null;
+      categoryStatus: string;
+    };
+    type OnecDocument = {
+      key: string;
+      categorization: { state: string; revision: number } | null;
+      lines: OnecLine[];
+    };
+
     /** Приёмка с УПД реестра и ручной УПД, обе закрыты, ② стоит. */
     async function categorizedDelivery() {
       await setFeature(true);
@@ -1133,43 +1587,163 @@ suite('категории строк УПД в ② «Проверено» (ре�
       return { id, edo, src };
     }
 
-    it('по id, пачкой и по номеру: ни categorization, ни полей строк; в снимке БД они есть', async () => {
+    /** Приёмка со старыми УПД (получены до включения): категоризации нет, ② стоит. */
+    async function oldDelivery() {
+      await setFeature(true);
+      const id = await delivery();
+      await edoDoc(id, OLD_AT);
+      await srcDoc(id, { createdAt: OLD_AT });
+      await verify(id);
+      return id;
+    }
+
+    const displayIdOf = async (id: string) => {
+      const [row] = await sql<
+        { n: string }[]
+      >`SELECT display_id::text AS n FROM deliveries WHERE id = ${id}`;
+      return row!.n;
+    };
+
+    /** Три маршрута 1С: по id, пачкой, по номеру — документы приёмки. */
+    async function documentsByHttp(id: string, tok: string) {
+      const n = await displayIdOf(id);
+      const urls = [
+        `/api/v1/integration/1c/deliveries/${id}`,
+        `/api/v1/integration/1c/deliveries?ids=${id}`,
+        `/api/v1/integration/1c/deliveries/by-number/${n}`,
+      ];
+      const out: { url: string; body: string; documents: OnecDocument[] }[] = [];
+      for (const url of urls) {
+        const res = await get(app, url, tok);
+        expect(res.statusCode, `${url}: ${res.body}`).toBe(200);
+        const json = res.json() as {
+          documents?: OnecDocument[];
+          items?: { documents: OnecDocument[] }[];
+        };
+        const documents = (json.documents ?? json.items?.[0]?.documents) as OnecDocument[];
+        out.push({ url, body: res.body, documents });
+      }
+      return out;
+    }
+    const byKey = (documents: OnecDocument[], prefix: string) =>
+      documents.find((d) => d.key.startsWith(prefix))!;
+    const lineNamed = (d: OnecDocument, name: string) => d.lines.find((l) => l.name === name)!;
+
+    it('по id, пачкой и по номеру: категории и названия, `categorization`, строки-услуги; без уверенности и причины', async () => {
       const { id } = await categorizedDelivery();
       const snapshot = JSON.stringify((await stored(id)).snapshot);
       expect(snapshot).toContain('"categorization"');
       expect(snapshot).toContain('"categoryStatus"');
 
       const tok = await token(app);
-      const [row] = await sql<
-        { n: string }[]
-      >`SELECT display_id::text AS n FROM deliveries WHERE id = ${id}`;
-      const n = row!.n;
-      const urls = [
-        `/api/v1/integration/1c/deliveries/${id}`,
-        `/api/v1/integration/1c/deliveries?ids=${id}`,
-        `/api/v1/integration/1c/deliveries/by-number/${n}`,
-      ];
-      for (const url of urls) {
-        const res = await get(app, url, tok);
-        expect(res.statusCode, `${url}: ${res.body}`).toBe(200);
-        expect(res.body, url).not.toMatch(/categor/i);
-        const json = res.json() as {
-          documents?: unknown[];
-          items?: { documents: unknown[]; contentHash: string }[];
-        };
-        const documents = (json.documents ?? json.items?.[0]?.documents) as unknown[];
-        expect(documents).toHaveLength(2);
+      for (const { url, documents } of await documentsByHttp(id, tok)) {
+        expect(documents, url).toHaveLength(2);
+        const manual = byKey(documents, 'manual:');
+        const registry = byKey(documents, 'edo:');
+        expect(manual.categorization, url).toEqual({ state: 'done', revision: 1 });
+        expect(registry.categorization, url).toEqual({ state: 'done', revision: 1 });
+        expect(lineNamed(manual, BLOCK.name), url).toMatchObject({
+          category: { code: CAT, name: 'КАТЕГОРИЯ ОДИН' },
+          subcategory: { code: SUB, name: 'ПОДКАТЕГОРИЯ ОДИН' },
+          categoryStatus: 'classified',
+        });
+        expect(lineNamed(registry, ARMATURA.name), url).toMatchObject({
+          category: { code: CAT, name: 'КАТЕГОРИЯ ОДИН' },
+          subcategory: { code: SUB, name: 'ПОДКАТЕГОРИЯ ОДИН' },
+          categoryStatus: 'classified',
+        });
+        // Строка-услуга: без категории, статус «услуга».
+        expect(lineNamed(registry, DELIVERY_SERVICE.name), url).toMatchObject({
+          category: null,
+          subcategory: null,
+          categoryStatus: 'service',
+        });
+        // Поля есть у каждой строки и каждого документа; лишнего (уверенность, причина) нет.
+        for (const d of documents) {
+          expect(Object.keys(d), url).toContain('categorization');
+          for (const l of d.lines) {
+            expect(Object.keys(l), url).toEqual(
+              expect.arrayContaining(['category', 'subcategory', 'categoryStatus']),
+            );
+            expect(
+              Object.keys(l).filter((k) => /confidence|reason|noneConfidence/i.test(k)),
+            ).toEqual([]);
+            expect(Object.keys(l.category ?? {}).sort()).toEqual(
+              l.category ? ['code', 'name'] : [],
+            );
+          }
+        }
       }
-      // Хеш, который 1С подтверждает, — хеш снимка (с категориями): для 1С непрозрачная строка.
-      const one = (await get(app, urls[0]!, tok)).json() as { contentHash: string };
-      expect(one.contentHash).toBe((await stored(id)).snapshot_hash);
     });
 
-    it('сам читатель (до схемы ответа): ни из снимка, ни из предпросмотра по базе', async () => {
+    it('названия — как на момент ②: переименование справочника после ② в ответ не попадает', async () => {
+      const { id } = await categorizedDelivery();
+      const tok = await token(app);
+      const before = (await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok)).json() as {
+        contentHash: string;
+      };
+      await sql`UPDATE sort_categories SET name = 'КАТЕГОРИЯ ПЕРЕИМЕНОВАНА' WHERE code = ${CAT}`;
+      for (const { url, documents } of await documentsByHttp(id, tok)) {
+        expect(lineNamed(byKey(documents, 'manual:'), BLOCK.name).category, url).toEqual({
+          code: CAT,
+          name: 'КАТЕГОРИЯ ОДИН',
+        });
+      }
+      const after = (await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok)).json() as {
+        contentHash: string;
+      };
+      expect(after.contentHash).toBe(before.contentHash);
+    });
+
+    it('старая приёмка (УПД получены до включения): `categorization: null`, строки `not_categorized`; снимок БД без полей', async () => {
+      const id = await oldDelivery();
+      const snapshot = JSON.stringify((await stored(id)).snapshot);
+      // В снимок значения по умолчанию не пишутся: повторная ② дала бы другой хеш.
+      expect(snapshot).not.toContain('"categorization"');
+      expect(snapshot).not.toContain('"categoryStatus"');
+      expect(snapshot).not.toContain('not_categorized');
+
+      const tok = await token(app);
+      for (const { url, documents } of await documentsByHttp(id, tok)) {
+        expect(documents, url).toHaveLength(2);
+        for (const d of documents) {
+          expect(d.categorization, url).toBeNull();
+          expect(d.lines.length, url).toBeGreaterThan(0);
+          for (const l of d.lines) {
+            expect(l, url).toMatchObject({
+              category: null,
+              subcategory: null,
+              categoryStatus: 'not_categorized',
+            });
+          }
+        }
+      }
+    });
+
+    it('функция ни разу не включалась: ответ тот же — `null` и `not_categorized`', async () => {
+      const id = await delivery();
+      await edoDoc(id, OLD_AT);
+      await srcDoc(id, { createdAt: OLD_AT });
+      await verify(id);
+      const tok = await token(app);
+      for (const { url, documents } of await documentsByHttp(id, tok)) {
+        for (const d of documents) {
+          expect(d.categorization, url).toBeNull();
+          for (const l of d.lines) expect(l.categoryStatus, url).toBe('not_categorized');
+        }
+      }
+    });
+
+    it('сам читатель (до схемы ответа) и предпросмотр по базе: те же правила, что у снимка', async () => {
       const { id } = await categorizedDelivery();
       const fromSnapshot = await readDeliveriesV3(db, [id]);
       expect(fromSnapshot.items).toHaveLength(1);
-      expect(JSON.stringify(fromSnapshot.items)).not.toMatch(/categor/i);
+      const snapDoc = fromSnapshot.items[0]!.documents.find((d) => d.key.startsWith('manual:'))!;
+      expect(snapDoc.categorization).toEqual({ state: 'done', revision: 1 });
+      expect(snapDoc.lines[0]).toMatchObject({
+        categoryStatus: 'classified',
+        category: { code: CAT },
+      });
 
       // Предпросмотр: ② снята, но 1С уже подтвердила версию — приёмка видна, тело строится по базе.
       const tok = await token(app);
@@ -1182,10 +1756,109 @@ suite('категории строк УПД в ② «Проверено» (ре�
       expect(preview.items).toHaveLength(1);
       expect(preview.items[0]!.contentHash).toBeNull();
       expect(preview.items[0]!.documents).toHaveLength(2);
-      expect(JSON.stringify(preview.items)).not.toMatch(/categor/i);
       const byHttp = await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok);
       expect(byHttp.statusCode, byHttp.body).toBe(200);
-      expect(byHttp.body).not.toMatch(/categor/i);
+      const json = byHttp.json() as { contentHash: string | null; documents: OnecDocument[] };
+      expect(json.contentHash).toBeNull();
+      // Предпросмотр по базе — без строк XML реестра: у УПД реестра строк нет, у ручной — с категориями.
+      const manual = byKey(json.documents, 'manual:');
+      expect(manual.categorization).toEqual({ state: 'done', revision: 1 });
+      expect(lineNamed(manual, BLOCK.name)).toMatchObject({
+        category: { code: CAT, name: 'КАТЕГОРИЯ ОДИН' },
+        subcategory: { code: SUB, name: 'ПОДКАТЕГОРИЯ ОДИН' },
+        categoryStatus: 'classified',
+      });
+      const registry = byKey(json.documents, 'edo:');
+      expect(registry.categorization).toEqual({ state: 'done', revision: 1 });
+      expect(registry.lines).toEqual([]);
+    });
+
+    it('предпросмотр по базе у старой приёмки: `null` и `not_categorized`', async () => {
+      const id = await oldDelivery();
+      const tok = await token(app);
+      await ack(app, tok, id, (await stored(id)).snapshot_hash);
+      await revokeVerification(db, { deliveryId: id, actorUserId: userId });
+      const res = await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok);
+      expect(res.statusCode, res.body).toBe(200);
+      const json = res.json() as { contentHash: string | null; documents: OnecDocument[] };
+      expect(json.contentHash).toBeNull();
+      const manual = byKey(json.documents, 'manual:');
+      expect(manual.categorization).toBeNull();
+      expect(manual.lines).toHaveLength(1);
+      expect(manual.lines[0]).toMatchObject({
+        category: null,
+        subcategory: null,
+        categoryStatus: 'not_categorized',
+      });
+    });
+
+    it('хеш и ack прежние: contentHash = хеш снимка, очередь и ack как раньше, `changed` не появляется', async () => {
+      const { id } = await categorizedDelivery();
+      const { snapshot, snapshot_hash: hash } = await stored(id);
+      // Хеш снимка в базе — ровно хеш, который считает код по сохранённому снимку (до Э4 и после).
+      expect(snapshotHash(snapshot)).toBe(hash);
+      const fingerprint = (await dispatcherState(db, id))!.fingerprint;
+      expect(verificationFingerprint((await liveBody(id)).body)).toBe(fingerprint);
+
+      const tok = await token(app);
+      const queue = async () =>
+        (
+          (await get(app, '/api/v1/integration/1c/deliveries/queue', tok)).json() as {
+            items: { id: string; reason: string; detectedHash: string | null }[];
+          }
+        ).items.find((i) => i.id === id);
+      expect(await queue()).toMatchObject({ reason: 'new', detectedHash: hash });
+      const one = (await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok)).json() as {
+        contentHash: string;
+        hashVersion: number;
+        export: { state: string };
+      };
+      expect(one.contentHash).toBe(hash);
+      expect(one.hashVersion).toBe(3);
+      expect(one.export.state).toBe('not_exported');
+
+      await ack(app, tok, id, hash);
+      expect(await queue()).toBeUndefined();
+      // Выкат Э4 (код выдачи) ничего не пересчитывает: приёмку, подтверждённую 1С, обход не помечает.
+      expect(await detectChangesV3(db)).toMatchObject({ marked: 0 });
+      expect(await queue()).toBeUndefined();
+      const after = (await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok)).json() as {
+        contentHash: string;
+        dispatcher: { stale: boolean };
+        export: { state: string; exportedHash: string };
+      };
+      expect(after.contentHash).toBe(hash);
+      expect(after.dispatcher.stale).toBe(false);
+      expect(after.export).toMatchObject({ state: 'exported', exportedHash: hash });
+      // Повторная ② с тем же содержимым — тот же хеш, очереди нет.
+      await verify(id);
+      expect((await stored(id)).snapshot_hash).toBe(hash);
+      expect(await queue()).toBeUndefined();
+    });
+
+    it('«Повторить» после сбоя: ревизия растёт — после повторной ② приёмка приходит как `changed` с новой ревизией', async () => {
+      const { id, src } = await categorizedDelivery();
+      const tok = await token(app);
+      const first = (await stored(id)).snapshot_hash;
+      await ack(app, tok, id, first);
+      await sql`UPDATE upd_categorizations SET status = 'failed', revision = revision + 1 WHERE doc_key = ${src.docKey}`;
+      expect(await stale(id)).toBe(true);
+      await verify(id);
+      const queueItem = (
+        (await get(app, '/api/v1/integration/1c/deliveries/queue', tok)).json() as {
+          items: { id: string; reason: string }[];
+        }
+      ).items.find((i) => i.id === id);
+      expect(queueItem).toMatchObject({ reason: 'changed' });
+      const body = (await get(app, `/api/v1/integration/1c/deliveries/${id}`, tok)).json() as {
+        contentHash: string;
+        documents: OnecDocument[];
+      };
+      expect(body.contentHash).not.toBe(first);
+      expect(byKey(body.documents, 'manual:').categorization).toEqual({
+        state: 'failed',
+        revision: 2,
+      });
     });
 
     it('версия 2: ответ без категорий, хеш v2 не зависит от категоризации', async () => {

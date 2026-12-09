@@ -150,6 +150,15 @@ describe('строки УПД из ЭДО в открытой карточке (
         'import и спокойный done: ручную УПД могли поправить, обход пере-поставил её в очередь',
         doc('done', [{ categoryStatus: 'classified' }], 'import'),
       ],
+      [
+        'скрыта сервером по признаку «Материалы подрядчика»: признак могли сменить — столбец вернётся',
+        {
+          state: 'ready',
+          categorization: null,
+          categorizationHidden: 'excluded_purpose',
+          items: [],
+        },
+      ],
     ])('перечитываем: %s', (_name, data) => {
       expect(isEdoItemsUnfinished(edoQuery(data))).toBe(true);
     });
@@ -171,6 +180,10 @@ describe('строки УПД из ЭДО в открытой карточке (
       [
         'import, но categorization: null — старый документ',
         { state: 'ready', source: 'import', categorization: null, items: [] },
+      ],
+      [
+        'categorizationHidden: null и categorization: null — не скрыта, а старая',
+        { state: 'ready', categorization: null, categorizationHidden: null, items: [] },
       ],
       ['ответа ещё нет', undefined],
     ])('не трогаем: %s', (_name, data) => {

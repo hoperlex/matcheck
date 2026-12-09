@@ -1,10 +1,12 @@
 /**
  * Категории строк УПД в теле ② «Проверено» (автокатегоризация УПД, этап Э3): хеш снимка,
- * отпечаток, причина `categories_pending` и предупреждение `categories_failed`, выдача 1С без
- * категорий. Без базы; чтение из базы — test/integration/dispatcher-categories.int.test.ts.
+ * отпечаток, причина `categories_pending` и предупреждение `categories_failed`, выдача 1С с полями
+ * категорий по умолчанию (этап Э4). Без базы; чтение из базы — test/integration/dispatcher-categories.int.test.ts.
  *
  * Главное обещание: у всего, что было до включения, хеш и отпечаток НЕ меняются. Для этого
  * ожидаемые значения ниже вычислены кодом `dc7e804` (этап Э2, до правки) и записаны литералами.
+ * Хеши документов «в работе» (`GOLDEN_CATEGORIZED`) вычислены кодом `3e997df` (Э3, до Э4) — Э4 хеш
+ * и отпечаток не меняет.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -21,7 +23,8 @@ import {
   dispatcherWarnings,
   type DispatcherHeader,
 } from '../src/domain/dispatcher/stages.js';
-import { withoutCategories } from '../src/domain/onec/v3.js';
+import { withCategoryDefaults } from '../src/domain/onec/v3.js';
+import { OnecVerifiedBodySchema } from '@matcheck/contracts';
 import {
   bodyDocumentState,
   bodyLineCategories,
@@ -114,6 +117,74 @@ describe('старые снимки и старые документы: хеш �
     });
     expect(snapshotHash(withNull)).not.toBe(GOLDEN.manual.hash);
   });
+});
+
+describe('документ в работе: хеш и отпечаток те же, что до Э4 (значения кода 3e997df)', () => {
+  const GOLDEN_CATEGORIZED = {
+    categorizedManual: {
+      hash: 'c7a1d56847f13a947ba6d6d24cf8ee5f02f1ece9d2c4b7236194ee3205efc77f',
+      fingerprint: 'f1:c7ac6db6c495d19f6ebf0c51a37255b49518835f396223c9a9a9bd308cf03cc3',
+    },
+    categorizedMixed: {
+      hash: '4d1f51be79544180b4e7a41e792846e0417a8aa4916303907dc00e3bc322addf',
+      fingerprint: 'f1:3f5c46a4bfa2a2f1104b2ffea5d4cb22fce4f9ccad96294a1d5fe6c16de7cb43',
+    },
+    failedService: {
+      hash: 'cdf76144264b404c93d5e296806342bb062e997738cb306f68be6e35bd1a915c',
+      fingerprint: 'f1:2645b4e7eae5e31ff0ec7a30401751aa656e66126ec74d2339390208728375f4',
+    },
+  } as const;
+
+  const bodies: Record<keyof typeof GOLDEN_CATEGORIZED, VerifiedBody> = {
+    categorizedManual: body({ documents: [categorizedDoc({ state: 'done', revision: 2 })] }),
+    categorizedMixed: body({
+      documents: [
+        categorizedDoc({ state: 'done', revision: 1 }),
+        edoDoc({
+          categorization: { state: 'pending', revision: 0 },
+          lines: [categorized({ category: null, subcategory: null, categoryStatus: 'pending' })],
+        }),
+      ],
+    }),
+    failedService: body({
+      documents: [
+        doc({
+          categorization: { state: 'failed', revision: 3 },
+          lines: [
+            categorized({ category: null, subcategory: null, categoryStatus: 'failed' }),
+            line({
+              lineNo: 2,
+              name: 'Доставка',
+              category: null,
+              subcategory: null,
+              categoryStatus: 'service',
+            }),
+          ],
+        }),
+      ],
+    }),
+  };
+
+  it.each(Object.keys(GOLDEN_CATEGORIZED) as (keyof typeof GOLDEN_CATEGORIZED)[])(
+    'хранимое тело: %s',
+    (name) => {
+      expect(snapshotHash(bodies[name])).toBe(GOLDEN_CATEGORIZED[name].hash);
+      expect(verificationFingerprint(bodies[name])).toBe(GOLDEN_CATEGORIZED[name].fingerprint);
+    },
+  );
+
+  it.each(Object.keys(GOLDEN_CATEGORIZED) as (keyof typeof GOLDEN_CATEGORIZED)[])(
+    'выдача 1С хеша не меняет: %s (хранимое тело не мутируется, хеш считается от него)',
+    (name) => {
+      const before = JSON.stringify(bodies[name]);
+      withCategoryDefaults(forOnec(bodies[name]));
+      expect(JSON.stringify(bodies[name])).toBe(before);
+      expect(snapshotHash(bodies[name])).toBe(GOLDEN_CATEGORIZED[name].hash);
+      // JSON-круг (запись снимка в jsonb и чтение) — то же самое.
+      const restored = JSON.parse(before) as VerifiedBody;
+      expect(snapshotHash(restored)).toBe(GOLDEN_CATEGORIZED[name].hash);
+    },
+  );
 });
 
 describe('документ в работе: категории в хеше снимка, состояние и ревизия — в отпечатке', () => {
@@ -246,7 +317,7 @@ describe('документ в работе: категории в хеше сн�
   });
 });
 
-describe('вид для 1С: forOnec и onecBody категории не трогают, withoutCategories убирает', () => {
+describe('вид для 1С: forOnec и onecBody категории не трогают, withCategoryDefaults дополняет значениями по умолчанию', () => {
   const full = body({
     documents: [
       categorizedDoc({ state: 'done', revision: 2 }),
@@ -263,34 +334,127 @@ describe('вид для 1С: forOnec и onecBody категории не тро�
     expect(verificationFingerprint(forOnec(full))).toBe(verificationFingerprint(full));
   });
 
-  it('withoutCategories: ни `categorization`, ни полей категорий у строк; остальное — как было', () => {
-    const out = withoutCategories(forOnec(full));
-    for (const d of out.documents) {
-      expect(Object.keys(d)).not.toContain('categorization');
-      for (const l of d.lines) {
-        for (const key of ['category', 'subcategory', 'categoryStatus'])
-          expect(Object.keys(l)).not.toContain(key);
-      }
-    }
+  it('документ «в работе»: `categorization` и строки — как в снимке (код, название, статус)', () => {
+    const out = withCategoryDefaults(forOnec(full));
+    expect(out.documents[0]!.categorization).toEqual({ state: 'done', revision: 2 });
+    expect(out.documents[0]!.lines[0]).toMatchObject({
+      category: { code: 'beton_rastvor', name: 'БЕТОН, РАСТВОР' },
+      subcategory: { code: 'beton', name: 'БЕТОН' },
+      categoryStatus: 'classified',
+    });
+    expect(out.documents[1]!.categorization).toEqual({ state: 'pending', revision: 0 });
+    // Остальное тело — как было: без категорий оба вида совпадают.
     const { documents: outDocs, ...restOut } = out;
     const { documents: fullDocs, ...restFull } = forOnec(full);
     expect(restOut).toEqual(restFull);
-    expect(outDocs[0]!.lines[0]).toEqual(
-      (({ category: _c, subcategory: _s, categoryStatus: _t, ...rest }) => rest)(
-        forOnec(full).documents[0]!.lines[0]!,
-      ),
-    );
     expect(outDocs.map((d) => d.key)).toEqual(fullDocs.map((d) => d.key));
+    expect(outDocs[0]!.totals).toEqual(fullDocs[0]!.totals);
+    expect(outDocs[0]!.invoice).toEqual(fullDocs[0]!.invoice);
   });
 
-  it('тело без категорий проходит withoutCategories без изменений (старый снимок)', () => {
+  it('статусы строк документа «в работе» доходят без изменений: услуга, не определена, сбой, ещё определяется', () => {
+    const statuses = [
+      'classified',
+      'low_confidence',
+      'unclassified',
+      'service',
+      'failed',
+      'pending',
+    ] as const;
+    const withAll = body({
+      documents: [
+        doc({
+          categorization: { state: 'done', revision: 1 },
+          lines: statuses.map((categoryStatus, i) =>
+            line({
+              lineNo: i + 1,
+              name: `Строка ${i + 1}`,
+              category: categoryStatus === 'classified' ? { code: 'c', name: 'К' } : null,
+              subcategory: null,
+              categoryStatus,
+            }),
+          ),
+        }),
+      ],
+    });
+    const out = withCategoryDefaults(withAll);
+    expect(out.documents[0]!.lines.map((l) => l.categoryStatus)).toEqual([...statuses]);
+    expect(out.documents[0]!.lines[1]).toMatchObject({ category: null, subcategory: null });
+  });
+
+  it('старый документ: `categorization: null`, у строк `null` / `not_categorized`', () => {
     const old = forOnec(body({ documents: [doc(), edoDoc()] }));
-    expect(withoutCategories(old)).toEqual(old);
+    const out = withCategoryDefaults(old);
+    for (const d of out.documents) {
+      expect(d.categorization).toBeNull();
+      for (const l of d.lines) {
+        expect(l).toMatchObject({
+          category: null,
+          subcategory: null,
+          categoryStatus: 'not_categorized',
+        });
+      }
+    }
+    // Всё остальное — как было.
+    expect(out.documents[1]!.lines).toHaveLength(2);
+    expect(out.documents[0]!.lines[0]).toMatchObject({ name: old.documents[0]!.lines[0]!.name });
+  });
+
+  it('документ вне охвата с полями категорий у строки (не бывает): поля всё равно по умолчанию', () => {
+    const odd = body({ documents: [doc({ lines: [categorized()] })] });
+    const out = withCategoryDefaults(odd);
+    expect(out.documents[0]!.categorization).toBeNull();
+    expect(out.documents[0]!.lines[0]).toMatchObject({
+      category: null,
+      subcategory: null,
+      categoryStatus: 'not_categorized',
+    });
+  });
+
+  it('строка без полей категорий внутри документа «в работе» (защита от неполного снимка): pending без категорий', () => {
+    const partial = body({
+      documents: [
+        doc({
+          categorization: { state: 'done', revision: 1 },
+          lines: [categorized(), line({ lineNo: 2, name: 'Без полей' })],
+        }),
+      ],
+    });
+    const out = withCategoryDefaults(partial);
+    expect(out.documents[0]!.lines[0]!.categoryStatus).toBe('classified');
+    expect(out.documents[0]!.lines[1]).toMatchObject({
+      category: null,
+      subcategory: null,
+      categoryStatus: 'pending',
+    });
+  });
+
+  it('ключи: новые поля идут после полей строки версии 2, поля строки версии 2 не меняются', () => {
+    const old = forOnec(body({ documents: [doc()] }));
+    const out = withCategoryDefaults(old);
+    const keys = Object.keys(out.documents[0]!.lines[0]!);
+    expect(keys.slice(-3)).toEqual(['category', 'subcategory', 'categoryStatus']);
+    const {
+      category: _c,
+      subcategory: _s,
+      categoryStatus: _t,
+      ...v2Line
+    } = out.documents[0]!.lines[0]!;
+    expect(v2Line).toEqual(old.documents[0]!.lines[0]);
+  });
+
+  it('результат проходит схему ответа (поля есть всегда, имена не обрезаются)', () => {
+    for (const b of [full, body({ documents: [doc(), edoDoc()] })]) {
+      const out = withCategoryDefaults(forOnec(b));
+      expect(OnecVerifiedBodySchema.parse(out)).toEqual(out);
+    }
   });
 
   it('повторный вызов ничего не меняет', () => {
-    const once = withoutCategories(forOnec(full));
-    expect(withoutCategories(once as VerifiedBody)).toEqual(once);
+    const once = withCategoryDefaults(forOnec(full));
+    expect(withCategoryDefaults(once as unknown as VerifiedBody)).toEqual(once);
+    const oldOnce = withCategoryDefaults(forOnec(body({ documents: [doc()] })));
+    expect(withCategoryDefaults(oldOnce as unknown as VerifiedBody)).toEqual(oldOnce);
   });
 });
 

@@ -7,7 +7,7 @@
  * Строки реестра в отпечаток не входят — их задаёт sha256 файла.
  */
 import { describe, expect, it } from 'vitest';
-import type { OnecLine, OnecUpdDocument, OnecVerifiedBody } from '@matcheck/contracts';
+import type { OnecLine } from '@matcheck/contracts';
 import {
   buildUpdLine,
   decString,
@@ -18,7 +18,9 @@ import {
   snapshotHash,
   verificationFingerprint,
   type UpdRow,
+  type VerifiedBody,
   type VerifiedBodyResult,
+  type VerifiedDocument,
 } from '../src/domain/dispatcher/verified-body.js';
 import { dispatcherBlockers, type DispatcherHeader } from '../src/domain/dispatcher/stages.js';
 import { fromParsed } from '../src/domain/edo/linked-edo-items.js';
@@ -40,7 +42,7 @@ const row: UpdRow = {
 
 const line = (over: Partial<OnecLine> = {}): OnecLine => ({ ...buildUpdLine(row), ...over });
 
-const doc = (over: Partial<OnecUpdDocument> = {}): OnecUpdDocument => ({
+const doc = (over: Partial<VerifiedDocument> = {}): VerifiedDocument => ({
   key: 'manual:11111111-1111-4111-8111-111111111111',
   matchId: 'm1',
   operator: 'manual',
@@ -70,7 +72,7 @@ const doc = (over: Partial<OnecUpdDocument> = {}): OnecUpdDocument => ({
   ...over,
 });
 
-const body = (over: Partial<OnecVerifiedBody> = {}): OnecVerifiedBody => ({
+const body = (over: Partial<VerifiedBody> = {}): VerifiedBody => ({
   bodyVersion: 3,
   id: 'd1',
   displayId: 28903,
@@ -218,7 +220,7 @@ describe('отпечаток и хеш снимка', () => {
   const base = body();
   const f0 = verificationFingerprint(base);
 
-  it.each<[string, OnecVerifiedBody]>([
+  it.each<[string, VerifiedBody]>([
     ['признак', body({ purpose: 'realization' })],
     ['получатель', body({ recipient: { ...base.recipient, inn: '7701000002' } })],
     ['договор', body({ contract: { onecId: 'c1', counterpartyOnecId: null, number: '1', date: null, name: 'Д' } })],
@@ -239,7 +241,7 @@ describe('отпечаток и хеш снимка', () => {
     expect(snapshotHash(changed)).not.toBe(snapshotHash(base));
   });
 
-  it.each<[string, OnecVerifiedBody]>([
+  it.each<[string, VerifiedBody]>([
     ['название поставщика', body({ supplier: { ...base.supplier!, name: 'ООО «Поставщик» (новое)' } })],
     ['название объекта', body({ site: { ...base.site, name: 'ЖК ИНДЖОЙ, корп. 2' } })],
     ['название получателя', body({ recipient: { ...base.recipient, name: 'Подрядчик' } })],
@@ -252,8 +254,8 @@ describe('отпечаток и хеш снимка', () => {
 
   it('снимок ② до номера машины (поля нет): хеш прежний, а отпечаток живого тела другой — ② устаревает', () => {
     const { vehiclePlate: _plate, ...rest } = body({ vehiclePlate: null });
-    const old = rest as OnecVerifiedBody;
-    expect(snapshotHash(old)).toBe(snapshotHash({ ...old, vehiclePlate: undefined } as unknown as OnecVerifiedBody));
+    const old = rest as VerifiedBody;
+    expect(snapshotHash(old)).toBe(snapshotHash({ ...old, vehiclePlate: undefined } as unknown as VerifiedBody));
     expect(verificationFingerprint(body({ vehiclePlate: null }))).not.toBe(verificationFingerprint(old));
   });
 
@@ -354,7 +356,7 @@ describe('② без получателя', () => {
     verificationSnapshotExcluded: false,
   };
   const none = { kind: 'none' as const, inn: null, kpp: null, name: null, molId: null };
-  const codes = (documents: OnecUpdDocument[]) => {
+  const codes = (documents: VerifiedDocument[]) => {
     const result: VerifiedBodyResult = {
       body: body({ documents }),
       upds: documents.map((d) => ({

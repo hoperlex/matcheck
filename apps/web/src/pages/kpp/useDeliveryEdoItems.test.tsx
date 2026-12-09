@@ -5,7 +5,9 @@
  * Обещания: медленная или сбойная УПД не мешает соседней; новая привязка
  * дочитывается сама, остальные не перечитываются; при «Повторить» уже
  * показанные строки не пропадают; пока УПД распознаётся или категории строк определяются
- * (`categorization.state === 'pending'`) — опрос раз в 4 с, иначе его нет.
+ * (`categorization.state === 'pending'`) — опрос раз в 4 с, иначе его нет. Признак «Материалы
+ * подрядчика» (`categorizationHidden`): категории скрыты сервером — ответ принимается, опрос
+ * останавливается, после смены признака (`invalidateEdoItems`) столбец возвращается.
  */
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -16,7 +18,12 @@ import type { LinkedEdoDocument } from './LinkedEdoChips';
 const get = vi.fn();
 vi.mock('../../services/api', () => ({ api: { get } }));
 
-const { PROCESSING_POLL_MS, useDeliveryEdoItems } = await import('./useDeliveryEdoItems');
+const {
+  PROCESSING_POLL_MS,
+  invalidateEdoItems,
+  shouldRejectEdoCategorizationLoss,
+  useDeliveryEdoItems,
+} = await import('./useDeliveryEdoItems');
 
 const match = (id: string): LinkedEdoDocument => ({
   id,
@@ -274,6 +281,97 @@ describe('useDeliveryEdoItems — опрос', () => {
     expect(get).toHaveBeenCalledTimes(4);
   });
 
+  it('признак сменили на «Материалы подрядчика»: pending → скрыто сервером — данные заменены, опроса больше нет', async () => {
+    serverAnswers(
+      { categorization: categorization('pending') },
+      { categorization: null, categorizationHidden: 'excluded_purpose' },
+    );
+    const { result } = setup([match('a')]);
+    await advance(0);
+    expect(result.current.get('a')?.data?.categorization?.state).toBe('pending');
+
+    await advance(PROCESSING_POLL_MS);
+    await flush();
+    expect(get).toHaveBeenCalledTimes(2);
+    // Ответ принят (а не отвергнут как разовый сбой): столбца нет, состояние скрыто по признаку.
+    expect(result.current.get('a')?.status).toBe('done');
+    expect(result.current.get('a')?.data?.categorization).toBeNull();
+    expect(result.current.get('a')?.data?.categorizationHidden).toBe('excluded_purpose');
+    // Опрос остановился сам: «определяются» больше нет, S3 не читается вхолостую.
+    await advance(PROCESSING_POLL_MS * 10);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('скрыто по признаку → признак вернули: перечитывание после смены признака возвращает столбец и опрос', async () => {
+    serverAnswers(
+      { categorization: null, categorizationHidden: 'excluded_purpose' },
+      { categorization: categorization('pending'), categorizationHidden: null },
+      { categorization: categorization('done'), categorizationHidden: null },
+    );
+    const client = new QueryClient();
+    const { result } = setup([match('a')], client);
+    await advance(0);
+    await flush();
+    expect(result.current.get('a')?.data?.categorizationHidden).toBe('excluded_purpose');
+    // Скрытый документ не опрашивается.
+    await advance(PROCESSING_POLL_MS * 3);
+    expect(get).toHaveBeenCalledTimes(1);
+
+    // Менеджер сменил признак в карточке — строки перечитаны, столбец вернулся.
+    await act(async () => {
+      await invalidateEdoItems(client, 'd1');
+    });
+    await flush();
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(result.current.get('a')?.data?.categorization?.state).toBe('pending');
+    expect(result.current.get('a')?.data?.categorizationHidden).toBeNull();
+    // Дальше — обычный опрос до done.
+    await advance(PROCESSING_POLL_MS);
+    await flush();
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(result.current.get('a')?.data?.categorization?.state).toBe('done');
+  });
+
+  it('разовый сбой (categorization: null без categorizationHidden, в том числе явный null) по-прежнему отвергается', async () => {
+    serverAnswers(
+      { categorization: categorization('pending') },
+      { categorization: null, categorizationHidden: null },
+      { categorization: categorization('done') },
+    );
+    const { result } = setup([match('a')]);
+    await advance(0);
+    await advance(PROCESSING_POLL_MS);
+    await flush();
+    expect(result.current.get('a')?.data?.categorization?.state).toBe('pending');
+    expect(result.current.get('a')?.data?.categorizationHidden ?? null).toBeNull();
+    await advance(PROCESSING_POLL_MS);
+    await flush();
+    expect(result.current.get('a')?.data?.categorization?.state).toBe('done');
+  });
+
+  it('invalidateEdoItems перечитывает все УПД этой приёмки и не трогает другую', async () => {
+    get.mockImplementation((url: string) => Promise.resolve(response(url.split('/')[4]!)));
+    const client = new QueryClient();
+    const { result } = setup([match('a'), match('b')], client);
+    await advance(0);
+    await flush();
+    expect(get).toHaveBeenCalledTimes(2);
+    client.setQueryData(['delivery-edo-items', 'other', 'x'], response('x'));
+
+    await act(async () => {
+      await invalidateEdoItems(client, 'd1');
+    });
+    await flush();
+    expect(get.mock.calls.map(([url]) => url).sort()).toEqual([
+      path('a'),
+      path('a'),
+      path('b'),
+      path('b'),
+    ]);
+    expect(client.getQueryState(['delivery-edo-items', 'other', 'x'])?.isInvalidated).toBe(false);
+    expect(result.current.size).toBe(2);
+  });
+
   it('первое же чтение с categorization: null — старый документ, как есть', async () => {
     serverAnswers({ categorization: null });
     const { result } = setup([match('a')]);
@@ -369,11 +467,60 @@ describe('useDeliveryEdoItems — повторное открытие карто
     await waitFor(() => expect(result.current.get('a')?.data?.items).toHaveLength(1));
   });
 
+  it('скрытый по признаку документ перечитывается при открытии: признак мог смениться, пока карточка была закрыта', async () => {
+    get.mockImplementation(() =>
+      Promise.resolve(
+        response('a', { categorization: categorization('done'), categorizationHidden: null }),
+      ),
+    );
+    const { result } = setup(
+      [match('a')],
+      cached({ categorization: null, categorizationHidden: 'excluded_purpose' }),
+    );
+    expect(result.current.get('a')?.data?.categorizationHidden).toBe('excluded_purpose');
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(result.current.get('a')?.data?.categorization?.state).toBe('done'));
+  });
+
   it('старый документ (categorization: null) из кэша не перечитывается — это поход в хранилище', async () => {
     get.mockImplementation(() => Promise.resolve(response('a')));
     const { result } = setup([match('a')], cached({ categorization: null }));
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(get).not.toHaveBeenCalled();
     expect(result.current.get('a')?.status).toBe('done');
+  });
+});
+
+describe('shouldRejectEdoCategorizationLoss', () => {
+  const known = response('a', { categorization: categorization('done') }) as never;
+  it.each([
+    ['было, стало null без пояснения — сбой', { categorization: null }, true],
+    [
+      'было, стало null и categorizationHidden: null — сбой',
+      { categorization: null, categorizationHidden: null },
+      true,
+    ],
+    [
+      'было, стало null со скрытием по признаку — решение сервера',
+      { categorization: null, categorizationHidden: 'excluded_purpose' },
+      false,
+    ],
+    ['было и осталось', { categorization: categorization('pending') }, false],
+  ])('%s', (_name, over, expected) => {
+    expect(shouldRejectEdoCategorizationLoss(known, response('a', over) as never)).toBe(expected);
+  });
+  it('раньше ничего не было — отвергать нечего', () => {
+    expect(
+      shouldRejectEdoCategorizationLoss(
+        undefined,
+        response('a', { categorization: null }) as never,
+      ),
+    ).toBe(false);
+    expect(
+      shouldRejectEdoCategorizationLoss(
+        response('a') as never,
+        response('a', { categorization: null }) as never,
+      ),
+    ).toBe(false);
   });
 });

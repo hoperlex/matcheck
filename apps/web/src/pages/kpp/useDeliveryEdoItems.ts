@@ -1,4 +1,4 @@
-import { useQueries, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from '../../services/api';
 import type { LinkedEdoDocument } from './LinkedEdoChips';
 
@@ -90,6 +90,13 @@ export type EdoItemsResponse = {
   items: EdoItem[];
   /** Нет поля (старый сервер) и `null` — одно и то же: столбца «Категория» нет. */
   categorization?: EdoCategorization | null;
+  /**
+   * Почему сервер скрыл `categorization`: `excluded_purpose` — у УПД в этой приёмке признак
+   * «Материалы подрядчика» (② и 1С категорий не несут). Это решение сервера, а не сбой: открытая
+   * карточка принимает `categorization: null` при уже известном состоянии категорий только с ним.
+   * Нет поля (старый сервер) и `null` — не скрыто.
+   */
+  categorizationHidden?: 'excluded_purpose' | null;
 };
 
 /**
@@ -123,6 +130,33 @@ export function shouldPollEdoItems(data: EdoItemsResponse | undefined): boolean 
 export const edoItemsQueryKey = (deliveryId: string | null, matchId: string) =>
   ['delivery-edo-items', deliveryId, matchId] as const;
 
+/** Все запросы строк УПД приёмки — для сброса после смены признака (см. `invalidateEdoItems`). */
+export const edoItemsDeliveryKey = (deliveryId: string | null) =>
+  ['delivery-edo-items', deliveryId] as const;
+
+/**
+ * Перечитать строки всех УПД приёмки. Нужно после смены признака приёмки или документа: от него
+ * зависит, показывает ли сервер категории (УПД «Материалы подрядчика» — нет), а `staleTime:
+ * Infinity` и обновление по SSE этого не заметят: столбец «Категория» остался бы (или не вернулся)
+ * до перезагрузки, а опрос «определяются» шёл бы вхолостую.
+ */
+export function invalidateEdoItems(client: QueryClient, deliveryId: string | null): Promise<void> {
+  return client.invalidateQueries({ queryKey: edoItemsDeliveryKey(deliveryId) });
+}
+
+/**
+ * Ответ «категорий нет» после ответа «категории есть» — разовый сбой чтения состояния категорий
+ * на сервере (документ вне охвата не бывает «возвращён» в охват и обратно), и прежние данные
+ * остаются. Исключение — решение сервера: `categorizationHidden` задан (признак «Материалы
+ * подрядчика» у УПД в этой приёмке), тогда ответ принимается, а опрос останавливается сам.
+ */
+export function shouldRejectEdoCategorizationLoss(
+  prev: EdoItemsResponse | undefined,
+  next: EdoItemsResponse,
+): boolean {
+  return !!prev?.categorization && !next.categorization && !next.categorizationHidden;
+}
+
 /**
  * Строки УПД из ЭДО по всем привязкам приёмки — запрос на каждую привязку.
  *
@@ -147,6 +181,10 @@ export const edoItemsQueryKey = (deliveryId: string | null, matchId: string) =>
  * «возвращён» в охват и обратно. Иначе столбец «Категория» и опрос пропали бы
  * из открытой карточки насовсем (`null` читается как «старый документ»).
  *
+ * Исключение — `categorizationHidden`: сервер сам скрыл категории (признак «Материалы
+ * подрядчика»), ответ принимается, столбец и опрос пропадают; обратно — после перечитывания
+ * (`invalidateEdoItems` при смене признака в карточке, событие приёмки у «незавершённых»).
+ *
  * Открытая заново карточка (`refetchOnMount: 'always'`) перечитывает документ с
  * автокатегоризацией: справочник категорий могли переименовать, пока она была
  * закрыта; без неё «Категория» показывала бы старое название до перезагрузки.
@@ -167,7 +205,7 @@ export function useDeliveryEdoItems(
         if (prev?.state === 'ready' && next.state === 'storage_failed') {
           throw new Error('Хранилище не отдало файл УПД при перечитывании строк');
         }
-        if (prev?.categorization && !next.categorization) {
+        if (shouldRejectEdoCategorizationLoss(prev, next)) {
           throw new Error('Сервер не отдал состояние категорий при перечитывании строк');
         }
         return next;
@@ -177,10 +215,13 @@ export function useDeliveryEdoItems(
       retry: false,
       refetchOnWindowFocus: false,
       // Документ с автокатегоризацией перечитывается при каждом открытии карточки (имена
-      // категорий — из текущего справочника); остальные — как обычно, то есть только
+      // категорий — из текущего справочника); так же скрытый по признаку (признак мог смениться,
+      // пока карточка была закрыта); остальные — как обычно, то есть только
       // если запрос сброшен (`true` при `staleTime: Infinity`).
       refetchOnMount: (query: { state: { data?: EdoItemsResponse } }) =>
-        query.state.data?.categorization ? ('always' as const) : true,
+        query.state.data?.categorization || query.state.data?.categorizationHidden
+          ? ('always' as const)
+          : true,
       // УПД, загруженная вручную, распознаётся в фоне (обычно до минуты): пока
       // так — переспрашиваем, строки встанут сами. То же — пока категории строк
       // определяются: ключ запроса SSE не сбрасывает, а `staleTime: Infinity`

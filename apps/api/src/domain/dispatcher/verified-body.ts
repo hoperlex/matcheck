@@ -76,8 +76,11 @@ export const VERIFIED_BODY_VERSION = 3 as const;
 export type DocumentCategorization = { state: PortalCategorizationState; revision: number };
 
 /**
- * Строка тела с категориями — ВНУТРЕННИЙ вид: контракт 1С (`OnecLine`) до этапа Э4 не меняется.
- * Поля есть у строк документа «в работе»; названия берутся из справочника на момент ②.
+ * Строка ХРАНИМОГО тела (снимок ②) — ВНУТРЕННИЙ вид, не ответ 1С: поля категорий есть только у строк
+ * документа «в работе», у старых снимков их нет вовсе. Ответ 1С (`OnecLineV3`) требует эти поля
+ * всегда — их подставляет `withCategoryDefaults` (domain/onec/v3.ts) только при выдаче, в снимок
+ * значения по умолчанию не пишутся: иначе повторная ② старой приёмки дала бы другой хеш. Названия
+ * берутся из справочника на момент ②.
  */
 export type VerifiedLine = OnecLine & {
   category?: BodyCategoryRef | null;
@@ -85,14 +88,15 @@ export type VerifiedLine = OnecLine & {
   categoryStatus?: BodyLineStatus;
 };
 
-export type VerifiedDocument = Omit<OnecUpdDocument, 'lines'> & {
+export type VerifiedDocument = Omit<OnecUpdDocument, 'lines' | 'categorization'> & {
   categorization?: DocumentCategorization;
   lines: VerifiedLine[];
 };
 
 /**
- * Тело, которое строит диспетчер и хранит снимок ②: `OnecVerifiedBody` плюс категории. В 1С
- * уходит без них (`withoutCategories`, domain/onec/v3.ts) — до этапа Э4.
+ * Тело, которое строит диспетчер и хранит снимок ②. От `OnecVerifiedBody` (ответ 1С) отличается
+ * только документами: категории необязательны (`VerifiedDocument` / `VerifiedLine`). В ответ 1С
+ * оно превращается в `withCategoryDefaults` (domain/onec/v3.ts).
  */
 export type VerifiedBody = Omit<OnecVerifiedBody, 'documents'> & { documents: VerifiedDocument[] };
 

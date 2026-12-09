@@ -17,7 +17,13 @@
  *     (onecVisibilityV3): без ② и без ack — `not_verified`.
  */
 import { sql } from 'drizzle-orm';
-import type { OnecDeliveryV3, OnecExportState, OnecQueueItem, OnecVerifiedBody } from '@matcheck/contracts';
+import type {
+  OnecDeliveryV3,
+  OnecExportState,
+  OnecLineV3,
+  OnecQueueItem,
+  OnecVerifiedBody,
+} from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
 import { isoUtc, readInSnapshot, uuidList, type Executor } from './export-loader.js';
 import { edoXmlPath } from './export-payload.js';
@@ -28,6 +34,7 @@ import {
   forOnec,
   onecBody,
   type VerifiedBody,
+  type VerifiedLine,
 } from '../dispatcher/verified-body.js';
 import { verificationStaleness } from '../dispatcher/stages.js';
 
@@ -208,22 +215,45 @@ function exportStateV3(row: ExportRow | undefined, currentHash: string | null): 
 }
 
 /**
- * Тело без категорий строк: до этапа Э4 (поля категорий в ответе 1С) 1С их не видит. Снимок ② и
- * предпросмотр по базе несут `categorization` документа и `category` / `subcategory` /
- * `categoryStatus` строк — здесь они убираются явно, а не полагаются на схему ответа (zod её
- * молча обрезает). Хеш, который 1С подтверждает, категории уже включает — для 1С это непрозрачная
- * строка. Остальное тело не меняется.
+ * Тело для ответа 1С: категории строк и `categorization` документа всегда есть (контракт
+ * `OnecLineV3` / `OnecUpdDocument`, черновик — согласуется с 1С).
+ *  - документ без `categorization` (получен до включения автокатегоризации или вне охвата — старый
+ *    снимок, предпросмотр по базе): `categorization: null`, у каждой строки `category: null`,
+ *    `subcategory: null`, `categoryStatus: 'not_categorized'` — даже если у строки вдруг есть
+ *    поля категорий;
+ *  - документ с `categorization`: строки как хранятся; у строки без полей категорий (в построителе
+ *    такого не бывает: он заполняет все строки документа «в работе» — защита от неполного
+ *    снимка) — `pending` без категорий.
+ * Значения по умолчанию подставляются ТОЛЬКО при выдаче и в снимок не пишутся: иначе повторная ②
+ * старой приёмки дала бы другой хеш. Хеш, который 1С подтверждает (`contentHash`), считается от
+ * сохранённого снимка — эта функция его не меняет. `invoice` и всё остальное тело — как есть.
  */
-export function withoutCategories(body: VerifiedBody): OnecVerifiedBody {
+export function withCategoryDefaults(body: VerifiedBody): OnecVerifiedBody {
   return {
     ...body,
-    documents: body.documents.map(({ categorization: _categorization, ...doc }) => ({
+    documents: body.documents.map(({ categorization, lines, ...doc }) => ({
       ...doc,
-      lines: doc.lines.map(
-        ({ category: _category, subcategory: _subcategory, categoryStatus: _status, ...line }) =>
-          line,
-      ),
+      categorization: categorization
+        ? { state: categorization.state, revision: categorization.revision }
+        : null,
+      lines: lines.map((line) => withLineCategory(line, Boolean(categorization))),
     })),
+  };
+}
+
+function withLineCategory(line: VerifiedLine, inScope: boolean): OnecLineV3 {
+  const { category, subcategory, categoryStatus, ...rest } = line;
+  if (!inScope) {
+    return { ...rest, category: null, subcategory: null, categoryStatus: 'not_categorized' };
+  }
+  if (categoryStatus === undefined) {
+    return { ...rest, category: null, subcategory: null, categoryStatus: 'pending' };
+  }
+  return {
+    ...rest,
+    category: category ? { code: category.code, name: category.name } : null,
+    subcategory: subcategory ? { code: subcategory.code, name: subcategory.name } : null,
+    categoryStatus,
   };
 }
 
@@ -328,8 +358,9 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
       const preview = previews.get(id)?.body;
       const raw = h.snapshot ?? (preview ? onecBody(preview) : undefined);
       if (!raw) continue;
-      // Категории строк до Э4 в 1С не уходят — ни из снимка, ни из предпросмотра.
-      const body = withoutCategories(forOnec(raw));
+      // Поля категорий в ответе есть всегда (по умолчанию — `not_categorized`); и для снимка, и
+      // для предпросмотра. Хеш считался от снимка — выдача его не трогает.
+      const body = withCategoryDefaults(forOnec(raw));
       const contentHash = h.snapshot ? h.snapshot_hash : null;
       items.push({
         ...withPaths(body, id),

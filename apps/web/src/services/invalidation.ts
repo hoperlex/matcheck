@@ -65,8 +65,8 @@ const EDO_UNFINISHED_FILTER = 'edo-items-unfinished';
 
 /**
  * Нужно ли перечитать строки УПД после события приёмки. Только у документа с
- * автокатегоризацией (`categorization` не null): у старого документа её нет и не будет,
- * а чтение — поход в хранилище без пользы. Дальше по источнику:
+ * автокатегоризацией (`categorization` не null) или скрытого по признаку (`categorizationHidden`):
+ * у старого документа её нет и не будет, а чтение — поход в хранилище без пользы. Дальше по источнику:
  *  - `import` (УПД, загруженная вручную, и карточка Диадока): строки читаются из БД, а
  *    фоновый обход раз в минуту заново ставит в очередь ручную УПД, чьи строки поправили, —
  *    даже после `done`. Кэшированное состояние устарело, не глядя на него: перечитываем;
@@ -81,10 +81,14 @@ export function isEdoItemsUnfinished(query: { state: { data?: unknown } }): bool
     | {
         source?: string;
         categorization?: { state?: string } | null;
+        categorizationHidden?: string | null;
         items?: { categoryStatus?: string }[];
       }
     | undefined;
   const categorization = data?.categorization;
+  // Скрыт сервером по признаку «Материалы подрядчика»: признак мог смениться (другим человеком) —
+  // перечитываем, чтобы столбец вернулся. Таких УПД единицы, а событие назвало эту приёмку.
+  if (!categorization && data?.categorizationHidden) return true;
   if (!categorization) return false;
   if (data?.source === 'import') return true;
   if (data?.source === 'export' && categorization.state === 'skipped') return false;
