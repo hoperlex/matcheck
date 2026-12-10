@@ -4,11 +4,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RD_OR_MODEL_MAX_CHARS } from '@matcheck/contracts';
 import type { AppSettings, ExternalService, UpdParseMode } from '@matcheck/contracts';
 import { SortingSettingsCard } from './SortingSettingsCard';
+import { AutoUpdStatsCard } from './AutoUpdStatsCard';
 import { api } from '../../services/api';
 import { getSetting, setSetting } from '../../lib/db';
 import { runSync } from '../../services/sync';
 import { usePwaInstall } from '../../lib/usePwaInstall';
 import { usePermissions } from '../../shared/hooks/usePermissions';
+import { useAuthStore } from '../../stores/auth';
 
 type RetentionMode = 'all' | 'from_date' | 'none';
 
@@ -20,6 +22,9 @@ export default function SettingsPage() {
   // именно edit: иначе он выглядел бы рабочим и отвечал 403.
   const { can } = usePermissions();
   const canEditSettings = can('admin.settings', 'edit');
+  // Сводка тестового запуска автокатегоризации УПД — только admin (маршрут закрыт остальным,
+  // галочкой «Настройки» не выдаётся).
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const { canInstall, promptInstall } = usePwaInstall();
 
   useEffect(() => {
@@ -177,6 +182,8 @@ export default function SettingsPage() {
         loading={appSettingsQ.isLoading}
         canEdit={canEditSettings}
       />
+
+      {isAdmin && <AutoUpdStatsCard />}
 
       <Card title="Хранение данных на устройстве" size="small">
         <Form layout="vertical">

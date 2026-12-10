@@ -166,6 +166,12 @@ const SORTING_ADMIN_ONLY =
  */
 const UPD_CATEGORIZATION_RETRY_ADMIN_ONLY =
   'Повтор автокатегоризации УПД после сбоя — только admin (authorize в маршруте), страницы в матрице нет и выдать галочкой нельзя.';
+/**
+ * Сводка тестового запуска автокатегоризации УПД (блок в «Настройках»): только admin —
+ * authorize('admin') в маршруте, как «Повторить». Галочкой «Настройки» не открывается.
+ */
+const UPD_CATEGORIZATION_STATS_ADMIN_ONLY =
+  'Сводка автокатегоризации УПД (тестовый запуск) — только admin (authorize в маршруте), выдать галочкой нельзя.';
 /** Открывается любой из перечисленных галочек. */
 const openedBy = (...openedByCells: { page: PageId; action: PageAction }[]): MatrixOnlyPolicy => ({
   mode: 'cells',
@@ -1113,6 +1119,10 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
     },
   ],
   ['PUT /api/v1/admin/settings', st('admin.settings', 'edit')],
+  [
+    'GET /api/v1/admin/upd-categorization/stats',
+    always(UPD_CATEGORIZATION_STATS_ADMIN_ONLY, { matrixOnly: NO }),
+  ],
   // ─────────────────────────── Машинный канал 1С ──────────────────────────
   // req.user здесь не заполняется никогда (plugins/auth.ts, ветка integration):
   // доступ — machine-токен сервисной учётки и её scope (app.requireScope), а не

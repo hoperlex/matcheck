@@ -20,11 +20,16 @@
  * тоже через подтверждение (② приёмок с новыми УПД, поставленные за паузу, придётся поставить
  * заново); повторное включение при уже запомненной дате — без подтверждения; подсказка зависит
  * от даты и при выключенной функции предупреждает о ②; без права правки переключатель недоступен.
+ *
+ * «Автокатегоризация УПД — тестовый запуск» (сводка): только у admin; у manager блока и запроса
+ * сводки нет (маршрут ему закрыт).
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
+import { useAuthStore } from '../../stores/auth';
 
 // Страница целиком и несколько правок полей подряд: под нагрузкой машины 5 с по умолчанию мало.
 vi.setConfig({ testTimeout: 30_000 });
@@ -81,7 +86,9 @@ function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <SettingsPage />
+      <MemoryRouter>
+        <SettingsPage />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -97,6 +104,7 @@ async function ready() {
 }
 
 beforeEach(() => {
+  useAuthStore.setState({ user: null });
   h.canEdit = true;
   h.get.mockReset().mockResolvedValue(SETTINGS);
   h.put.mockReset().mockResolvedValue(SETTINGS);
@@ -609,5 +617,43 @@ describe('Автокатегоризация УПД приёмок', () => {
     expect(screen.queryByText(CONFIRM_TITLE)).toBeNull();
     expect(screen.queryByText(DISABLE_TITLE)).toBeNull();
     expect(h.put).not.toHaveBeenCalled();
+  });
+});
+
+describe('Автокатегоризация УПД — тестовый запуск', () => {
+  const STATS_TITLE = 'Автокатегоризация УПД — тестовый запуск';
+  const statsCalls = () =>
+    h.get.mock.calls.filter(([url]) => String(url).startsWith('/admin/upd-categorization/stats'));
+
+  it('manager: блока сводки нет, сводку не запрашивает', async () => {
+    useAuthStore.setState({ user: { role: 'manager' } as never });
+    await ready();
+    expect(screen.queryByText(STATS_TITLE)).toBeNull();
+    expect(statsCalls()).toHaveLength(0);
+  });
+
+  it('admin: блок сводки есть и запрашивает сводку', async () => {
+    useAuthStore.setState({ user: { role: 'admin' } as never });
+    h.get.mockImplementation(async (url: string) =>
+      url.startsWith('/admin/upd-categorization/stats')
+        ? {
+            enabled: false,
+            since: null,
+            documents: { notEnrolled: 0, pending: 0, running: 0, done: 0, failed: 0, skipped: 0 },
+            lines: { classified: 0, lowConfidence: 0, unclassified: 0, service: 0, failed: 0 },
+            calls: 0,
+            inputTokens: 0,
+            costUsd: 0,
+            lastFinishedAt: null,
+            filter: 'all',
+            total: 0,
+            recent: [],
+          }
+        : SETTINGS,
+    );
+    await ready();
+    expect(await screen.findByText(STATS_TITLE)).toBeTruthy();
+    expect(await screen.findByText('Очередь пуста')).toBeTruthy();
+    expect(statsCalls()).toEqual([['/admin/upd-categorization/stats?filter=all']]);
   });
 });

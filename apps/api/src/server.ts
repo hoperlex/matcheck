@@ -59,6 +59,7 @@ import { mailReviewRoutes } from './routes/mail-review.js';
 import { userAdminRoutes } from './routes/admin/users.js';
 import { passwordResetAdminRoutes } from './routes/admin/password-resets.js';
 import { appSettingsRoutes } from './routes/admin/settings.js';
+import { updCategorizationStatsRoutes } from './routes/admin/upd-categorization-stats.js';
 import { rolePermissionRoutes } from './routes/admin/role-permissions.js';
 import { promptRoutes } from './routes/admin/prompts.js';
 import { shareRoutes } from './routes/share.js';
@@ -170,6 +171,7 @@ export async function buildServer() {
   await app.register(identityRequestRoutes);
   await app.register(passwordResetAdminRoutes);
   await app.register(appSettingsRoutes);
+  await app.register(updCategorizationStatsRoutes);
   await app.register(rolePermissionRoutes);
   await app.register(promptRoutes);
   await app.register(shareRoutes);

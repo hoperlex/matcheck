@@ -44,3 +44,4 @@ export * from './sorting.js';
 export * from './sorting-classification.js';
 export * from './sso.js';
 export * from './upd-expenses.js';
+export * from './upd-categorization-stats.js';
