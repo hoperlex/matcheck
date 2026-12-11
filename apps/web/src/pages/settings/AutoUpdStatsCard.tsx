@@ -193,7 +193,7 @@ export function AutoUpdStatsCard() {
           <Typography.Text type="secondary">
             {s.enabled ? <Tag color="green">включена</Tag> : <Tag>выключена</Tag>}
             {s.since
-              ? `Новые УПД — полученные или загруженные с ${formatDateTimeRu(s.since)}.`
+              ? `УПД, привязанные к приёмкам с ${formatDateTimeRu(s.since)}.`
               : 'Функцию ещё не включали.'}
             {s.lastFinishedAt
               ? ` Последний документ закрыт ${formatDateTimeRu(s.lastFinishedAt)}.`

@@ -216,7 +216,10 @@ suite('категории строк УПД в ② «Проверено» (ре�
     return id;
   }
 
-  /** Строка реестра ЭДО с XML в «хранилище»; привязана к приёмке. */
+  /**
+   * Строка реестра ЭДО с XML в «хранилище»; привязана к приёмке тем же моментом `receivedAt`:
+   * «новый» — по времени привязки (хотфикс 11.12.2026), `NEW_AT` — новая, `OLD_AT` — старая.
+   */
   async function edoDoc(deliveryId: string, receivedAt = NEW_AT, xml = EDO_XML) {
     const id = randomUUID();
     const key = `edo-export/dcat/${id}.xml`;
@@ -228,12 +231,12 @@ suite('категории строк УПД в ② «Проверено» (ре�
         VALUES (${id}, ${accountId}, ${`m-${id}`}, ${`e-${id}`}, 'UniversalTransferDocument',
                 ${`К-${RUN}`}, '2095-06-02', '7701677700', 'ООО «Поставщик»', 'stored', ${key},
                 ${id.replace(/-/g, '').padEnd(64, '0')}, ${buf.length}, ${receivedAt})`;
-    await sql`INSERT INTO delivery_edo_matches (delivery_id, export_document_id, linked_by_user_id)
-                VALUES (${deliveryId}, ${id}, ${userId})`;
+    await sql`INSERT INTO delivery_edo_matches (delivery_id, export_document_id, linked_by_user_id, linked_at)
+                VALUES (${deliveryId}, ${id}, ${userId}, ${receivedAt}::timestamptz)`;
     return { id, docKey: `edo:${id}` };
   }
 
-  /** УПД, загруженная вручную вместо ЭДО (0165), с позициями; привязана к приёмке. */
+  /** УПД, загруженная вручную вместо ЭДО (0165), с позициями; привязана к приёмке моментом `createdAt`. */
   async function srcDoc(
     deliveryId: string,
     o: {
@@ -255,8 +258,8 @@ suite('категории строк УПД в ② «Проверено» (ре�
       lineNo += 1;
       await addItem(id, it, lineNo);
     }
-    await sql`INSERT INTO delivery_edo_matches (id, delivery_id, source_document_id, linked_by_user_id)
-                VALUES (${matchId}, ${deliveryId}, ${id}, ${userId})`;
+    await sql`INSERT INTO delivery_edo_matches (id, delivery_id, source_document_id, linked_by_user_id, linked_at)
+                VALUES (${matchId}, ${deliveryId}, ${id}, ${userId}, ${o.createdAt ?? NEW_AT}::timestamptz)`;
     return { id, matchId, docKey: `src:${id}` };
   }
 
@@ -1508,7 +1511,7 @@ suite('категории строк УПД в ② «Проверено» (ре�
       const { snapshot_hash: hash } = await stored(id);
       const fingerprint = (await dispatcherState(db, id))!.fingerprint;
 
-      // Функцию включили позже, чем получены оба документа.
+      // Функцию включили позже, чем привязаны оба документа.
       await setFeature(true);
       expect(await stale(id)).toBe(false);
       const state = await dispatcherState(db, id);
@@ -1587,7 +1590,7 @@ suite('категории строк УПД в ② «Проверено» (ре�
       return { id, edo, src };
     }
 
-    /** Приёмка со старыми УПД (получены до включения): категоризации нет, ② стоит. */
+    /** Приёмка со старыми УПД (привязаны до включения): категоризации нет, ② стоит. */
     async function oldDelivery() {
       await setFeature(true);
       const id = await delivery();
@@ -1695,7 +1698,7 @@ suite('категории строк УПД в ② «Проверено» (ре�
       expect(after.contentHash).toBe(before.contentHash);
     });
 
-    it('старая приёмка (УПД получены до включения): `categorization: null`, строки `not_categorized`; снимок БД без полей', async () => {
+    it('старая приёмка (УПД привязаны до включения): `categorization: null`, строки `not_categorized`; снимок БД без полей', async () => {
       const id = await oldDelivery();
       const snapshot = JSON.stringify((await stored(id)).snapshot);
       // В снимок значения по умолчанию не пишутся: повторная ② дала бы другой хеш.

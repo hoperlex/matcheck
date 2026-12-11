@@ -66,7 +66,7 @@ suite('сводка автокатегоризации УПД (реальный 
     low: '', // ЭДО, строки: низкая уверенность + уверенно
     failed: '', // ЭДО, сбой без строк
     notEnrolled: '', // ЭДО, новый, привязан, строки очереди нет
-    old: '', // ЭДО, получен до since, привязан, строки очереди нет
+    old: '', // ЭДО, привязан до since, строки очереди нет
     manual: '', // ручная УПД, в очереди pending
   };
 
@@ -89,9 +89,16 @@ suite('сводка автокатегоризации УПД (реальный 
     return id;
   }
 
+  /**
+   * Привязка тем же моментом, что получение (ЭДО) или загрузка (ручная УПД) документа: «новый» —
+   * по времени привязки (хотфикс 11.12.2026), `NEW_AT` — новая привязка, `OLD_AT` — старая.
+   */
   async function link(doc: { export?: string; source?: string }, deliveryId = deliveryA) {
-    await sql`INSERT INTO delivery_edo_matches (id, delivery_id, export_document_id, source_document_id, linked_by_user_id)
-                VALUES (${randomUUID()}, ${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null}, ${userId})`;
+    await sql`INSERT INTO delivery_edo_matches (id, delivery_id, export_document_id, source_document_id, linked_by_user_id, linked_at)
+                VALUES (${randomUUID()}, ${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null}, ${userId},
+                        coalesce((SELECT received_at FROM edo_export_documents WHERE id = ${doc.export ?? null}::uuid),
+                                 (SELECT created_at FROM source_documents WHERE id = ${doc.source ?? null}::uuid),
+                                 now()))`;
   }
 
   async function queueRow(
@@ -255,7 +262,7 @@ suite('сводка автокатегоризации УПД (реальный 
     expect(body.documents.done - before.documents.done).toBe(2);
     expect(body.documents.failed - before.documents.failed).toBe(1);
     expect(body.documents.pending - before.documents.pending).toBe(1);
-    // Новый привязанный без строки очереди — да; полученный до since — нет.
+    // Привязанный после since без строки очереди — да; привязанный до since — нет.
     expect(body.documents.notEnrolled - before.documents.notEnrolled).toBe(1);
     // Строки.
     expect(body.lines.classified - before.lines.classified).toBe(3);

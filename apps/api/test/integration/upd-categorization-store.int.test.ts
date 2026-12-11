@@ -3,8 +3,9 @@
  * захват с арендой, запись итога под токеном, повторы, настройки — на настоящем PostgreSQL.
  *
  * Обещания, которые проверяются базой, а не чтением кода:
- *   - «в работе» — документ с привязкой к приёмке, полученный (ЭДО) или загруженный (ручная
- *     УПД, карточка) не раньше `since`; старый документ, привязанный после, в набор не входит;
+ *   - «в работе» — документ, у которого есть привязка к приёмке, сделанная не раньше `since`
+ *     (хотфикс 11.12.2026: новая — привязка, а не документ); когда документ получен или
+ *     загружен — не важно; только старые привязки документ в набор не вводят;
  *   - обход ставит каждый документ один раз, на пять приёмок — одна строка, лимит соблюдается;
  *   - два исполнителя одновременно не берут один документ; истёкшая аренда перехватывается;
  *   - запись результата с чужим или старым токеном отклоняется и ничего не пишет;
@@ -97,7 +98,10 @@ suite('автокатегоризация УПД: очередь и хранил
     return id;
   }
 
-  /** Привязка документа к приёмке; `linkedAt` — когда её сделали (по умолчанию — сейчас). */
+  /**
+   * Привязка документа к приёмке; `linkedAt` — когда её сделали. По умолчанию — после `since`
+   * (новая привязка): `since` в тестах в будущем, а `now()` был бы старой привязкой.
+   */
   async function link(
     doc: { export?: string; source?: string },
     opts: { deliveryId?: string; linkedAt?: string } = {},
@@ -106,7 +110,7 @@ suite('автокатегоризация УПД: очередь и хранил
     await sql`INSERT INTO delivery_edo_matches
                 (delivery_id, export_document_id, source_document_id, linked_at)
               VALUES (${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null},
-                      COALESCE(${opts.linkedAt ?? null}::timestamptz, now()))`;
+                      ${opts.linkedAt ?? AFTER_SINCE}::timestamptz)`;
     return deliveryId;
   }
 
@@ -293,34 +297,40 @@ suite('автокатегоризация УПД: очередь и хранил
   // ── правило «документ в работе» ───────────────────────────────────────────
 
   describe('categorizationScopeSql', () => {
-    it('документ ЭДО, полученный не раньше since и привязанный к приёмке, в наборе', async () => {
-      const exact = await edoDoc(SINCE);
+    it('документ ЭДО с привязкой не раньше since в наборе, когда бы он ни был получен', async () => {
+      const exact = await edoDoc(BEFORE_SINCE);
       const later = await edoDoc(AFTER_SINCE);
-      await link({ export: exact });
-      await link({ export: later });
-      expect(await scope()).toEqual([`edo:${exact}`, `edo:${later}`].sort());
-    });
-
-    it('документ ЭДО, полученный раньше since, не в наборе, даже если привязан после since', async () => {
-      const old = await edoDoc(BEFORE_SINCE);
-      await link({ export: old }, { linkedAt: AFTER_SINCE });
-      expect(await scope()).toEqual([]);
-    });
-
-    it('документ ЭДО без времени получения (null) не считается новым', async () => {
       const unknown = await edoDoc(null);
+      await link({ export: exact }, { linkedAt: SINCE });
+      await link({ export: later });
       await link({ export: unknown });
+      expect(await scope()).toEqual([`edo:${exact}`, `edo:${later}`, `edo:${unknown}`].sort());
+    });
+
+    it('документ ЭДО, привязанный раньше since, не в наборе, даже если получен после since', async () => {
+      const fresh = await edoDoc(AFTER_SINCE);
+      await link({ export: fresh }, { linkedAt: BEFORE_SINCE });
       expect(await scope()).toEqual([]);
     });
 
-    it('ручная УПД и карточка Диадока: новая по created_at, старая — нет', async () => {
-      const fresh = await srcDoc(AFTER_SINCE);
-      const edge = await srcDoc(SINCE, 'edo_diadoc');
-      const old = await srcDoc(BEFORE_SINCE);
-      await link({ source: fresh });
-      await link({ source: edge });
-      await link({ source: old }, { linkedAt: AFTER_SINCE });
-      expect(await scope()).toEqual([`src:${fresh}`, `src:${edge}`].sort());
+    it('ручная УПД и карточка Диадока: новая по привязке, а не по created_at', async () => {
+      const oldButLinked = await srcDoc(BEFORE_SINCE);
+      const edge = await srcDoc(BEFORE_SINCE, 'edo_diadoc');
+      const freshButOldLink = await srcDoc(AFTER_SINCE);
+      await link({ source: oldButLinked });
+      await link({ source: edge }, { linkedAt: SINCE });
+      await link({ source: freshButOldLink }, { linkedAt: BEFORE_SINCE });
+      expect(await scope()).toEqual([`src:${oldButLinked}`, `src:${edge}`].sort());
+    });
+
+    it('новая привязка вводит документ целиком, старые привязки той же УПД не мешают', async () => {
+      const mixed = await edoDoc(BEFORE_SINCE);
+      const onlyOld = await edoDoc(BEFORE_SINCE);
+      await link({ export: mixed }, { linkedAt: BEFORE_SINCE });
+      await link({ export: mixed });
+      await link({ export: onlyOld }, { linkedAt: BEFORE_SINCE });
+      await link({ export: onlyOld }, { linkedAt: BEFORE_SINCE });
+      expect(await scope()).toEqual([`edo:${mixed}`]);
     });
 
     it('новый документ без привязки к приёмке не в наборе', async () => {
@@ -398,11 +408,11 @@ suite('автокатегоризация УПД: очередь и хранил
       expect(await scope(SINCE, mine, undefined)).toEqual(mine.sort());
     });
 
-    it('запрошенный старый или непривязанный документ в результат не попадает', async () => {
-      const old = await edoDoc(BEFORE_SINCE);
+    it('запрошенный документ со старой привязкой или без привязки в результат не попадает', async () => {
+      const old = await edoDoc(AFTER_SINCE);
       const unlinked = await edoDoc(AFTER_SINCE);
-      const fresh = await edoDoc(AFTER_SINCE);
-      await link({ export: old });
+      const fresh = await edoDoc(BEFORE_SINCE);
+      await link({ export: old }, { linkedAt: BEFORE_SINCE });
       await link({ export: fresh });
       expect(await scope(SINCE, [], { exportIds: [old, unlinked, fresh] })).toEqual([
         `edo:${fresh}`,
@@ -464,10 +474,10 @@ suite('автокатегоризация УПД: очередь и хранил
       expect(n).toBe(1);
     });
 
-    it('непривязанные и старые документы не ставятся', async () => {
+    it('непривязанные и привязанные до since документы не ставятся', async () => {
       await edoDoc(AFTER_SINCE);
-      const old = await edoDoc(BEFORE_SINCE);
-      await link({ export: old });
+      const old = await edoDoc(AFTER_SINCE);
+      await link({ export: old }, { linkedAt: BEFORE_SINCE });
       expect(await enrollNewDocuments(db, { since: SINCE })).toBe(0);
     });
 
@@ -1282,10 +1292,10 @@ suite('автокатегоризация УПД: очередь и хранил
 
     it('since, записанный в БД, подходит для categorizationScopeSql как есть', async () => {
       const { since } = await setAutoUpdEnabled(true);
-      const doc = await edoDoc(new Date(Date.now() + 60_000).toISOString());
-      const old = await edoDoc(new Date(Date.now() - 3_600_000).toISOString());
-      await link({ export: doc });
-      await link({ export: old });
+      const doc = await edoDoc(null);
+      const old = await edoDoc(null);
+      await link({ export: doc }, { linkedAt: new Date(Date.now() + 60_000).toISOString() });
+      await link({ export: old }, { linkedAt: new Date(Date.now() - 3_600_000).toISOString() });
       expect(await scope(since!, [`edo:${doc}`, `edo:${old}`])).toEqual([`edo:${doc}`]);
     });
 

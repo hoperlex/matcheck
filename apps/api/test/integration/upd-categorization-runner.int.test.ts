@@ -334,14 +334,19 @@ suite('автокатегоризация УПД: исполнитель и ци
     return id;
   }
 
-  /** Привязка документа к приёмке; возвращает id приёмки. */
+  /**
+   * Привязка документа к приёмке; возвращает id приёмки. `linkedAt` по умолчанию — после
+   * `since` (новая привязка): `since` в тестах в будущем, `now()` был бы старой привязкой.
+   */
   async function link(
     doc: { export?: string; source?: string },
-    opts: { deliveryId?: string } = {},
+    opts: { deliveryId?: string; linkedAt?: string } = {},
   ): Promise<string> {
     const deliveryId = opts.deliveryId ?? (await newDelivery());
-    await sql`INSERT INTO delivery_edo_matches (delivery_id, export_document_id, source_document_id)
-              VALUES (${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null})`;
+    await sql`INSERT INTO delivery_edo_matches
+                (delivery_id, export_document_id, source_document_id, linked_at)
+              VALUES (${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null},
+                      ${opts.linkedAt ?? AFTER_SINCE}::timestamptz)`;
     return deliveryId;
   }
 
@@ -549,7 +554,7 @@ suite('автокатегоризация УПД: исполнитель и ци
       expect(fakeClassify).not.toHaveBeenCalled();
     });
 
-    it('документы, полученные за паузу, обрабатываются после включения', async () => {
+    it('документы, привязанные за паузу, обрабатываются после включения', async () => {
       await setFeature(false);
       const doc = await edoDoc(AFTER_SINCE);
       await link({ export: doc });
@@ -562,10 +567,19 @@ suite('автокатегоризация УПД: исполнитель и ци
       expect((await row(`edo:${doc}`))!.status).toBe('done');
     });
 
-    it('старый документ (получен до since), привязанный после включения, не обрабатывается', async () => {
+    it('УПД, полученная до since и привязанная после включения, обрабатывается', async () => {
       await setFeature(true);
-      const old = await edoDoc(BEFORE_SINCE);
-      await link({ export: old });
+      const doc = await edoDoc(BEFORE_SINCE);
+      await link({ export: doc });
+      const result = await tick();
+      expect(result).toMatchObject({ active: true, enrolled: 1, processed: 1 });
+      expect((await row(`edo:${doc}`))!.status).toBe('done');
+    });
+
+    it('УПД, привязанная до включения, не обрабатывается, даже если получена после since', async () => {
+      await setFeature(true);
+      const old = await edoDoc(AFTER_SINCE);
+      await link({ export: old }, { linkedAt: BEFORE_SINCE });
       const result = await tick();
       expect(result).toMatchObject({ active: true, enrolled: 0, processed: 0 });
       expect(await countRows()).toEqual({ docs: 0, lines: 0 });

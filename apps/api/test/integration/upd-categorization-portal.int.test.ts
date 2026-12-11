@@ -5,7 +5,7 @@
  *
  * Обещания, которые проверяются базой, а не чтением кода:
  *   - поля `categorization` и `category*` не обрезаны схемой и есть всегда: у документа в работе,
- *     у старого (`since` не задан или документ получен / загружен раньше), при сбоях разбора;
+ *     у старого (`since` не задан или документ привязан раньше), при сбоях разбора;
  *   - старый документ — `categorization: null`, строки `not_categorized`; в работе без строки
  *     очереди и `running` — `pending`; переключатель `enabled` портал не смотрит;
  *   - итоги строк: статусы, коды, уверенности, `subcategorySkipped`; названия — ТЕКУЩИЕ из
@@ -235,14 +235,21 @@ suite('категории строк УПД и «Повторить» (реал�
     return id;
   }
 
-  /** Привязка документа к приёмке; возвращает id привязки. */
+  /**
+   * Привязка документа к приёмке; возвращает id привязки. «Новый» — по времени привязки
+   * (хотфикс 11.12.2026), поэтому привязка ставится тем же моментом, что получение (ЭДО) или
+   * загрузка (ручная УПД) документа: `NEW_AT` — новая привязка, `OLD_AT` — старая.
+   */
   async function link(
     doc: { export?: string; source?: string },
     deliveryId = deliveryA,
   ): Promise<string> {
     const id = randomUUID();
-    await sql`INSERT INTO delivery_edo_matches (id, delivery_id, export_document_id, source_document_id, linked_by_user_id)
-                VALUES (${id}, ${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null}, ${managerId})`;
+    await sql`INSERT INTO delivery_edo_matches (id, delivery_id, export_document_id, source_document_id, linked_by_user_id, linked_at)
+                VALUES (${id}, ${deliveryId}, ${doc.export ?? null}, ${doc.source ?? null}, ${managerId},
+                        coalesce((SELECT received_at FROM edo_export_documents WHERE id = ${doc.export ?? null}::uuid),
+                                 (SELECT created_at FROM source_documents WHERE id = ${doc.source ?? null}::uuid),
+                                 now()))`;
     return id;
   }
 
@@ -787,7 +794,7 @@ suite('категории строк УПД и «Повторить» (реал�
       expectNotCategorized(await itemsOf(matchId));
     });
 
-    it('получена до since (ЭДО) — null и not_categorized, даже если привязана позже', async () => {
+    it('привязана до since (ЭДО) — null и not_categorized', async () => {
       await setSince();
       const doc = await edoDoc(OLD_AT);
       const matchId = await link({ export: doc });
@@ -802,7 +809,7 @@ suite('категории строк УПД и «Повторить» (реал�
       expectNotCategorized(await itemsOf(matchId));
     });
 
-    it('ручная УПД, загруженная до since, — null и not_categorized', async () => {
+    it('ручная УПД, привязанная до since, — null и not_categorized', async () => {
       await setSince();
       const doc = await srcDoc(OLD_AT, { items: [ARMATURA, BIRKA] });
       const matchId = await link({ source: doc });
@@ -1185,7 +1192,7 @@ suite('категории строк УПД и «Повторить» (реал�
       expect(vi.mocked(publishSseEvent)).not.toHaveBeenCalled();
     });
 
-    it('409: старый документ (получен до since и since не задан)', async () => {
+    it('409: старый документ (привязан до since и since не задан)', async () => {
       const old = await edoDoc(OLD_AT);
       const matchOld = await link({ export: old });
       await setSince();
