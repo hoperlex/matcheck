@@ -55,6 +55,7 @@ import { BulkActionInline } from '../../shared/ui/BulkActionInline';
 import { LegendOrBulkBar } from '../../shared/ui/LegendOrBulkBar';
 import {} from '../../shared/ui/tableSorters';
 import { PendingDeletionTag } from '../../shared/ui/PendingDeletionTag';
+import { TransferTag } from '../../shared/ui/TransferTag';
 import { formatMoneyRu } from '../../shared/utils/formatRu';
 import {
   edoHeaderSumLabel,
@@ -1039,6 +1040,7 @@ export function DeliveriesHistory({
           {/* Значок проверки — приходит в DTO только менеджменту (иначе null →
               значка нет). Расшифровка — в легенде сверху (showReview). */}
           <ReviewStatusIcon state={r.reviewState} />
+          <TransferTag transfer={r.transfer} />
           <DispatcherStatusIcon
             checkedAt={r.dispatcherCheckedAt}
             verifiedAt={r.dispatcherVerifiedAt}

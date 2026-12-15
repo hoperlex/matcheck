@@ -540,6 +540,15 @@ export const DeliverySchema = z.object({
   sourceShipmentShippedAt: z.string().nullable(),
   sourceShipmentSiteId: z.string().uuid().nullable(),
   sourceShipmentSiteCode: z.string().nullable(),
+  /**
+   * Перемещение (0172): заявка П-N, по которой оформлена приёмка; duplicate —
+   * повторное оформление (для сверки, в учёт не идёт). Read-only; optional —
+   * старые клиенты поля не знают.
+   */
+  transfer: z
+    .object({ id: z.string().uuid(), displayId: z.number().int(), duplicate: z.boolean() })
+    .nullable()
+    .optional(),
   items: z.array(DeliveryItemSchema),
   photos: z.array(DeliveryPhotoSchema),
   // ── Волна 1B: аддитивные предподсчёты для списка «Операции». Все optional —

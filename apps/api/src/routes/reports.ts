@@ -584,6 +584,15 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
     type: z.enum(['intake', 'shipment']).optional(),
     // Перемещения (0172): only — только они, exclude — без них; без параметра — все.
     transfer: z.enum(['only', 'exclude']).optional(),
+    // Фильтр «Тип» нового веба (1c): любое сочетание четырёх видов строк через
+    // запятую. Задан — type и transfer не действуют.
+    kinds: z
+      .string()
+      .transform((s) => s.split(',').map((v) => v.trim()).filter(Boolean))
+      .pipe(
+        z.array(z.enum(['intake', 'intake_transfer', 'shipment', 'shipment_transfer'])).min(1),
+      )
+      .optional(),
     siteId: z.string().optional(),
     contractorId: z.string().optional(),
     q: z.string().trim().min(1).max(200).optional(),
@@ -813,14 +822,28 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
         LEFT JOIN responsible_persons ttm ON ttm.id = tr.to_mol_id
         WHERE ${shipmentWhere.join(' AND ')}`;
 
+      const kinds = req.query.kinds ? new Set(req.query.kinds) : null;
+      const wantIntake = kinds ? kinds.has('intake') || kinds.has('intake_transfer') : type !== 'shipment';
+      const wantShipment = kinds
+        ? kinds.has('shipment') || kinds.has('shipment_transfer')
+        : type !== 'intake';
       const sides =
-        type === 'intake'
-          ? intakeSql
-          : type === 'shipment'
-            ? shipmentSql
-            : `${intakeSql} UNION ALL ${shipmentSql}`;
-      const transferFilter =
-        req.query.transfer === 'only'
+        wantIntake && wantShipment
+          ? `${intakeSql} UNION ALL ${shipmentSql}`
+          : wantIntake
+            ? intakeSql
+            : shipmentSql;
+      const kindConds = kinds
+        ? [
+            kinds.has('intake') ? "(u.type = 'intake' AND u.transfer IS NULL)" : null,
+            kinds.has('intake_transfer') ? "(u.type = 'intake' AND u.transfer IS NOT NULL)" : null,
+            kinds.has('shipment') ? "(u.type = 'shipment' AND u.transfer IS NULL)" : null,
+            kinds.has('shipment_transfer') ? "(u.type = 'shipment' AND u.transfer IS NOT NULL)" : null,
+          ].filter((c): c is string => c !== null)
+        : null;
+      const transferFilter = kindConds
+        ? `WHERE ${kindConds.join(' OR ')}`
+        : req.query.transfer === 'only'
           ? 'WHERE u.transfer IS NOT NULL'
           : req.query.transfer === 'exclude'
             ? 'WHERE u.transfer IS NULL'

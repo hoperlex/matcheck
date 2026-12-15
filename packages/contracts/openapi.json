@@ -1088,6 +1088,29 @@
               "null"
             ]
           },
+          "transfer": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "displayId": {
+                "type": "integer"
+              },
+              "duplicate": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "displayId",
+              "duplicate"
+            ]
+          },
           "items": {
             "type": "array",
             "items": {
@@ -2810,6 +2833,29 @@
                     "null"
                   ]
                 },
+                "transfer": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "displayId": {
+                      "type": "integer"
+                    },
+                    "duplicate": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "displayId",
+                    "duplicate"
+                  ]
+                },
                 "items": {
                   "type": "array",
                   "items": {
@@ -4276,6 +4322,29 @@
                   "null"
                 ]
               },
+              "transfer": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "displayId": {
+                    "type": "integer"
+                  },
+                  "duplicate": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "displayId",
+                  "duplicate"
+                ]
+              },
               "items": {
                 "type": "array",
                 "items": {
@@ -5543,6 +5612,33 @@
             ],
             "format": "uuid"
           },
+          "transfer": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "displayId": {
+                "type": "integer"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "auto": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "displayId",
+              "duplicate",
+              "auto"
+            ]
+          },
           "supplierId": {
             "type": [
               "string",
@@ -6726,6 +6822,33 @@
                   ],
                   "format": "uuid"
                 },
+                "transfer": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "displayId": {
+                      "type": "integer"
+                    },
+                    "duplicate": {
+                      "type": "boolean"
+                    },
+                    "auto": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "displayId",
+                    "duplicate",
+                    "auto"
+                  ]
+                },
                 "supplierId": {
                   "type": [
                     "string",
@@ -7638,6 +7761,33 @@
                   "null"
                 ],
                 "format": "uuid"
+              },
+              "transfer": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "displayId": {
+                    "type": "integer"
+                  },
+                  "duplicate": {
+                    "type": "boolean"
+                  },
+                  "auto": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "displayId",
+                  "duplicate",
+                  "auto"
+                ]
               },
               "supplierId": {
                 "type": [
@@ -13288,6 +13438,29 @@
                     "null"
                   ]
                 },
+                "transfer": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "displayId": {
+                      "type": "integer"
+                    },
+                    "duplicate": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "displayId",
+                    "duplicate"
+                  ]
+                },
                 "items": {
                   "type": "array",
                   "items": {
@@ -14331,6 +14504,33 @@
                     "null"
                   ],
                   "format": "uuid"
+                },
+                "transfer": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "displayId": {
+                      "type": "integer"
+                    },
+                    "duplicate": {
+                      "type": "boolean"
+                    },
+                    "auto": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "displayId",
+                    "duplicate",
+                    "auto"
+                  ]
                 },
                 "supplierId": {
                   "type": [

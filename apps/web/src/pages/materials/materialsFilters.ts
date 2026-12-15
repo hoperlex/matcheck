@@ -9,10 +9,19 @@
 import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
 import type { SearchParamsPatch } from '../../shared/utils/searchParams';
 
-export type MovementType = 'intake' | 'shipment';
+/**
+ * Вид строки журнала — значение фильтра «Тип» (1c): поступление и отгрузка без
+ * перемещений и перемещения каждой стороны отдельно.
+ */
+export type MovementType = 'intake' | 'intake_transfer' | 'shipment' | 'shipment_transfer';
 
-/** По умолчанию открыт только «Поступление» — раздел так и называется. */
-export const DEFAULT_MOVEMENT_TYPES: MovementType[] = ['intake'];
+const ALL_TYPES: MovementType[] = ['intake', 'intake_transfer', 'shipment', 'shipment_transfer'];
+
+/**
+ * По умолчанию — всё поступившее на объект: «Поступление» и «Перемещение ·
+ * поступление» (раньше — один «Поступление», куда входили и перемещения).
+ */
+export const DEFAULT_MOVEMENT_TYPES: MovementType[] = ['intake', 'intake_transfer'];
 
 /** Значение `type`, когда в воронке не выбрано ничего (= показать всё). */
 const NO_TYPES = 'all';
@@ -51,22 +60,60 @@ function day(raw: string | null): string | null {
   return raw && DAY.test(raw) ? raw : null;
 }
 
-function isMovementType(v: string): v is MovementType {
-  return v === 'intake' || v === 'shipment';
+/**
+ * Значения `type` в адресе. intake / shipment — вся сторона вместе с
+ * перемещениями (так было до 1c: старые ссылки и память списков не меняют
+ * смысла); *_plain — сторона без перемещений; *_transfer — только перемещения.
+ */
+const URL_TOKENS: Record<string, MovementType[]> = {
+  intake: ['intake', 'intake_transfer'],
+  intake_plain: ['intake'],
+  intake_transfer: ['intake_transfer'],
+  shipment: ['shipment', 'shipment_transfer'],
+  shipment_plain: ['shipment'],
+  shipment_transfer: ['shipment_transfer'],
+};
+
+function ordered(types: Iterable<MovementType>): MovementType[] {
+  const set = new Set(types);
+  return ALL_TYPES.filter((t) => set.has(t));
 }
 
 function parseTypes(raw: string | null): MovementType[] {
   if (raw === NO_TYPES) return [];
-  const parsed = parseCsvIds(raw).filter(isMovementType);
-  const unique = parsed.filter((v, i) => parsed.indexOf(v) === i);
-  return unique.length ? unique : DEFAULT_MOVEMENT_TYPES;
+  const parsed = ordered(parseCsvIds(raw).flatMap((t) => URL_TOKENS[t] ?? []));
+  return parsed.length ? parsed : DEFAULT_MOVEMENT_TYPES;
+}
+
+function sideToken(types: MovementType[], side: 'intake' | 'shipment'): string | null {
+  const plain = types.includes(side);
+  const transfer = types.includes(`${side}_transfer`);
+  if (plain && transfer) return side;
+  if (plain) return `${side}_plain`;
+  if (transfer) return `${side}_transfer`;
+  return null;
 }
 
 /** Значение `type` для адреса; null — значение по умолчанию (параметр снимается). */
 export function typesParam(types: MovementType[]): string | null {
-  if (types.length === 0) return NO_TYPES;
-  if (types.length === 1 && types[0] === 'intake') return null;
-  return types.join(',');
+  const t = ordered(types);
+  if (t.length === 0) return NO_TYPES;
+  if (t.join(',') === DEFAULT_MOVEMENT_TYPES.join(',')) return null;
+  return [sideToken(t, 'intake'), sideToken(t, 'shipment')].filter(Boolean).join(',');
+}
+
+/**
+ * Параметры запроса /reports/movements. Целая сторона — прежним `type` (запрос
+ * тот же, что до 1c), всё или ничего — без параметра, любое другое сочетание —
+ * `kinds`.
+ */
+export function movementTypeQuery(types: MovementType[]): { type?: 'intake' | 'shipment'; kinds?: string } {
+  const t = ordered(types);
+  if (t.length === 0 || t.length === ALL_TYPES.length) return {};
+  const key = t.join(',');
+  if (key === 'intake,intake_transfer') return { type: 'intake' };
+  if (key === 'shipment,shipment_transfer') return { type: 'shipment' };
+  return { kinds: key };
 }
 
 export function readMaterialsFilters<S extends string>(

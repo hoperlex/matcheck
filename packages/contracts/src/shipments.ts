@@ -100,6 +100,19 @@ export const ShipmentSchema = z.object({
   receiverMolId: z.string().uuid().nullable(),
   destSiteId: z.string().uuid().nullable(),
   /**
+   * Перемещение (0172): заявка П-N; duplicate — повторное оформление; auto —
+   * отгрузку оформила система по приёмке. Read-only; optional.
+   */
+  transfer: z
+    .object({
+      id: z.string().uuid(),
+      displayId: z.number().int(),
+      duplicate: z.boolean(),
+      auto: z.boolean(),
+    })
+    .nullable()
+    .optional(),
+  /**
    * Поставщик материала, который отгружается. Симметрично
    * deliveries.supplierId — чтобы шапки «Приёмка» и «Отгрузка» в портале
    * совпадали по составу. Менеджер выбирает из Справочника → Поставщики,

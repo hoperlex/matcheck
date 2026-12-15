@@ -253,6 +253,10 @@ export const RUNTIME_RULE_COVERAGE: Record<string, { page: PageId; action: PageA
     { page: 'operations.shipments', action: 'edit' },
     { page: 'operations.deliveries', action: 'edit' },
   ],
+  'POST /api/v1/transfers/:id/make-primary': [
+    { page: 'operations.shipments', action: 'edit' },
+    { page: 'operations.deliveries', action: 'edit' },
+  ],
   // Фото: вид операции берётся из тела (presign) либо из found.kind.
   'POST /api/v1/photos/presign': [
     { page: 'operations.deliveries', action: 'create' },

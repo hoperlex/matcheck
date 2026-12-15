@@ -39,6 +39,8 @@ const SHIPMENT_REPORTS: string[][] = [
 // Ключи для fallback-рефетча, когда SSE молча оборвался (см. ниже).
 const FALLBACK_KEYS: string[][] = [
   ['deliveries'],
+  // Заявки на перемещение (список и карточка).
+  ['transfers'],
   // УПД из ЭДО в карточке приёмки — отдельный запрос, префиксом
   // ['deliveries'] не накрывается.
   ['delivery-edo-matches'],
@@ -205,6 +207,10 @@ export function setupInvalidation(
     sse.addEventListener('source_document_updated', (evt) => {
       handle('source_document_updated', evt);
     });
+    // Заявка на перемещение: команды портала и операции по ней (обоим объектам).
+    sse.addEventListener('transfer_updated', (evt) => {
+      handle('transfer_updated', evt);
+    });
     sse.onerror = () => {
       sseConnected = false;
       sse?.close();
@@ -252,6 +258,8 @@ export function setupInvalidation(
       // подтверждение МОЛ, привязки и факт соседей по общей УПД из ЭДО.
       keys = [
         ['deliveries'],
+        // Статус заявки на перемещение зависит от её приёмки.
+        ['transfers'],
         ['source-documents'],
         ['delivery-edo-matches'],
         ['delivery-supplier-orders'],
@@ -269,7 +277,23 @@ export function setupInvalidation(
         edoItemsKeys = [deliveryId ? [EDO_ITEMS_KEY, deliveryId] : [EDO_ITEMS_KEY]];
       }
     } else if (type === 'shipment_updated' || type === 'shipment_deleted') {
-      keys = [['shipments'], ['source-documents'], ['photo-recognition'], ...SHIPMENT_REPORTS];
+      keys = [
+        ['shipments'],
+        ['transfers'],
+        ['source-documents'],
+        ['photo-recognition'],
+        ...SHIPMENT_REPORTS,
+      ];
+    } else if (type === 'transfer_updated') {
+      // Журнал движений показывает перемещения — он тоже перечитывается.
+      keys = [
+        ['transfers'],
+        ['deliveries'],
+        ['shipments'],
+        ['reports', 'movements'],
+        ...DELIVERY_REPORTS,
+        ...SHIPMENT_REPORTS,
+      ];
     } else if (type === 'source_document_updated') {
       // Повторное распознавание меняет строки документа — источник сверки
       // в открытой карточке приёмки.

@@ -35,6 +35,7 @@ import {
 import type { Db } from '../../db/client.js';
 import { purposeOnInsert } from '../operations/delivery-purpose.js';
 import { appendTransferEvent } from './events.js';
+import { markShipmentPendingBySystem } from './pending.js';
 import {
   TransferError,
   canonQty,
@@ -958,15 +959,15 @@ export async function linkTransfer(
     // Автоотгрузку заменяет фактическая отгрузка планшета; запись остаётся (только
     // помечается) — иначе планшет отправителя вернул бы её своей сверкой.
     if (replacesAuto && existing) {
-      await tx
-        .update(shipments)
-        .set({
-          pendingDeletionAt: now,
-          pendingDeletionByUserId: actor.id,
-          pendingDeletionReason: `Заменена фактической отгрузкой №${candidate.display_id}`,
-          updatedAt: now,
-        })
-        .where(eq(shipments.id, existing.id));
+      await markShipmentPendingBySystem(
+        tx,
+        t.id,
+        existing.id,
+        now,
+        actor.id,
+        `Заменена фактической отгрузкой №${candidate.display_id}`,
+        { auto: true, cause: 'replaced_by_link', byShipmentId: input.operationId },
+      );
       touched.push({ kind: 'shipment', id: existing.id, siteId: t.fromSiteId });
     }
 

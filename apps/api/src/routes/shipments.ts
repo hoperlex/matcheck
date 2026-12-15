@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { notifyTransferOfOperation } from './transfers.js';
+import { notifyTransferCascade, notifyTransferOfOperation } from './transfers.js';
 import { siteInScope, siteScopeCondition, siteScopeOf } from '../lib/site-scope.js';
 import {
   and,
@@ -38,8 +38,6 @@ import {
 import { computeItemsTotal, computeItemsVatSum } from '../lib/operation-sums.js';
 import {
   counterparties,
-  entityDeletions,
-  s3CleanupOutbox,
   shipments,
   shipmentItems,
   shipmentPhotos,
@@ -50,6 +48,7 @@ import {
   statuses,
   suppliers,
   users,
+  transfers as transfersTable,
 } from '../db/schema.js';
 import {
   getStatusCodeById,
@@ -72,6 +71,16 @@ import {
 } from '../domain/operations/item-origin.js';
 import { decideUnitsFromDocument, type DocumentItemUnit } from '../domain/operations/item-units.js';
 import { isMobileClient } from '../lib/client-type.js';
+import { hardDeleteShipmentInTx } from '../domain/operations/shipment-hard-delete.js';
+import {
+  afterOperationHardDeleted,
+  afterOperationMarked,
+  afterOperationUnmarked,
+  beforeOperationHardDeleted,
+  beforeOperationUnmarked,
+  inOperationTx,
+  mergeTouched,
+} from '../domain/transfers/cascade.js';
 import {
   afterOperationWrite,
   linkForCreate,
@@ -275,10 +284,12 @@ function selectShipmentHeaders(app: any) {
   const shipmentSite = alias(sites, 'shipment_site');
   const supplierCp = alias(counterparties, 'supplier_cp');
   const receiverCp = alias(counterparties, 'receiver_cp');
+  const transferRow = alias(transfersTable, 'shipment_transfer');
   return app.db
     .select({
       s: shipments,
       st: statuses,
+      transferDisplayId: transferRow.displayId,
       molEmail: users.email,
       pendingEmail: pendingUser.email,
       reviewEmail: reviewUser.email,
@@ -299,12 +310,14 @@ function selectShipmentHeaders(app: any) {
     .leftJoin(reviewUser, eq(shipments.reviewedByUserId, reviewUser.id))
     .leftJoin(shipmentSite, eq(shipments.siteId, shipmentSite.id))
     .leftJoin(supplierCp, eq(shipments.supplierId, supplierCp.id))
-    .leftJoin(receiverCp, eq(shipments.receiverCounterpartyId, receiverCp.id));
+    .leftJoin(receiverCp, eq(shipments.receiverCounterpartyId, receiverCp.id))
+    .leftJoin(transferRow, eq(shipments.transferId, transferRow.id));
 }
 
 type ShipmentHeaderRow = {
   s: typeof shipments.$inferSelect;
   st: StatusRow;
+  transferDisplayId?: number | null;
   molEmail: string | null;
   pendingEmail: string | null;
   reviewEmail: string | null;
@@ -382,6 +395,15 @@ function assembleShipmentDto(
     receiverCounterpartyId: s.receiverCounterpartyId,
     receiverMolId: s.receiverMolId,
     destSiteId: s.destSiteId,
+    transfer:
+      s.transferId && r.transferDisplayId != null
+        ? {
+            id: s.transferId,
+            displayId: Number(r.transferDisplayId),
+            duplicate: s.transferDuplicate,
+            auto: s.autoFromDeliveryId !== null,
+          }
+        : null,
     supplierId: s.supplierId,
     siteName: r.siteName,
     supplierName: r.supplierName,
@@ -1578,53 +1600,27 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
       }
 
       // Удаление одной транзакцией + гарантированная дочистка S3 через outbox
-      // (симметрично deliveries — см. подробный комментарий там). FOR UPDATE на
-      // строке отгрузки блокирует конкурентную загрузку фото → между чтением
-      // ключей и cascade-delete новое фото не проскользнёт; S3-ключи в outbox
-      // чистит воркер; touch — в той же транзакции.
-      await app.db.transaction(async (tx) => {
-        const locked = await tx
-          .select({ id: shipments.id })
-          .from(shipments)
-          .where(eq(shipments.id, req.params.id))
-          .for('update')
-          .limit(1);
-        if (locked.length === 0) return; // удалена конкурентно — no-op
-
-        const photos = await tx
-          .select({ s3Key: shipmentPhotos.s3Key, thumbS3Key: shipmentPhotos.thumbS3Key })
-          .from(shipmentPhotos)
-          .where(eq(shipmentPhotos.shipmentId, req.params.id));
-        const keySet = new Set<string>();
-        for (const p of photos) {
-          if (p.s3Key) keySet.add(p.s3Key);
-          if (p.thumbS3Key) keySet.add(p.thumbS3Key);
-        }
-
-        const attachedSdIds = (
-          await tx
-            .select({ sourceDocumentId: shipmentSources.sourceDocumentId })
-            .from(shipmentSources)
-            .where(eq(shipmentSources.shipmentId, req.params.id))
-        ).map((r: { sourceDocumentId: string }) => r.sourceDocumentId);
-
-        await tx.insert(entityDeletions).values({
-          entityType: 'shipment',
-          entityId: existing.id,
-          siteId: existing.siteId,
-          deletedByUserId: req.user?.id ?? null,
-        });
-        if (keySet.size > 0) {
-          await tx.insert(s3CleanupOutbox).values(
-            Array.from(keySet, (s3Key) => ({
-              s3Key,
-              entityType: 'shipment',
-              entityId: existing.id,
-            })),
-          );
-        }
-        await touchSourceDocuments({ db: tx }, attachedSdIds);
-        await tx.delete(shipments).where(eq(shipments.id, req.params.id));
+      // (domain/operations/shipment-hard-delete.ts, симметрично deliveries). У
+      // отгрузки по заявке — заявка блокируется первой, событие и пересчёт статуса.
+      const cascade = await inOperationTx(app.db, 'shipment', req.params.id, async (tx, transfer) => {
+        const touched = transfer
+          ? await beforeOperationHardDeleted(
+              tx,
+              transfer,
+              'shipment',
+              req.params.id,
+              req.user?.id ?? null,
+              isMobileClient(req) ? 'tablet' : 'portal',
+            )
+          : null;
+        const done = await hardDeleteShipmentInTx(
+          tx,
+          { id: existing.id, siteId: existing.siteId },
+          req.user?.id ?? null,
+        );
+        if (!done || !transfer || !touched) return null; // удалена конкурентно — no-op
+        await afterOperationHardDeleted(tx, transfer);
+        return { transfer, touched };
       });
       publishEvent(app, {
         type: 'shipment_deleted',
@@ -1632,6 +1628,7 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
         siteId: existing.siteId,
         ts: new Date().toISOString(),
       });
+      if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       return { ok: true as const };
     },
   );
@@ -1687,16 +1684,33 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
         });
       }
 
-      await app.db
-        .update(shipments)
-        .set({
-          pendingDeletionAt: new Date(),
-          pendingDeletionByUserId: req.user?.id ?? null,
-          pendingDeletionReason: req.body.reason ?? null,
-          version: drSql`${shipments.version} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(shipments.id, existing.id));
+      // Перемещение (1b-III): заявка блокируется первой; приёмку отгрузка не трогает,
+      // статус заявки пересчитывается.
+      const markedAt = new Date();
+      const cascade = await inOperationTx(app.db, 'shipment', existing.id, async (tx, transfer) => {
+        await tx
+          .update(shipments)
+          .set({
+            pendingDeletionAt: markedAt,
+            pendingDeletionByUserId: req.user?.id ?? null,
+            pendingDeletionReason: req.body.reason ?? null,
+            version: drSql`${shipments.version} + 1`,
+            updatedAt: markedAt,
+          })
+          .where(eq(shipments.id, existing.id));
+        if (!transfer) return null;
+        const touched = await afterOperationMarked(
+          tx,
+          transfer,
+          'shipment',
+          existing.id,
+          markedAt,
+          req.user?.id ?? null,
+          isMobileClient(req) ? 'tablet' : 'portal',
+        );
+        return { transfer, touched };
+      });
+      if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       const dto = await buildShipmentDto(app, existing.id, req.user?.role);
       if (!dto) return reply.code(404).send({ error: 'not_found' });
       publishEvent(app, {
@@ -1755,16 +1769,36 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
         });
       }
 
-      await app.db
-        .update(shipments)
-        .set({
-          pendingDeletionAt: null,
-          pendingDeletionByUserId: null,
-          pendingDeletionReason: null,
-          version: drSql`${shipments.version} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(shipments.id, existing.id));
+      // Перемещение (1b-III): место основной занято → восстановленная становится
+      // повторным оформлением (без 409); фактическая вытесняет автоотгрузку.
+      const cascade = await inOperationTx(app.db, 'shipment', existing.id, async (tx, transfer) => {
+        const pre = transfer
+          ? await beforeOperationUnmarked(tx, transfer, 'shipment', existing.id, req.user?.id ?? null)
+          : null;
+        await tx
+          .update(shipments)
+          .set({
+            pendingDeletionAt: null,
+            pendingDeletionByUserId: null,
+            pendingDeletionReason: null,
+            ...(pre?.patch ?? {}),
+            version: drSql`${shipments.version} + 1`,
+            updatedAt: new Date(),
+          })
+          .where(eq(shipments.id, existing.id));
+        if (!transfer) return null;
+        const after = await afterOperationUnmarked(
+          tx,
+          transfer,
+          'shipment',
+          existing.id,
+          existing.pendingDeletionAt,
+          req.user?.id ?? null,
+          isMobileClient(req) ? 'tablet' : 'portal',
+        );
+        return { transfer, touched: mergeTouched(pre?.touched, after) };
+      });
+      if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       const dto = await buildShipmentDto(app, existing.id, req.user?.role);
       if (!dto) return reply.code(404).send({ error: 'not_found' });
       publishEvent(app, {
@@ -1823,16 +1857,30 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
             skipped.push({ id, reason: 'wrong_status' });
             continue;
           }
-          await app.db
-            .update(shipments)
-            .set({
-              pendingDeletionAt: new Date(),
-              pendingDeletionByUserId: req.user?.id ?? null,
-              pendingDeletionReason: null,
-              version: drSql`${shipments.version} + 1`,
-              updatedAt: new Date(),
-            })
-            .where(eq(shipments.id, id));
+          const markedAt = new Date();
+          const cascade = await inOperationTx(app.db, 'shipment', id, async (tx, transfer) => {
+            await tx
+              .update(shipments)
+              .set({
+                pendingDeletionAt: markedAt,
+                pendingDeletionByUserId: req.user?.id ?? null,
+                pendingDeletionReason: null,
+                version: drSql`${shipments.version} + 1`,
+                updatedAt: markedAt,
+              })
+              .where(eq(shipments.id, id));
+            if (!transfer) return null;
+            const touched = await afterOperationMarked(
+              tx,
+              transfer,
+              'shipment',
+              id,
+              markedAt,
+              req.user?.id ?? null,
+            );
+            return { transfer, touched };
+          });
+          if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
           publishEvent(app, {
             type: 'shipment_updated',
             entityId: id,
@@ -1895,16 +1943,33 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
             skipped.push({ id, reason: 'not_pending' });
             continue;
           }
-          await app.db
-            .update(shipments)
-            .set({
-              pendingDeletionAt: null,
-              pendingDeletionByUserId: null,
-              pendingDeletionReason: null,
-              version: drSql`${shipments.version} + 1`,
-              updatedAt: new Date(),
-            })
-            .where(eq(shipments.id, id));
+          const cascade = await inOperationTx(app.db, 'shipment', id, async (tx, transfer) => {
+            const pre = transfer
+              ? await beforeOperationUnmarked(tx, transfer, 'shipment', id, req.user?.id ?? null)
+              : null;
+            await tx
+              .update(shipments)
+              .set({
+                pendingDeletionAt: null,
+                pendingDeletionByUserId: null,
+                pendingDeletionReason: null,
+                ...(pre?.patch ?? {}),
+                version: drSql`${shipments.version} + 1`,
+                updatedAt: new Date(),
+              })
+              .where(eq(shipments.id, id));
+            if (!transfer) return null;
+            const after = await afterOperationUnmarked(
+              tx,
+              transfer,
+              'shipment',
+              id,
+              existing.pendingDeletionAt,
+              req.user?.id ?? null,
+            );
+            return { transfer, touched: mergeTouched(pre?.touched, after) };
+          });
+          if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
           publishEvent(app, {
             type: 'shipment_updated',
             entityId: id,
@@ -1958,50 +2023,23 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
               continue;
             }
           }
-          // Удаление одной транзакцией + дочистка S3 через outbox (Волна 1D):
-          // FOR UPDATE блокирует конкурентную загрузку фото, S3-ключи собираются
-          // под блокировкой и пишутся в s3_cleanup_outbox, touch — в той же
-          // транзакции. Синхронного S3 нет.
-          const done = await app.db.transaction(async (tx) => {
-            const locked = await tx
-              .select({ id: shipments.id })
-              .from(shipments)
-              .where(eq(shipments.id, id))
-              .for('update')
-              .limit(1);
-            if (locked.length === 0) return false; // удалена конкурентно
-
-            const photos = await tx
-              .select({ s3Key: shipmentPhotos.s3Key, thumbS3Key: shipmentPhotos.thumbS3Key })
-              .from(shipmentPhotos)
-              .where(eq(shipmentPhotos.shipmentId, id));
-            const keySet = new Set<string>();
-            for (const p of photos) {
-              if (p.s3Key) keySet.add(p.s3Key);
-              if (p.thumbS3Key) keySet.add(p.thumbS3Key);
+          // Удаление одной транзакцией + дочистка S3 через outbox (Волна 1D,
+          // domain/operations/shipment-hard-delete.ts). Перемещение — заявка первой,
+          // событие и пересчёт статуса.
+          const done = await inOperationTx(app.db, 'shipment', id, async (tx, transfer) => {
+            const touched = transfer
+              ? await beforeOperationHardDeleted(tx, transfer, 'shipment', id, req.user?.id ?? null)
+              : null;
+            const ok = await hardDeleteShipmentInTx(
+              tx,
+              { id, siteId: existing.siteId },
+              req.user?.id ?? null,
+            );
+            if (!ok) return false; // удалена конкурентно
+            if (transfer && touched) {
+              await afterOperationHardDeleted(tx, transfer);
+              return { transfer, touched };
             }
-            const attachedSdIds = (
-              await tx
-                .select({ sourceDocumentId: shipmentSources.sourceDocumentId })
-                .from(shipmentSources)
-                .where(eq(shipmentSources.shipmentId, id))
-            ).map((r: { sourceDocumentId: string }) => r.sourceDocumentId);
-
-            await tx.insert(entityDeletions).values({
-              entityType: 'shipment',
-              entityId: id,
-              siteId: existing.siteId,
-              deletedByUserId: req.user?.id ?? null,
-            });
-            if (keySet.size > 0) {
-              await tx
-                .insert(s3CleanupOutbox)
-                .values(
-                  Array.from(keySet, (s3Key) => ({ s3Key, entityType: 'shipment', entityId: id })),
-                );
-            }
-            await touchSourceDocuments({ db: tx }, attachedSdIds);
-            await tx.delete(shipments).where(eq(shipments.id, id));
             return true;
           });
           if (!done) {
@@ -2014,6 +2052,7 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
             siteId: existing.siteId,
             ts: new Date().toISOString(),
           });
+          if (done !== true) notifyTransferCascade(app, done.transfer, done.touched);
           deleted.push(id);
         } catch (err) {
           req.log.error({ err, id }, 'bulk-hard-delete: failed (shipment)');

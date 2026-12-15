@@ -53,6 +53,7 @@ import {
   type ShipmentPurpose,
 } from './ShipmentFeatureFilters';
 import { PendingDeletionTag } from '../../shared/ui/PendingDeletionTag';
+import { TransferTag } from '../../shared/ui/TransferTag';
 import { formatDateTimeRu, formatMoneyRu } from '../../shared/utils/formatRu';
 import { partyCell } from '../../shared/ui/documentPartyColumns';
 import { externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
@@ -751,6 +752,7 @@ export function ShipmentsHistory({
           {/* Значок проверки — приходит в DTO только менеджменту (иначе null →
               значка нет). Расшифровка — в легенде сверху (showReview). */}
           <ReviewStatusIcon state={r.reviewState} />
+          <TransferTag transfer={r.transfer} legacyPurpose={r.purpose} />
           {isTrash ? (
             <PendingDeletionTag
               at={r.pendingDeletionAt}

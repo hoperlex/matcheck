@@ -28,7 +28,8 @@ import { ExpectedOutbound } from '../shipments/ExpectedOutbound';
 import { DeliveriesHistory } from '../kpp/DeliveriesHistory';
 import { ShipmentsHistory } from '../shipments/ShipmentsHistory';
 import { operationsListQuery, readOperationsFilters } from './operationsQuery';
-import { applyOperationsTabMemory, pageUrl } from '../../shared/listMemory';
+import { OPERATIONS_TAB_KEYS, applyOperationsTabMemory, pageUrl } from '../../shared/listMemory';
+import { TransfersSection, useAwaitingMyApproval } from '../transfers/TransfersSection';
 
 // KppPage и ShipmentPage — крупные модули с собственными зависимостями
 // (IndexedDB, photoPipeline). Грузим лениво — модалка не появится без
@@ -44,7 +45,7 @@ const ShipmentPage = lazy(() => import('../shipments/ShipmentPage'));
  */
 const MODAL_DISABLED = import.meta.env.VITE_OPERATIONS_MODAL_DISABLED === '1';
 
-type OpType = 'delivery' | 'shipment';
+type OpType = 'delivery' | 'shipment' | 'transfer';
 type ListTab = 'expected' | 'accepted';
 
 /**
@@ -66,20 +67,31 @@ export default function OperationsPage() {
   const authUser = useAuthStore((s) => s.user);
   const counters = useOperationsCounters();
 
-  const requestedType: OpType = params.get('type') === 'shipment' ? 'shipment' : 'delivery';
+  const rawType = params.get('type');
+  const requestedType: OpType =
+    rawType === 'shipment' ? 'shipment' : rawType === 'transfer' ? 'transfer' : 'delivery';
   const { can, canView } = usePermissions();
   const canSeeDeliveries = canView('operations.deliveries');
   const canSeeShipments = canView('operations.shipments');
+  const canSeeTransfers = canView('operations.transfers');
   // Закрытую вкладку не показываем и не открываем: подменённый вручную
   // ?type= молча приземляется на доступную половину, а не в отказ.
   const type: OpType =
-    requestedType === 'shipment'
-      ? canSeeShipments
-        ? 'shipment'
-        : 'delivery'
-      : canSeeDeliveries
-        ? 'delivery'
-        : 'shipment';
+    requestedType === 'transfer' && canSeeTransfers
+      ? 'transfer'
+      : requestedType === 'shipment'
+        ? canSeeShipments
+          ? 'shipment'
+          : 'delivery'
+        : canSeeDeliveries
+          ? 'delivery'
+          : canSeeShipments
+            ? 'shipment'
+            : canSeeTransfers
+              ? 'transfer'
+              : 'delivery';
+  const isTransfer = type === 'transfer';
+  const awaitingApproval = useAwaitingMyApproval(canSeeTransfers);
   const page: PageId = type === 'delivery' ? 'operations.deliveries' : 'operations.shipments';
   const canCreate = can(page, 'create');
   const canEditOps = can(page, 'edit');
@@ -118,10 +130,17 @@ export default function OperationsPage() {
       if (v) next.set(k, v);
     }
     for (const key of ['delivery', 'shipment', 'new', 'manual', 'upd', 'from']) next.delete(key);
-    applyOperationsTabMemory(next, {
-      type: next.get('type') === 'shipment' ? 'shipment' : 'delivery',
-      tab: next.get('tab') === 'accepted' ? 'accepted' : 'expected',
-    });
+    // Карточка и форма перемещения и фильтры списка перемещений (t*) — свои у вкладки.
+    for (const key of ['transfer', 'newTransfer', 'tpage']) next.delete(key);
+    if (next.get('type') === 'transfer') {
+      for (const key of OPERATIONS_TAB_KEYS) next.delete(key);
+    } else {
+      for (const key of ['tsite', 'tdir', 'tq']) next.delete(key);
+      applyOperationsTabMemory(next, {
+        type: next.get('type') === 'shipment' ? 'shipment' : 'delivery',
+        tab: next.get('tab') === 'accepted' ? 'accepted' : 'expected',
+      });
+    }
     // Одним setParams: два вызова за такт затёрли бы друг друга.
     setParams(next, { replace: true });
   };
@@ -139,7 +158,7 @@ export default function OperationsPage() {
 
   const trashOn = params.get('trash') === '1';
   const isAdminUser = authUser?.role === 'admin';
-  const trashSwitchVisible = tab === 'accepted' && isAdminUser;
+  const trashSwitchVisible = tab === 'accepted' && isAdminUser && !isTransfer;
   const setTrash = (next: boolean) => {
     if (next) updateUrl({ trash: '1', tab: 'accepted' });
     else updateUrl({ trash: null });
@@ -390,10 +409,16 @@ export default function OperationsPage() {
     </Space>
   );
 
-  const listTabs: PageTabItem[] = [
-    { key: 'expected', label: 'Ожидаемые' },
-    { key: 'accepted', label: 'Принятые' },
-  ];
+  // У «Перемещений» те же ключи подвкладок (память и адрес общие), подписи свои.
+  const listTabs: PageTabItem[] = isTransfer
+    ? [
+        { key: 'expected', label: 'В работе' },
+        { key: 'accepted', label: 'Завершённые' },
+      ]
+    : [
+        { key: 'expected', label: 'Ожидаемые' },
+        { key: 'accepted', label: 'Принятые' },
+      ];
 
   return (
     <>
@@ -446,6 +471,14 @@ export default function OperationsPage() {
                         },
                       ]
                     : []),
+                  ...(canSeeTransfers
+                    ? [
+                        {
+                          key: 'transfer',
+                          label: <span style={{ fontSize: 22, fontWeight: 600 }}>Перемещения</span>,
+                        },
+                      ]
+                    : []),
                 ]}
                 style={{ marginBottom: -12 }}
               />
@@ -459,7 +492,13 @@ export default function OperationsPage() {
                 activeKey={tab}
                 onChange={(k) => updateUrlResetPage({ tab: k })}
                 extra={
-                  counters.data &&
+                  isTransfer ? (
+                    awaitingApproval > 0 ? (
+                      <Tag color="gold" style={{ marginInlineEnd: 0, marginLeft: 40 }}>
+                        Ждут вашего согласования: {awaitingApproval}
+                      </Tag>
+                    ) : null
+                  ) : counters.data &&
                   (counters.data.inProgressToday > 0 || counters.data.overdue > 0) ? (
                     <Space size={8} style={{ marginLeft: 40 }}>
                       {counters.data.inProgressToday > 0 && (
@@ -509,7 +548,9 @@ export default function OperationsPage() {
             style={{ marginBottom: 12 }}
           />
         )}
-        {tab === 'expected' ? (
+        {isTransfer ? (
+          <TransfersSection bucket={tab === 'accepted' ? 'closed' : 'active'} />
+        ) : tab === 'expected' ? (
           type === 'delivery' ? (
             <ExpectedUpds onOpen={createFromUpd} filtersExtra={headerExtras} />
           ) : (

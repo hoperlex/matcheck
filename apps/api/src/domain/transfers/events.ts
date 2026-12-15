@@ -25,7 +25,10 @@ export type TransferEventName =
   | 'receipt_updated'
   | 'linked'
   | 'duplicate'
-  | 'reverted';
+  | 'reverted'
+  | 'primary_changed'
+  | 'attachment_added'
+  | 'attachment_removed';
 
 export type AppendTransferEvent = {
   transferId: string;

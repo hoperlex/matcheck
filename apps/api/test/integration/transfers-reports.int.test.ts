@@ -248,6 +248,29 @@ suite('перемещения в отчётах, 1С и диспетчере (р
     expect(await movements(undefined, 'exclude')).toHaveLength(0);
     const bad = await req('GET', '/api/v1/reports/movements?type=transfer_in');
     expect(bad.statusCode).toBe(400);
+
+    // Фильтр «Тип» нового веба: любое сочетание четырёх видов строк.
+    const byKinds = async (kinds: string) => {
+      const qs = new URLSearchParams({ siteId: `${siteA},${siteB}`, q: RUN, limit: '200', kinds });
+      const res = await req('GET', `/api/v1/reports/movements?${qs}`);
+      expect(res.statusCode).toBe(200);
+      return res.json().items as Row[];
+    };
+    const inOnly = await byKinds('intake_transfer');
+    expect(inOnly.length).toBeGreaterThan(0);
+    expect(inOnly.every((r) => r.type === 'intake' && r.transfer === 'in')).toBe(true);
+    const outOnly = await byKinds('shipment_transfer');
+    expect(outOnly.every((r) => r.type === 'shipment' && r.transfer === 'out')).toBe(true);
+    expect(outOnly.some((r) => r.legacyTransfer)).toBe(true);
+    expect(await byKinds('intake,shipment')).toHaveLength(0);
+    expect(await byKinds('intake_transfer,shipment_transfer')).toHaveLength(rows.length);
+    // kinds главнее прежних параметров.
+    const mixed = await req(
+      'GET',
+      `/api/v1/reports/movements?${new URLSearchParams({ siteId: `${siteA},${siteB}`, q: RUN, kinds: 'shipment_transfer', type: 'intake' })}`,
+    );
+    expect((mixed.json().items as Row[]).every((r) => r.transfer === 'out')).toBe(true);
+    expect((await req('GET', '/api/v1/reports/movements?kinds=intake,bogus')).statusCode).toBe(400);
   });
 
   it('остатки: приход перемещения один раз, расход по факту', async () => {

@@ -200,6 +200,24 @@ const TransferHeaderShape = {
   version: z.number().int(),
 };
 
+// ─── Вложения (этап 1c) ─────────────────────────────────────────────────────
+
+/** Не больше 20 МБ на файл (nginx пропускает 25 МБ) и 20 действующих файлов на заявку. */
+export const TRANSFER_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+export const TRANSFER_ATTACHMENT_MAX_COUNT = 20;
+/** PDF, фото (JPG/PNG/HEIC) и Excel — накладная, ОС-2, ведомость. */
+export const TRANSFER_ATTACHMENT_EXTENSIONS = ['pdf', 'jpg', 'jpeg', 'png', 'heic', 'heif', 'xlsx', 'xls'] as const;
+
+export const TransferAttachmentSchema = z.object({
+  id: z.string().uuid(),
+  fileName: z.string(),
+  mime: z.string(),
+  sizeBytes: z.number().int(),
+  uploadedBy: RefSchema.nullable(),
+  uploadedAt: z.string(),
+});
+export type TransferAttachment = z.infer<typeof TransferAttachmentSchema>;
+
 export const TransferSchema = z.object({
   ...TransferHeaderShape,
   approvedBy: RefSchema.nullable(),
@@ -212,7 +230,18 @@ export const TransferSchema = z.object({
   cancelledReason: z.string().nullable(),
   shipment: OperationRefSchema.extend({ auto: z.boolean() }).nullable(),
   delivery: OperationRefSchema.nullable(),
+  /**
+   * Повторные оформления (не помеченные на удаление) — для сверки и «Сделать
+   * основной»; qty — фактическое количество по строкам заявки (id строки → кол-во).
+   */
+  duplicates: z.array(
+    OperationRefSchema.extend({
+      side: z.enum(['shipment', 'delivery']),
+      qty: z.record(z.string(), z.string().nullable()),
+    }),
+  ),
   items: z.array(TransferItemSchema),
+  attachments: z.array(TransferAttachmentSchema),
   events: z.array(TransferEventSchema),
   allowedActions: TransferAllowedActionsSchema,
 });
@@ -332,3 +361,41 @@ export const TransferLinkSchema = z.object({
   operationId: z.string().uuid(),
 });
 export type TransferLink = z.infer<typeof TransferLinkSchema>;
+
+/**
+ * «Сделать основной»: повторное оформление этой стороны становится основной
+ * операцией заявки, прежняя основная — повторным оформлением (автоотгрузка
+ * помечается на удаление).
+ */
+export const TransferMakePrimarySchema = z.object({
+  side: TransferLinkSideSchema,
+  operationId: z.string().uuid(),
+});
+export type TransferMakePrimary = z.infer<typeof TransferMakePrimarySchema>;
+
+// ─── Позиции из Excel (этап 1c) ─────────────────────────────────────────────
+
+/**
+ * Разобранная строка шаблона. Сервер ничего не сохраняет: форма показывает строки
+ * с ошибками, человек их правит, сохраняется заявка целиком. unit — код из
+ * справочника единиц (null — не найдена, исходное значение в unitRaw).
+ */
+export const TransferItemsImportRowSchema = z.object({
+  rowNo: z.number().int(),
+  nameRaw: z.string(),
+  unit: z.string().nullable(),
+  unitRaw: z.string(),
+  qty: z.string().nullable(),
+  itemKind: ItemKindSchema,
+  inventoryNumber: z.string().nullable(),
+  serialNumber: z.string().nullable(),
+  comment: z.string().nullable(),
+  errors: z.array(z.string()),
+});
+export type TransferItemsImportRow = z.infer<typeof TransferItemsImportRowSchema>;
+
+export const TransferItemsImportResponseSchema = z.object({
+  rows: z.array(TransferItemsImportRowSchema),
+  withErrors: z.number().int(),
+});
+export type TransferItemsImportResponse = z.infer<typeof TransferItemsImportResponseSchema>;

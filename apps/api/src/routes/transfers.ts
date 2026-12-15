@@ -14,6 +14,9 @@ import {
   TransferLinkCandidatesQuerySchema,
   TransferLinkCandidatesResponseSchema,
   TransferLinkSchema,
+  TransferMakePrimarySchema,
+  TransferItemsImportResponseSchema,
+  TRANSFER_ATTACHMENT_MAX_BYTES,
   TransferReceiveSchema,
   TransferShipSchema,
   TransferApproveSchema,
@@ -36,6 +39,7 @@ import {
   loadTransferCard,
   rejectTransfer,
   transferSites,
+  transferVisible,
   updateTransfer,
   type CommandResult,
   type TransferActor,
@@ -47,6 +51,49 @@ import {
   receiveTransfer,
   shipTransfer,
 } from '../domain/transfers/facts.js';
+import { makePrimary, type CascadeTouched } from '../domain/transfers/cascade.js';
+import {
+  addAttachment,
+  readAttachment,
+  removeAttachment,
+} from '../domain/transfers/attachments.js';
+import { itemsTemplate, parseItemsXlsx } from '../domain/transfers/items-import.js';
+
+type MultipartFile = { filename: string; toBuffer: () => Promise<Buffer> };
+type MultipartRequest = {
+  file: (opts?: { limits?: { fileSize?: number; files?: number } }) => Promise<MultipartFile | undefined>;
+};
+
+/** Файл из multipart-запроса; превышение лимита — TransferError 413-подобный (400). */
+async function readUpload(req: unknown, maxBytes: number): Promise<MultipartFile & { buffer: Buffer }> {
+  let file: MultipartFile | undefined;
+  let buffer: Buffer;
+  try {
+    file = await (req as MultipartRequest).file({ limits: { fileSize: maxBytes, files: 1 } });
+    if (!file) throw new TransferError(400, 'no_file', 'Файл не приложен');
+    buffer = await file.toBuffer();
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code ?? '';
+    if (code === 'FST_REQ_FILE_TOO_LARGE') {
+      throw new TransferError(400, 'file_too_large', 'Файл больше 20 МБ');
+    }
+    if (code === 'FST_INVALID_MULTIPART_CONTENT_TYPE') {
+      throw new TransferError(400, 'no_file', 'Файл не приложен');
+    }
+    throw err;
+  }
+  return { ...file, buffer };
+}
+
+/** Content-Disposition с именем в UTF-8 (RFC 5987). */
+function disposition(kind: 'inline' | 'attachment', fileName: string): string {
+  const ascii = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(fileName).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
 
 const IdParams = z.object({ id: z.string().uuid() });
 
@@ -88,6 +135,39 @@ export async function notifyTransferOfOperation(
   }
   if (r.auto_id) {
     publishEvent(app, { type: 'shipment_updated', entityId: r.auto_id, siteId: r.from_site_id, ts });
+  }
+}
+
+/**
+ * После удаления или восстановления операции по заявке (одиночного или массового):
+ * событие заявки обоим объектам и события о затронутых каскадом операциях —
+ * автоотгрузке, помеченной, восстановленной или удалённой вместе с приёмкой.
+ */
+export function notifyTransferCascade(
+  app: FastifyInstance,
+  transfer: { id: string; fromSiteId: string; toSiteId: string } | null,
+  touched: CascadeTouched,
+): void {
+  if (!transfer) return;
+  const ts = new Date().toISOString();
+  for (const siteId of new Set([transfer.fromSiteId, transfer.toSiteId])) {
+    publishEvent(app, { type: 'transfer_updated', entityId: transfer.id, siteId, ts });
+  }
+  for (const op of touched.updated) {
+    publishEvent(app, {
+      type: op.kind === 'delivery' ? 'delivery_updated' : 'shipment_updated',
+      entityId: op.id,
+      siteId: op.siteId,
+      ts,
+    });
+  }
+  for (const op of touched.deleted) {
+    publishEvent(app, {
+      type: op.kind === 'delivery' ? 'delivery_deleted' : 'shipment_deleted',
+      entityId: op.id,
+      siteId: op.siteId,
+      ts,
+    });
   }
 }
 
@@ -309,6 +389,111 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   );
   fact('/api/v1/transfers/:id/link', TransferLinkSchema, null, (id, input, actor) =>
     linkTransfer(app.db, id, input, actor),
+  );
+  // ─── Вложения и позиции из Excel (1c) ───────────────────────────────────
+
+  r.post(
+    '/api/v1/transfers/:id/attachments',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      schema: { params: IdParams, response: { 200: TransferSchema, ...errorResponses } },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'edit');
+      const actor = actorOf(req);
+      try {
+        const file = await readUpload(req, TRANSFER_ATTACHMENT_MAX_BYTES);
+        const result = await addAttachment(
+          app.db,
+          req.params.id,
+          { fileName: file.filename, buffer: file.buffer },
+          actor,
+        );
+        await notify(result);
+        return cardOrNotFound(reply, req.params.id, actor);
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
+  r.delete(
+    '/api/v1/transfers/:id/attachments/:attachmentId',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      schema: {
+        params: z.object({ id: z.string().uuid(), attachmentId: z.string().uuid() }),
+        response: { 200: TransferSchema, ...errorResponses },
+      },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'edit');
+      const actor = actorOf(req);
+      try {
+        const result = await removeAttachment(app.db, req.params.id, req.params.attachmentId, actor);
+        await notify(result);
+        return cardOrNotFound(reply, req.params.id, actor);
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
+  r.get(
+    '/api/v1/transfers/:id/attachments/:attachmentId/file',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'inspector_kpp', 'monitor')],
+      schema: { params: z.object({ id: z.string().uuid(), attachmentId: z.string().uuid() }) },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'view');
+      const actor = actorOf(req);
+      if (!(await transferVisible(app.db, req.params.id, actor))) {
+        return reply.code(404).send({ error: 'not_found', message: 'Перемещение не найдено' });
+      }
+      const file = await readAttachment(app.db, req.params.id, req.params.attachmentId);
+      if (!file) return reply.code(404).send({ error: 'attachment_not_found', message: 'Файл не найден' });
+      const inline = file.mime === 'application/pdf' || file.mime.startsWith('image/');
+      return reply
+        .header('content-type', file.mime)
+        .header('content-disposition', disposition(inline ? 'inline' : 'attachment', file.fileName))
+        .header('cache-control', 'private, max-age=300')
+        .send(file.body);
+    },
+  );
+
+  r.get(
+    '/api/v1/transfers/items-template.xlsx',
+    { preHandler: [app.authenticate, app.authorize('admin', 'manager')] },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'create');
+      return reply
+        .header('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        .header('content-disposition', disposition('attachment', 'Шаблон позиций перемещения.xlsx'))
+        .send(await itemsTemplate());
+    },
+  );
+
+  r.post(
+    '/api/v1/transfers/items-import',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      schema: { response: { 200: TransferItemsImportResponseSchema, ...errorResponses } },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'create');
+      try {
+        const file = await readUpload(req, 5 * 1024 * 1024);
+        return await parseItemsXlsx(app.db, file.buffer);
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
+  // «Сделать основной» (1b-III): право — правка операций своей стороны, как у привязки.
+  fact('/api/v1/transfers/:id/make-primary', TransferMakePrimarySchema, null, (id, input, actor) =>
+    makePrimary(app.db, id, input, actor),
   );
 
   r.get(

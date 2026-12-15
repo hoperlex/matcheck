@@ -27,6 +27,7 @@ import {
   hasMaterialsFilters,
   panelPatch,
   readMaterialsFilters,
+  movementTypeQuery,
   resetPatch,
   typesParam,
   type MovementType,
@@ -155,9 +156,11 @@ export default function MaterialsPage() {
       if (siteIds.length) qs.set('siteId', siteIds.join(','));
       if (contractorIds.length) qs.set('contractorId', contractorIds.join(','));
       if (q) qs.set('q', q);
-      // Один выбранный тип сужает выборку на сервере; оба (или ни одного) —
-      // значит показываем всё.
-      if (types.length === 1 && types[0]) qs.set('type', types[0]);
+      // Выбранные виды строк сужают выборку на сервере; все (или ни одного) —
+      // значит показываем всё (materialsFilters.movementTypeQuery).
+      const byType = movementTypeQuery(types);
+      if (byType.type) qs.set('type', byType.type);
+      if (byType.kinds) qs.set('kinds', byType.kinds);
       if (dateRange.from) qs.set('dateFrom', `${dateRange.from}T00:00:00.000Z`);
       if (dateRange.to) qs.set('dateTo', `${dateRange.to}T23:59:59.999Z`);
       if (docDateRange.from) qs.set('docDateFrom', docDateRange.from);
@@ -330,7 +333,9 @@ export default function MaterialsPage() {
                 title: 'Тип',
                 options: [
                   { value: 'intake', label: TYPE_LABELS.intake.label },
+                  { value: 'intake_transfer', label: TRANSFER_LABELS.in.label },
                   { value: 'shipment', label: TYPE_LABELS.shipment.label },
+                  { value: 'shipment_transfer', label: TRANSFER_LABELS.out.label },
                 ],
               }),
               filteredValue: types.length ? types : null,
@@ -350,6 +355,18 @@ export default function MaterialsPage() {
                         старое · получатель не указан
                       </Typography.Text>
                     )}
+                    {r.transferId && r.transferDisplayId ? (
+                      // П-N — карточка перемещения; клик по строке — сама операция.
+                      <a
+                        style={{ fontSize: 12 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate(`/operations?type=transfer&transfer=${r.transferId}`);
+                        }}
+                      >
+                        П-{r.transferDisplayId}
+                      </a>
+                    ) : null}
                     {targetId && (
                       <Tooltip title="Фото">
                         <Button
@@ -387,7 +404,21 @@ export default function MaterialsPage() {
                 value: siteIds,
                 onApply: (ids) => updateFilters({ siteIds: ids }),
               }),
-              render: (_: unknown, r: UnifiedRow) => `${r.siteCode} · ${r.siteName}`,
+              render: (_: unknown, r: UnifiedRow) => (
+                <div>
+                  <div>
+                    {r.siteCode} · {r.siteName}
+                  </div>
+                  {r.transfer && r.counterSiteCode ? (
+                    // Вторая сторона перемещения: откуда пришло или куда ушло.
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {r.transfer === 'in' ? 'с ' : 'на '}
+                      {r.counterSiteCode}
+                      {r.counterMolName ? ` · ${r.counterMolName}` : ''}
+                    </Typography.Text>
+                  ) : null}
+                </div>
+              ),
             },
             {
               title: 'Материал',

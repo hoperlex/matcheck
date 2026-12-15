@@ -27,6 +27,7 @@ import {
 } from '../../db/schema.js';
 import type { transferItems } from '../../db/schema.js';
 import { appendTransferEvent } from './events.js';
+import { markShipmentPendingBySystem } from './pending.js';
 import {
   PURPOSE_TRANSFER,
   createAutoShipment,
@@ -82,16 +83,15 @@ export async function linkForCreate(
   const primary = kind === 'delivery' ? facts.delivery : facts.shipment;
   let duplicate = !!primary;
   if (kind === 'shipment' && facts.shipment?.auto && actorUserId) {
-    const now = new Date();
-    await tx
-      .update(shipments)
-      .set({
-        pendingDeletionAt: now,
-        pendingDeletionByUserId: actorUserId,
-        pendingDeletionReason: 'Заменена фактической отгрузкой с планшета',
-        updatedAt: now,
-      })
-      .where(eq(shipments.id, facts.shipment.id));
+    await markShipmentPendingBySystem(
+      tx,
+      transferId,
+      facts.shipment.id,
+      new Date(),
+      actorUserId,
+      'Заменена фактической отгрузкой с планшета',
+      { auto: true, cause: 'replaced_by_tablet' },
+    );
     duplicate = false;
   }
   const items = await ensureAssets(tx, await loadItems(tx, transferId));
@@ -387,7 +387,7 @@ export async function afterOperationWrite(
 }
 
 /** Строки автоотгрузки следуют за принятым количеством этой приёмки. */
-async function followAutoShipment(
+export async function followAutoShipment(
   tx: Tx,
   shipmentId: string,
   deliveryId: string,

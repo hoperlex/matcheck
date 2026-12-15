@@ -684,6 +684,18 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
       { page: 'operations.deliveries', action: 'edit' },
     ]),
   ],
+  ['POST /api/v1/transfers/:id/attachments', st('operations.transfers', 'edit')],
+  ['DELETE /api/v1/transfers/:id/attachments/:attachmentId', st('operations.transfers', 'edit')],
+  ['GET /api/v1/transfers/:id/attachments/:attachmentId/file', st('operations.transfers', 'view')],
+  ['GET /api/v1/transfers/items-template.xlsx', st('operations.transfers', 'create')],
+  ['POST /api/v1/transfers/items-import', st('operations.transfers', 'create')],
+  [
+    'POST /api/v1/transfers/:id/make-primary',
+    inHandler('Сторона в теле: основной становится отгрузка или приёмка.', [
+      { page: 'operations.shipments', action: 'edit' },
+      { page: 'operations.deliveries', action: 'edit' },
+    ]),
+  ],
   ['POST /api/v1/shipments/:id/unmark-deletion', st('operations.shipments', 'delete')],
   [
     'POST /api/v1/shipments/bulk-mark-deletion',

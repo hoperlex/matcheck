@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { notifyTransferOfOperation } from './transfers.js';
+import { notifyTransferCascade, notifyTransferOfOperation } from './transfers.js';
 import { siteInScope, siteScopeCondition, siteScopeOf } from '../lib/site-scope.js';
 import {
   and,
@@ -79,6 +79,7 @@ import {
   statuses,
   suppliers,
   users,
+  transfers as transfersTable,
 } from '../db/schema.js';
 import {
   getStatusCodeById,
@@ -113,6 +114,15 @@ import {
 } from '../domain/operations/item-origin.js';
 import { decideUnitsFromDocument, type DocumentItemUnit } from '../domain/operations/item-units.js';
 import { isMobileClient } from '../lib/client-type.js';
+import {
+  afterOperationHardDeleted,
+  afterOperationMarked,
+  afterOperationUnmarked,
+  beforeOperationHardDeleted,
+  beforeOperationUnmarked,
+  inOperationTx,
+  mergeTouched,
+} from '../domain/transfers/cascade.js';
 import {
   buildOperationSourceDocuments,
   SOURCE_DOCUMENT_SUMMARY_COLUMNS,
@@ -422,10 +432,12 @@ function selectDeliveryHeaders(app: any) {
   const supplierCp = alias(counterparties, 'supplier_cp');
   const contractorCp = alias(counterparties, 'contractor_cp');
   const recipientMol = alias(responsiblePersons, 'delivery_mol');
+  const transferRow = alias(transfersTable, 'delivery_transfer');
   return app.db
     .select({
       d: deliveries,
       s: statuses,
+      transferDisplayId: transferRow.displayId,
       molEmail: users.email,
       pendingEmail: pendingUser.email,
       reviewEmail: reviewUser.email,
@@ -477,12 +489,14 @@ function selectDeliveryHeaders(app: any) {
     .leftJoin(deliverySite, eq(deliveries.siteId, deliverySite.id))
     .leftJoin(supplierCp, eq(deliveries.supplierId, supplierCp.id))
     .leftJoin(contractorCp, eq(deliveries.contractorId, contractorCp.id))
-    .leftJoin(recipientMol, eq(deliveries.recipientMolId, recipientMol.id));
+    .leftJoin(recipientMol, eq(deliveries.recipientMolId, recipientMol.id))
+    .leftJoin(transferRow, eq(deliveries.transferId, transferRow.id));
 }
 
 type DeliveryHeaderRow = {
   d: typeof deliveries.$inferSelect;
   s: StatusRow;
+  transferDisplayId?: number | null;
   molEmail: string | null;
   pendingEmail: string | null;
   reviewEmail: string | null;
@@ -739,6 +753,10 @@ function assembleDeliveryDto(
     sourceShipmentShippedAt: r.srcShippedAt?.toISOString() ?? null,
     sourceShipmentSiteId: r.srcSiteId,
     sourceShipmentSiteCode: r.srcSiteCode,
+    transfer:
+      d.transferId && r.transferDisplayId != null
+        ? { id: d.transferId, displayId: Number(r.transferDisplayId), duplicate: d.transferDuplicate }
+        : null,
     items: mappedItems,
     photos: mappedPhotos,
     // Волна 1B — предподсчёты для списка «Операции» (см. DeliverySchema).
@@ -2247,18 +2265,31 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       //     в этот момент задание не теряет (в отличие от прежнего sync-удаления).
       //  3) touchSourceDocuments — в ТОЙ ЖЕ транзакции (touch.ts требует tx):
       //     /sync вернёт привязанные УПД в Inbox инспектора.
-      await app.db.transaction(async (tx) => {
+      //  4) Перемещение (1b-III): заявка блокируется первой (inOperationTx); до
+      //     DELETE уходят автоотгрузки этой приёмки — иначе FK SET NULL сделал бы
+      //     их «настоящими»; статус заявки пересчитывается после.
+      const cascade = await inOperationTx(app.db, 'delivery', req.params.id, async (tx, transfer) => {
         const locked = await tx
           .select({ id: deliveries.id })
           .from(deliveries)
           .where(eq(deliveries.id, req.params.id))
           .for('update')
           .limit(1);
-        if (locked.length === 0) return; // удалена конкурентно — no-op
+        if (locked.length === 0) return null; // удалена конкурентно — no-op
         // Группа приёмок: выводим приёмку под её же блокировкой (порядок
         // «приёмка → группа»), группа из двух распускается. Каскад FK снял бы
         // членство и сам, но оставил бы группу из одной приёмки.
         await detachDeliveries(tx, [req.params.id]);
+        const touched = transfer
+          ? await beforeOperationHardDeleted(
+              tx,
+              transfer,
+              'delivery',
+              req.params.id,
+              req.user?.id ?? null,
+              isMobileClient(req) ? 'tablet' : 'portal',
+            )
+          : null;
 
         const photos = await tx
           .select({ s3Key: deliveryPhotos.s3Key, thumbS3Key: deliveryPhotos.thumbS3Key })
@@ -2294,6 +2325,9 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         }
         await touchSourceDocuments({ db: tx }, attachedSdIds);
         await tx.delete(deliveries).where(eq(deliveries.id, req.params.id));
+        if (!transfer || !touched) return null;
+        await afterOperationHardDeleted(tx, transfer);
+        return { transfer, touched };
       });
       publishEvent(app, {
         type: 'delivery_deleted',
@@ -2301,6 +2335,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         siteId: existing.siteId,
         ts: new Date().toISOString(),
       });
+      if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       return { ok: true as const };
     },
   );
@@ -2360,15 +2395,18 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       // Транзакция ради группы приёмок: помеченная на удаление выходит из
       // группы (восстановление её не возвращает). UPDATE блокирует строку,
       // затем группа — порядок «приёмка → группа» общий для всех путей.
-      await app.db.transaction(async (tx) => {
+      // Перемещение (1b-III): заявка блокируется первой, автоотгрузка этой приёмки
+      // помечается вместе с ней, статус заявки пересчитывается.
+      const markedAt = new Date();
+      const cascade = await inOperationTx(app.db, 'delivery', existing.id, async (tx, transfer) => {
         await tx
           .update(deliveries)
           .set({
-            pendingDeletionAt: new Date(),
+            pendingDeletionAt: markedAt,
             pendingDeletionByUserId: req.user?.id ?? null,
             pendingDeletionReason: req.body.reason ?? null,
             version: drSql`${deliveries.version} + 1`,
-            updatedAt: new Date(),
+            updatedAt: markedAt,
           })
           .where(eq(deliveries.id, existing.id));
         await detachDeliveries(tx, [existing.id]);
@@ -2381,6 +2419,17 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           actorUserId: req.user?.id ?? null,
           reason: 'pending_deletion',
         });
+        if (!transfer) return null;
+        const touched = await afterOperationMarked(
+          tx,
+          transfer,
+          'delivery',
+          existing.id,
+          markedAt,
+          req.user?.id ?? null,
+          isMobileClient(req) ? 'tablet' : 'portal',
+        );
+        return { transfer, touched };
       });
       const dto = await buildDeliveryDto(app, existing.id, req.user?.role);
       if (!dto) return reply.code(404).send({ error: 'not_found' });
@@ -2390,6 +2439,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         siteId: existing.siteId,
         ts: new Date().toISOString(),
       });
+      if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       return dto;
     },
   );
@@ -2442,16 +2492,37 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         });
       }
 
-      await app.db
-        .update(deliveries)
-        .set({
-          pendingDeletionAt: null,
-          pendingDeletionByUserId: null,
-          pendingDeletionReason: null,
-          version: drSql`${deliveries.version} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(deliveries.id, existing.id));
+      // Перемещение (1b-III): место основной уже занято → восстановленная приёмка
+      // становится повторным оформлением (без 409); основная подтверждённая —
+      // автоотгрузка возвращается.
+      const cascade = await inOperationTx(app.db, 'delivery', existing.id, async (tx, transfer) => {
+        const pre = transfer
+          ? await beforeOperationUnmarked(tx, transfer, 'delivery', existing.id, req.user?.id ?? null)
+          : null;
+        await tx
+          .update(deliveries)
+          .set({
+            pendingDeletionAt: null,
+            pendingDeletionByUserId: null,
+            pendingDeletionReason: null,
+            ...(pre?.patch ?? {}),
+            version: drSql`${deliveries.version} + 1`,
+            updatedAt: new Date(),
+          })
+          .where(eq(deliveries.id, existing.id));
+        if (!transfer) return null;
+        const after = await afterOperationUnmarked(
+          tx,
+          transfer,
+          'delivery',
+          existing.id,
+          existing.pendingDeletionAt,
+          req.user?.id ?? null,
+          isMobileClient(req) ? 'tablet' : 'portal',
+        );
+        return { transfer, touched: mergeTouched(pre?.touched, after) };
+      });
+      if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       const dto = await buildDeliveryDto(app, existing.id, req.user?.role);
       if (!dto) return reply.code(404).send({ error: 'not_found' });
       publishEvent(app, {
@@ -2513,15 +2584,17 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           }
           // Как у одиночной пометки: приёмка выходит из группы в той же
           // транзакции, что и сама пометка.
-          await app.db.transaction(async (tx) => {
+          // Перемещение — как у одиночной пометки: автоотгрузка помечается вместе.
+          const markedAt = new Date();
+          const cascade = await inOperationTx(app.db, 'delivery', id, async (tx, transfer) => {
             await tx
               .update(deliveries)
               .set({
-                pendingDeletionAt: new Date(),
+                pendingDeletionAt: markedAt,
                 pendingDeletionByUserId: req.user?.id ?? null,
                 pendingDeletionReason: null,
                 version: drSql`${deliveries.version} + 1`,
-                updatedAt: new Date(),
+                updatedAt: markedAt,
               })
               .where(eq(deliveries.id, id));
             await detachDeliveries(tx, [id]);
@@ -2531,6 +2604,16 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
               actorUserId: req.user?.id ?? null,
               reason: 'pending_deletion',
             });
+            if (!transfer) return null;
+            const touched = await afterOperationMarked(
+              tx,
+              transfer,
+              'delivery',
+              id,
+              markedAt,
+              req.user?.id ?? null,
+            );
+            return { transfer, touched };
           });
           publishEvent(app, {
             type: 'delivery_updated',
@@ -2538,6 +2621,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             siteId: existing.siteId,
             ts: new Date().toISOString(),
           });
+          if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
           deleted.push(id);
         } catch (err) {
           req.log.error({ err, id }, 'bulk-mark-deletion: failed');
@@ -2595,22 +2679,40 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             skipped.push({ id, reason: 'not_pending' });
             continue;
           }
-          await app.db
-            .update(deliveries)
-            .set({
-              pendingDeletionAt: null,
-              pendingDeletionByUserId: null,
-              pendingDeletionReason: null,
-              version: drSql`${deliveries.version} + 1`,
-              updatedAt: new Date(),
-            })
-            .where(eq(deliveries.id, id));
+          // Перемещение — как у одиночного снятия пометки.
+          const cascade = await inOperationTx(app.db, 'delivery', id, async (tx, transfer) => {
+            const pre = transfer
+              ? await beforeOperationUnmarked(tx, transfer, 'delivery', id, req.user?.id ?? null)
+              : null;
+            await tx
+              .update(deliveries)
+              .set({
+                pendingDeletionAt: null,
+                pendingDeletionByUserId: null,
+                pendingDeletionReason: null,
+                ...(pre?.patch ?? {}),
+                version: drSql`${deliveries.version} + 1`,
+                updatedAt: new Date(),
+              })
+              .where(eq(deliveries.id, id));
+            if (!transfer) return null;
+            const after = await afterOperationUnmarked(
+              tx,
+              transfer,
+              'delivery',
+              id,
+              existing.pendingDeletionAt,
+              req.user?.id ?? null,
+            );
+            return { transfer, touched: mergeTouched(pre?.touched, after) };
+          });
           publishEvent(app, {
             type: 'delivery_updated',
             entityId: id,
             siteId: existing.siteId,
             ts: new Date().toISOString(),
           });
+          if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
           deleted.push(id);
         } catch (err) {
           req.log.error({ err, id }, 'bulk-unmark-deletion: failed');
@@ -2663,7 +2765,9 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           // одиночном DELETE, Волна 1D): FOR UPDATE блокирует конкурентную
           // загрузку фото, S3-ключи собираются под блокировкой и пишутся в
           // s3_cleanup_outbox, touch — в той же транзакции. Синхронного S3 нет.
-          const done = await app.db.transaction(async (tx) => {
+          // Перемещение — как у одиночного удаления: заявка первой, автоотгрузки
+          // приёмки удаляются до неё, статус заявки пересчитывается.
+          const done = await inOperationTx(app.db, 'delivery', id, async (tx, transfer) => {
             const locked = await tx
               .select({ id: deliveries.id })
               .from(deliveries)
@@ -2673,6 +2777,9 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             if (locked.length === 0) return false; // удалена конкурентно
             // Как у одиночного удаления: вывести из группы под блокировкой приёмки.
             await detachDeliveries(tx, [id]);
+            const touched = transfer
+              ? await beforeOperationHardDeleted(tx, transfer, 'delivery', id, req.user?.id ?? null)
+              : null;
 
             const photos = await tx
               .select({ s3Key: deliveryPhotos.s3Key, thumbS3Key: deliveryPhotos.thumbS3Key })
@@ -2705,6 +2812,10 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             }
             await touchSourceDocuments({ db: tx }, attachedSdIds);
             await tx.delete(deliveries).where(eq(deliveries.id, id));
+            if (transfer && touched) {
+              await afterOperationHardDeleted(tx, transfer);
+              return { transfer, touched };
+            }
             return true;
           });
           if (!done) {
@@ -2717,6 +2828,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
             siteId: existing.siteId,
             ts: new Date().toISOString(),
           });
+          if (done !== true) notifyTransferCascade(app, done.transfer, done.touched);
           deleted.push(id);
         } catch (err) {
           req.log.error({ err, id }, 'bulk-hard-delete: failed');

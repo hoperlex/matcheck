@@ -38,6 +38,7 @@ import {
   shipments,
   sites,
   statuses,
+  transferAttachments,
   transferEvents,
   transferItems,
   transfers,
@@ -352,6 +353,16 @@ export async function storeState(tx: Tx, t: TransferRow, next: TransferState): P
     .update(transfers)
     .set({ state: next, updatedAt: new Date() })
     .where(eq(transfers.id, t.id));
+}
+
+/** Заявка есть и видна пользователю (объект откуда или куда — в его скоупе). */
+export async function transferVisible(db: DbOrTx, id: string, actor: TransferActor): Promise<boolean> {
+  const [t] = await db
+    .select({ fromSiteId: transfers.fromSiteId, toSiteId: transfers.toSiteId })
+    .from(transfers)
+    .where(eq(transfers.id, id))
+    .limit(1);
+  return !!t && inScope(transferSiteScope(actor), t);
 }
 
 export async function lockTransfer(tx: Tx, id: string, actor: TransferActor): Promise<TransferRow> {
@@ -851,7 +862,7 @@ export async function loadTransferCard(
   const [t] = await db.select().from(transfers).where(eq(transfers.id, id)).limit(1);
   if (!t || !inScope(transferSiteScope(actor), t)) return null;
 
-  const [siteRows, items, facts, events] = await Promise.all([
+  const [siteRows, items, facts, events, attachments] = await Promise.all([
     db
       .select({ id: sites.id, code: sites.code, name: sites.name })
       .from(sites)
@@ -867,8 +878,29 @@ export async function loadTransferCard(
       .from(transferEvents)
       .where(eq(transferEvents.transferId, id))
       .orderBy(asc(transferEvents.id)),
+    db
+      .select()
+      .from(transferAttachments)
+      .where(and(eq(transferAttachments.transferId, id), isNull(transferAttachments.deletedAt)))
+      .orderBy(asc(transferAttachments.createdAt)),
   ]);
-  const [shipped, received, uNames, mNames, contractor] = await Promise.all([
+  const dupRows = [
+    ...(await db.execute<{
+      side: 'shipment' | 'delivery';
+      id: string;
+      display_id: string | number;
+      status_code: string;
+    }>(sql`
+      SELECT 'shipment' AS side, s.id, s.display_id, st.code AS status_code
+        FROM shipments s JOIN statuses st ON st.id = s.status_id
+       WHERE s.transfer_id = ${id} AND s.transfer_duplicate AND s.pending_deletion_at IS NULL
+      UNION ALL
+      SELECT 'delivery' AS side, d.id, d.display_id, st.code AS status_code
+        FROM deliveries d JOIN statuses st ON st.id = d.status_id
+       WHERE d.transfer_id = ${id} AND d.transfer_duplicate AND d.pending_deletion_at IS NULL
+      ORDER BY 3`)),
+  ];
+  const [shipped, received, uNames, mNames, contractor, dupQty] = await Promise.all([
     qtyByItem(db, 'shipment', facts.shipment?.id ?? null),
     qtyByItem(db, 'delivery', facts.delivery?.id ?? null),
     userNames(db, [
@@ -877,6 +909,7 @@ export async function loadTransferCard(
       t.rejectedByUserId,
       t.cancelledByUserId,
       ...events.map((e) => e.actorUserId),
+      ...attachments.map((a) => a.uploadedByUserId),
     ]),
     molNames(db, [t.fromMolId, t.toMolId, ...events.map((e) => e.molId)]),
     t.contractorCustomerId
@@ -886,6 +919,7 @@ export async function loadTransferCard(
           .where(eq(customerCounterparties.id, t.contractorCustomerId))
           .limit(1)
       : Promise.resolve([]),
+    Promise.all(dupRows.map((d) => qtyByItem(db, d.side, d.id))),
   ]);
   const site = (sid: string) => {
     const s = siteRows.find((r) => r.id === sid);
@@ -956,7 +990,22 @@ export async function loadTransferCard(
     cancelledReason: t.cancelledReason,
     shipment: facts.shipment,
     delivery: facts.delivery,
+    duplicates: dupRows.map((d, i) => ({
+      side: d.side,
+      id: d.id,
+      displayId: Number(d.display_id),
+      statusCode: d.status_code,
+      qty: Object.fromEntries(dupQty[i]!.byItem),
+    })),
     items: itemDtos,
+    attachments: attachments.map((a) => ({
+      id: a.id,
+      fileName: a.fileName,
+      mime: a.mime,
+      sizeBytes: a.sizeBytes,
+      uploadedBy: ref(a.uploadedByUserId, uNames),
+      uploadedAt: iso(a.uploadedAt ?? a.createdAt)!,
+    })),
     events: eventDtos,
     allowedActions: allowedActionsFor(actor, t, state, facts),
   };

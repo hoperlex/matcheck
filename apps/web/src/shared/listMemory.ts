@@ -37,10 +37,20 @@ const SECTION_ROOTS = [
  * запоминается: переход на карточку извне (из Истории, колокольчика, заказа)
  * иначе затёр бы фильтры «Операций» адресом без них.
  */
-const CARD_KEYS = ['delivery', 'shipment', 'new'] as const;
+// transfer / newTransfer — карточка и форма перемещения (вкладка «Перемещения»).
+const CARD_KEYS = ['delivery', 'shipment', 'new', 'transfer', 'newTransfer'] as const;
 
 /** Всё, что относится к открытой карточке, — снимается при возврате к списку. */
-const CARD_PARAM_KEYS = ['delivery', 'shipment', 'new', 'manual', 'upd', 'from'] as const;
+const CARD_PARAM_KEYS = [
+  'delivery',
+  'shipment',
+  'new',
+  'manual',
+  'upd',
+  'from',
+  'transfer',
+  'newTransfer',
+] as const;
 
 /**
  * Параметры, у которых в «Операциях» своё значение на каждой вкладке
@@ -164,7 +174,10 @@ function buildUrl(pathname: string, params: URLSearchParams): string {
   return qs ? `${pathname}?${qs}` : pathname;
 }
 
-function operationsTabKey(params: URLSearchParams): string {
+function operationsTabKey(params: URLSearchParams): string | null {
+  // У «Перемещений» свои параметры списка (t*), память вкладок приёмки и
+  // отгрузки они не трогают — иначе переход туда стирал бы её.
+  if (params.get('type') === 'transfer') return null;
   const type: OperationType = params.get('type') === 'shipment' ? 'shipment' : 'delivery';
   const tab: OperationsTab = params.get('tab') === 'accepted' ? 'accepted' : 'expected';
   return `${type}:${tab}`;
@@ -190,7 +203,8 @@ export function recordListUrl(pathname: string, search: string): void {
     for (const key of OPERATIONS_TAB_KEYS) {
       for (const value of params.getAll(key)) tabParams.append(key, value);
     }
-    memory.opsTabs[operationsTabKey(params)] = tabParams.toString();
+    const tabKey = operationsTabKey(params);
+    if (tabKey) memory.opsTabs[tabKey] = tabParams.toString();
   }
   save(memory);
 }
