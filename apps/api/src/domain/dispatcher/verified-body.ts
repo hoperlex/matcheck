@@ -736,6 +736,9 @@ function core(body: VerifiedBody, withExportLines: boolean) {
     vehiclePlate: body.vehiclePlate,
     site: { code: body.site.code, fotSiteId: body.site.fotSiteId },
     purpose: body.purpose,
+    // Поставщик приёмки. В ответе 1С шапку заменяет поставщик первой УПД
+    // (onec/v3.ts withSuppliers, решение 15.12.2026); из ядра не убирать —
+    // изменился бы отпечаток всех ②, и они стали бы устаревшими.
     supplier: body.supplier ? { inn: body.supplier.inn, kpp: body.supplier.kpp } : null,
     recipient: recipientCore(body.recipient),
     contract: contractCore(body.contract),

@@ -13,6 +13,7 @@
  *   - при выдаче любая причина, кроме deleted, проходит только со свежей ②;
  *     отсеянные строки курсор проходит;
  *   - тело — снимок плюс живые состояние выгрузки, корзина и пути файлов;
+ *     ФИО МОЛ и поставщик (шапка — из первой УПД) подставляются при выдаче;
  *   - по id, номеру, пачкой и файлами отдаётся только приёмка, видная 1С
  *     (onecVisibilityV3): без ② и без ack — `not_verified`.
  */
@@ -314,6 +315,85 @@ function withMolNames(
   };
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Текущие названия поставщиков УПД по ключу документа (`documents[].key`) — при
+ * выдаче. Снимки ② до выката 9341cd3 (07.12.2026) хранят `supplier.name: null`.
+ * Названия нет в хеше снимка (V3_EXCLUDED_PATHS): подстановка не меняет
+ * contentHash и очередь. `edo:<строка реестра>` — название из реестра ЭДО;
+ * `edo-import:` / `manual:<документ>` — из справочника, как export-loader.
+ * Названия нет — в ответе остаётся из снимка.
+ */
+export async function loadSupplierNames(
+  ex: Executor,
+  bodies: readonly OnecVerifiedBody[],
+): Promise<Map<string, string>> {
+  const registry = new Set<string>();
+  const docKeys = new Map<string, string[]>();
+  for (const b of bodies) {
+    for (const d of b.documents) {
+      const at = d.key.indexOf(':');
+      const kind = d.key.slice(0, at);
+      const id = d.key.slice(at + 1);
+      if (at < 0 || !UUID_RE.test(id)) continue;
+      if (kind === 'edo') registry.add(id);
+      else if (kind === 'edo-import' || kind === 'manual') docKeys.set(id, [...(docKeys.get(id) ?? []), d.key]);
+    }
+  }
+  const out = new Map<string, string>();
+  if (registry.size > 0) {
+    const rows = [
+      ...(await ex.execute(sql`
+        select x.id::text as id, NULLIF(BTRIM(x.supplier_name), '') as name
+          from edo_export_documents x
+         where x.id = any(${uuidList([...registry])})`)),
+    ] as { id: string; name: string | null }[];
+    for (const r of rows) if (r.name) out.set(`edo:${r.id}`, r.name);
+  }
+  if (docKeys.size > 0) {
+    const rows = [
+      ...(await ex.execute(sql`
+        select sd.id::text as id,
+               COALESCE(NULLIF(BTRIM(sdir.name), ''), NULLIF(BTRIM(scp.name), '')) as name
+          from source_documents sd
+          left join suppliers sdir on sdir.id = sd.supplier_directory_id
+          left join counterparties scp on scp.id = sd.supplier_id
+         where sd.id = any(${uuidList([...docKeys.keys()])})`)),
+    ] as { id: string; name: string | null }[];
+    for (const r of rows) {
+      if (!r.name) continue;
+      for (const key of docKeys.get(r.id) ?? []) out.set(key, r.name);
+    }
+  }
+  return out;
+}
+
+/**
+ * Поставщик для 1С — из УПД (решение владельца 15.12.2026; ручной выбор
+ * поставщика в приёмке на 1С не влияет):
+ *  - у каждой УПД название — текущее из `names` (loadSupplierNames), иначе из снимка;
+ *  - шапка `supplier` — поставщик первой УПД с ИНН (порядок `documents` — по ключу):
+ *    ИНН, КПП и название как у неё. Ни у одной УПД нет ИНН — шапка как в снимке.
+ * ИНН УПД — в ядре снимка (`supplierInn`), поэтому шапка ответа определяется
+ * хешем, хотя в ядре шапки — поставщик приёмки. Повторный вызов ничего не меняет.
+ */
+export function withSuppliers(
+  body: OnecVerifiedBody,
+  names: ReadonlyMap<string, string>,
+): OnecVerifiedBody {
+  const documents = body.documents.map((d) => {
+    const name = names.get(d.key) ?? d.supplier.name;
+    return name === d.supplier.name ? d : { ...d, supplier: { ...d.supplier, name } };
+  });
+  const main = documents.find((d) => d.supplier.inn?.trim());
+  return {
+    ...body,
+    supplier: main ? { inn: main.supplier.inn, kpp: main.supplier.kpp, name: main.supplier.name } : body.supplier,
+    documents,
+  };
+}
+
 export type DeliveriesReadV3Result = {
   snapshotAt: string;
   items: OnecDeliveryV3[];
@@ -400,14 +480,15 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
       if (raw) bodies.set(id, withCategoryDefaults(forOnec(raw)));
     }
     const molNames = await loadMolNames(tx, [...bodies.values()]);
+    const supplierNames = await loadSupplierNames(tx, [...bodies.values()]);
 
     const items: OnecDeliveryV3[] = [];
     for (const id of unique) {
       const h = byId.get(id);
       const base = bodies.get(id);
       if (!h || !base) continue;
-      // ФИО МОЛ — по molId из справочника (в хеше имени нет).
-      const body = withMolNames(base, molNames);
+      // ФИО МОЛ — по molId из справочника (в хеше имени нет); поставщик — из УПД.
+      const body = withSuppliers(withMolNames(base, molNames), supplierNames);
       const contentHash = h.snapshot ? h.snapshot_hash : null;
       items.push({
         ...withPaths(body, id),

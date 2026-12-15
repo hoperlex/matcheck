@@ -59,6 +59,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
   const accountId = randomUUID();
   const molId = randomUUID();
   const supplierCpId = randomUUID();
+  const otherCpId = randomUUID();
   let confirmedStatus = '';
   const created: string[] = [];
   const docs: string[] = [];
@@ -90,6 +91,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await sql`INSERT INTO users (id, email, password_hash, role) VALUES (${userId}, ${`onec3-${RUN}@t.local`}, 'x', 'monitor')`;
     await sql`INSERT INTO responsible_persons (id, full_name) VALUES (${molId}, 'МОЛ 1С v3')`;
     await sql`INSERT INTO counterparties (id, inn, name) VALUES (${supplierCpId}, '7716965027', 'ООО «Газобетон»')`;
+    await sql`INSERT INTO counterparties (id, inn, name) VALUES (${otherCpId}, '7700000017', 'ООО «Выбран вручную»')`;
     await sql`INSERT INTO service_accounts (id, client_id, name, secret_hash, scopes)
               VALUES (${accountId}, ${CLIENT_ID}, '1С v3', ${hashClientSecret(SECRET)},
                       string_to_array('onec.deliveries:read,onec.deliveries:ack', ','))`;
@@ -121,7 +123,7 @@ suite('выгрузка в 1С, версия 3: только проверенн�
     await sql`DELETE FROM responsible_persons WHERE id = ${molId}`;
     await sql`DELETE FROM entity_deletions WHERE entity_id = ANY(${created})`;
     await sql`DELETE FROM source_documents WHERE id = ANY(${docs})`;
-    await sql`DELETE FROM counterparties WHERE id = ${supplierCpId}`;
+    await sql`DELETE FROM counterparties WHERE id = ANY(${[supplierCpId, otherCpId]})`;
     await sql`DELETE FROM users WHERE id = ${userId}`;
     await sql`DELETE FROM sites WHERE id = ${siteId}`;
     await sql.end({ timeout: 5 });
@@ -380,6 +382,58 @@ suite('выгрузка в 1С, версия 3: только проверенн�
       expect(renamed.contentHash).toBe(body.contentHash);
     } finally {
       await sql`UPDATE responsible_persons SET full_name = 'МОЛ 1С v3' WHERE id = ${molId}`;
+    }
+  });
+
+  it('поставщик для 1С — из УПД: шапка и название (и в снимке без них), ручной выбор не влияет, хеш тот же', async () => {
+    const tok = await token();
+    const id = await delivery();
+    const { docId } = await manualUpd(id);
+    await sql`UPDATE source_documents SET supplier_id = ${supplierCpId} WHERE id = ${docId}`;
+    // Ручной поставщик приёмки с другим ИНН в 1С не уходит (решение владельца 15.12.2026).
+    await sql`UPDATE deliveries SET supplier_id = ${otherCpId} WHERE id = ${id}`;
+    await verify(id);
+    const party = { inn: '7716965027', kpp: null, name: 'ООО «Газобетон»' };
+    const body = await one(tok, id);
+    expect(body.supplier).toEqual(party);
+    expect(body.documents[0].supplier).toEqual(party);
+
+    // Снимок ② до 07.12 (22974): шапка пустая, у УПД нет названия. 1С получает
+    // поставщика из УПД, хеш тот же, ② не устаревает, очередь — как была.
+    const verification = sql`(SELECT dispatcher_verification_id FROM deliveries WHERE id = ${id})`;
+    await sql`UPDATE delivery_dispatcher_verifications
+         SET snapshot = jsonb_set(jsonb_set(snapshot, '{supplier}', 'null'), '{documents,0,supplier,name}', 'null')
+       WHERE id = ${verification}`;
+    const again = await one(tok, id);
+    expect(again.supplier).toEqual(party);
+    expect(again.documents[0].supplier).toEqual(party);
+    expect(again.contentHash).toBe(body.contentHash);
+    expect(again.dispatcher.stale).toBe(false);
+    expect(reasonOf(await queue(tok), id)).toBe('new');
+
+    // УПД реестра ЭДО: название — как в реестре, и в шапке тоже.
+    const edoAccountId = randomUUID();
+    const exportId = randomUUID();
+    await sql`INSERT INTO edo_accounts (id, provider, auth_mode, name, credentials_encrypted, box_id)
+              VALUES (${edoAccountId}, 'sbis', 'sbis_service_key', ${`СБИС v3 ${RUN}`}, '{}', ${`sbis-v3-${RUN}`})`;
+    try {
+      await sql`INSERT INTO edo_export_documents
+          (id, edo_account_id, message_id, entity_id, document_type, document_number, document_date,
+           supplier_inn, supplier_name, total_sum, vat_sum, content_category, status, s3_key, content_sha256,
+           size_bytes, received_at)
+        VALUES (${exportId}, ${edoAccountId}, ${`m-${exportId}`}, ${`e-${exportId}`}, 'UniversalTransferDocument',
+                '153', '2031-12-02', '7716965027', '  ООО "Стил-Лайт"  ', 90000, 15000, 'materials', 'stored',
+                ${`edo/${exportId}.xml`}, ${'c'.repeat(64)}, 100, '2031-12-02T09:00:00Z')`;
+      await sql`UPDATE delivery_dispatcher_verifications
+           SET snapshot = jsonb_set(snapshot, '{documents,0,key}', ${JSON.stringify(`edo:${exportId}`)}::jsonb)
+         WHERE id = ${verification}`;
+      const edo = await one(tok, id);
+      expect(edo.documents[0].supplier).toEqual({ inn: '7716965027', kpp: null, name: 'ООО "Стил-Лайт"' });
+      expect(edo.supplier).toEqual({ inn: '7716965027', kpp: null, name: 'ООО "Стил-Лайт"' });
+      expect(edo.contentHash).toBe(body.contentHash);
+    } finally {
+      await sql`DELETE FROM edo_export_documents WHERE id = ${exportId}`;
+      await sql`DELETE FROM edo_accounts WHERE id = ${edoAccountId}`;
     }
   });
 
