@@ -301,7 +301,7 @@ export async function findShareCandidates(
   const full = normalizeDocumentNumber(header.docNumber);
   const core = documentNumberCore(header.docNumber);
   const inns = validInns([header.supplierInn, ...header.sellerInns]).inns;
-  const sameSite = drSql`d.site_id = ${anchor.siteId} and d.pending_deletion_at is null and d.source_shipment_id is null`;
+  const sameSite = drSql`d.site_id = ${anchor.siteId} and d.pending_deletion_at is null and d.source_shipment_id is null and d.transfer_id is null`;
 
   const numberHit = (column: SQL) =>
     drSql`(${full ? drSql`${numberFullSql(column)} = ${full}` : drSql`false`} or ${core ? drSql`${numberCoreSql(column)} = ${core}` : drSql`false`})`;
@@ -632,6 +632,7 @@ export async function linkEdoDocumentToDeliveries(
       siteId: deliveries.siteId,
       pendingDeletionAt: deliveries.pendingDeletionAt,
       sourceShipmentId: deliveries.sourceShipmentId,
+      transferId: deliveries.transferId,
     })
     .from(deliveries)
     .where(inArray(deliveries.id, ids))
@@ -653,7 +654,7 @@ export async function linkEdoDocumentToDeliveries(
   if (otherSite.length) return { status: 'other_site', deliveries: otherSite };
   const pending = failing((row) => row.pendingDeletionAt !== null);
   if (pending.length) return { status: 'pending_deletion', deliveries: pending };
-  const fromShipment = failing((row) => row.sourceShipmentId !== null);
+  const fromShipment = failing((row) => row.sourceShipmentId !== null || row.transferId !== null);
   if (fromShipment.length) return { status: 'from_shipment', deliveries: fromShipment };
 
   // Группа приёмок — после приёмок и до ключей ЭДО: тот же порядок «приёмки →

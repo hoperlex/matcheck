@@ -15,6 +15,7 @@ export * from './assets.js';
 export * from './sites.js';
 export * from './units.js';
 export * from './shipments.js';
+export * from './transfers.js';
 export * from './reports.js';
 export * from './source-documents.js';
 export * from './statuses.js';

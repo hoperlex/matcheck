@@ -416,6 +416,7 @@ type DeliveryLockRow = {
   siteId: string;
   pendingDeletionAt: Date | null;
   sourceShipmentId: string | null;
+  transferId: string | null;
   recipientsPerDocument: boolean;
 };
 
@@ -426,6 +427,7 @@ async function lockDelivery(tx: Tx, deliveryId: string): Promise<DeliveryLockRow
       siteId: deliveries.siteId,
       pendingDeletionAt: deliveries.pendingDeletionAt,
       sourceShipmentId: deliveries.sourceShipmentId,
+      transferId: deliveries.transferId,
       recipientsPerDocument: deliveries.recipientsPerDocument,
     })
     .from(deliveries)
@@ -553,7 +555,7 @@ export async function setDeliveryContract(
         siteId: delivery.siteId,
       } as const;
     }
-    if (delivery.sourceShipmentId !== null) {
+    if (delivery.sourceShipmentId !== null || delivery.transferId !== null) {
       return {
         ok: false,
         status: 409,

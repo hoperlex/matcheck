@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { notifyTransferOfOperation } from './transfers.js';
 import { siteInScope, siteScopeCondition, siteScopeOf } from '../lib/site-scope.js';
 import {
   and,
@@ -72,6 +73,15 @@ import {
 import { decideUnitsFromDocument, type DocumentItemUnit } from '../domain/operations/item-units.js';
 import { isMobileClient } from '../lib/client-type.js';
 import {
+  afterOperationWrite,
+  linkForCreate,
+  lockTransferRow,
+  overridesForCreate,
+  overridesForUpdate,
+  shipmentForcedFields,
+  staleUpsertDecision,
+} from '../domain/transfers/upsert.js';
+import {
   buildOperationSourceDocuments,
   SOURCE_DOCUMENT_SUMMARY_COLUMNS,
   type SourceDocumentSummaryRow,
@@ -91,7 +101,6 @@ import {
 } from '../domain/operations/source-document-validation.js';
 import { canSeeReviewInMatrix } from '../lib/review.js';
 import { assertPermission } from '../lib/permissions/assert.js';
-import { syncPairedTransferDelivery } from '../domain/transfers/pair.js';
 import {
   innTakenMessage,
   resolveSupplierCounterparty,
@@ -1331,6 +1340,7 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
               inspectorId,
               req.user?.sessionId ?? null,
               unitModeFor(req, input.statusCode),
+              isMobileClient(req) ? 'tablet' : 'portal',
             );
           } else {
             await assertPermission(req, 'operations.shipments', 'edit');
@@ -1352,17 +1362,53 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
               });
             }
             if (input.baseVersion !== undefined && input.baseVersion !== existing.version) {
-              const server = await buildShipmentDto(app, existing.id, req.user?.role);
-              return reply.code(409).send({
-                error: 'conflict' as const,
-                serverVersion: existing.version,
-                server: server!,
-              });
+              // Отгрузка по заявке на перемещение с планшета (0172, принцип 8) — см.
+              // одноимённую ветку приёмки: сверка или применение вместо 409.
+              const decision =
+                existing.transferId && isMobileClient(req)
+                  ? await app.db.transaction(async (tx) => {
+                      await lockTransferRow(tx, existing.transferId!);
+                      return staleUpsertDecision(
+                        tx,
+                        'shipment',
+                        existing,
+                        input.items.map((i) => ({
+                          clientId: i.id ?? null,
+                          transferItemId: i.transferItemId ?? null,
+                          nameRaw: i.nameRaw,
+                          unit: i.unit,
+                          lineNo: i.lineNo,
+                          itemKind: i.itemKind,
+                          materialId: i.materialId ?? null,
+                          qtyPlanned: i.qtyPlanned ?? null,
+                        })),
+                        (idx) => input.items[idx]?.qtyActual,
+                        req.user?.id ?? null,
+                      );
+                    })
+                  : null;
+              if (decision === 'reconciled') {
+                const server = await buildShipmentDto(app, existing.id, req.user?.role);
+                if (!server) return reply.code(404).send({ error: 'not_found' });
+                return server;
+              }
+              if (decision !== 'apply') {
+                const server = await buildShipmentDto(app, existing.id, req.user?.role);
+                return reply.code(409).send({
+                  error: 'conflict' as const,
+                  serverVersion: existing.version,
+                  server: server!,
+                });
+              }
+              // Применить: сверка версии в самом UPDATE сняла бы решение обратно в 409.
+              input.baseVersion = undefined;
             }
             // Ручной вынос перемещением не бывает: перемещение заводит парную
             // приёмку, а её 1 этап на планшете требует госномер. is_manual после
             // создания не меняется, поэтому чтение вне транзакции гонки не даёт.
-            if (existing.isManual && input.kind === 'transfer') {
+            // Отгрузка, уже связанная с заявкой (привязка ручного выноса с портала),
+            // — перемещение по определению: вид задаёт заявка, не тело запроса.
+            if (existing.isManual && input.kind === 'transfer' && !existing.transferId) {
               return reply.code(422).send({
                 error: 'manual_transfer_forbidden',
                 message: MANUAL_TRANSFER_FORBIDDEN_MESSAGE,
@@ -1378,13 +1424,12 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
               // чтением existing и UPDATE менеджер не успел перенести запись.
               req.user?.role === 'inspector_kpp' ? existing.siteId : null,
               unitModeFor(req, input.statusCode),
+              isMobileClient(req) ? 'tablet' : 'portal',
             );
-          }
-          if (input.kind === 'transfer') {
-            await syncPairedTransferDelivery(app, input.id);
           }
           const dto = await buildShipmentDto(app, input.id, req.user?.role);
           if (!dto) return reply.code(404).send({ error: 'not_found' });
+          await notifyTransferOfOperation(app, 'shipment', dto.id);
           publishEvent(app, {
             type: 'shipment_updated',
             entityId: dto.id,
@@ -1409,12 +1454,11 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
           inspectorId,
           req.user?.sessionId ?? null,
           unitModeFor(req, input.statusCode),
+          isMobileClient(req) ? 'tablet' : 'portal',
         );
-        if (input.kind === 'transfer') {
-          await syncPairedTransferDelivery(app, created.id);
-        }
         const dto = await buildShipmentDto(app, created.id, req.user?.role);
         if (!dto) throw new Error('Shipment missing after create');
+        await notifyTransferOfOperation(app, 'shipment', dto.id);
         publishEvent(app, {
           type: 'shipment_updated',
           entityId: dto.id,
@@ -2539,6 +2583,8 @@ async function createShipment(
   createdBySessionId: string | null = null,
   /** Режим восстановления единицы измерения — см. createDelivery. */
   unitMode: 'off' | 'shadow' | 'on' = 'off',
+  /** Кто записывает — для истории перемещения (0172). */
+  source: 'tablet' | 'portal' = 'portal',
 ) {
   // «Ручной вынос» на мобиле — зеркало «Ручного внеса» для приёмок: инспектор
   // создаёт отгрузку сразу со статусом confirmed_mol (без выбора УПД, минуя
@@ -2568,6 +2614,19 @@ async function createShipment(
   // Атомарность: шапка + позиции + источники + touch УПД — одна транзакция
   // (симметрично createDelivery). Либо всё, либо ничего; контракт не меняется.
   return await app.db.transaction(async (tx: typeof app.db) => {
+    // Отгрузка по заявке на перемещение (0172): заявка блокируется до шапки, поля
+    // заявки (вид, «Куда», получатель) — от неё; по заявке уже есть основная
+    // отгрузка — повторное оформление для сверки.
+    const transferLink = await linkForCreate(
+      tx,
+      'shipment',
+      input.transferId,
+      input.siteId,
+      inspectorId,
+    );
+    const transferForced = transferLink
+      ? await shipmentForcedFields(tx, transferLink.transfer)
+      : null;
     const [created] = await tx
       .insert(shipments)
       .values({
@@ -2593,6 +2652,11 @@ async function createShipment(
           confirmedByMolAt: confirmedAtCandidate,
         }),
         createdBySessionId,
+        ...(transferForced ?? {}),
+        ...(transferLink && {
+          transferId: transferLink.transferId,
+          transferDuplicate: transferLink.duplicate,
+        }),
         version: 1,
       })
       .returning();
@@ -2650,6 +2714,20 @@ async function createShipment(
       }
       const unitByIndex =
         unitMode === 'on' ? new Map(unitDecisions.map((d) => [d.index, d.unit])) : new Map();
+      const transferOverrides = transferLink
+        ? overridesForCreate(
+            transferLink,
+            input.items.map((i) => ({
+              transferItemId: i.transferItemId ?? null,
+              nameRaw: i.nameRaw,
+              unit: i.unit,
+              lineNo: i.lineNo,
+              itemKind: i.itemKind,
+              materialId: i.materialId ?? null,
+              qtyPlanned: i.qtyPlanned ?? null,
+            })),
+          )
+        : null;
       await tx.insert(shipmentItems).values(
         input.items.map((i, idx) => ({
           shipmentId: created.id,
@@ -2679,6 +2757,7 @@ async function createShipment(
           vatSum: i.vatSum ?? null,
           volumeConfidence: i.volumeConfidence ?? null,
           groupName: i.groupName ?? null,
+          ...(transferOverrides?.[idx] ?? {}),
         })),
       );
     }
@@ -2700,6 +2779,14 @@ async function createShipment(
       // /sync. См. domain/sourceDocuments/touch.ts.
       await touchSourceDocuments({ db: tx }, input.sourceDocumentIds);
     }
+    if (transferLink) {
+      await afterOperationWrite(
+        tx,
+        transferLink.transferId,
+        { kind: 'shipment', id: created.id },
+        { actorUserId: inspectorId, source },
+      );
+    }
     return created;
   });
 }
@@ -2719,6 +2806,8 @@ async function updateShipment(
   expectedSiteId: string | null = null,
   /** Режим восстановления единицы измерения — см. updateDelivery. */
   unitMode: 'off' | 'shadow' | 'on' = 'off',
+  /** Кто записывает — для истории перемещения (0172). */
+  source: 'tablet' | 'portal' = 'portal',
 ) {
   const id = existing.id;
   // Защита от downgrade жизненного статуса. См. status-guard.ts:
@@ -2801,6 +2890,10 @@ async function updateShipment(
   // Атомарность update: статус/шапка + позиции + источники + touch УПД —
   // одна транзакция (симметрично updateDelivery).
   return await app.db.transaction(async (tx: typeof app.db) => {
+    // Отгрузка по заявке (0172): заявка — первой блокировкой; вид, «Куда» и
+    // получатель — от заявки, что бы ни прислал старый планшет.
+    const transferRow = existing.transferId ? await lockTransferRow(tx, existing.transferId) : null;
+    const transferForced = transferRow ? await shipmentForcedFields(tx, transferRow) : null;
     // keepReceiver — получателя в форме портала не правили (он сохраняется
     // отдельным PATCH): колонки получателя не пишем, а сочетание присланных вида
     // и «Куда» проверяем с ФАКТИЧЕСКИМ получателем под блокировкой строки —
@@ -2840,6 +2933,7 @@ async function updateShipment(
         }),
         destSiteId: input.destSiteId ?? null,
         supplierId: input.supplierId ?? null,
+        ...(transferForced ?? {}),
         vehiclePlate: input.vehiclePlate ?? null,
         driverName: input.driverName ?? null,
         shippedAt: input.shippedAt ? new Date(input.shippedAt) : null,
@@ -2983,6 +3077,24 @@ async function updateShipment(
     const unitByIndex =
       unitMode === 'on' ? new Map(unitDecisions.map((d) => [d.index, d.unit])) : new Map();
 
+    const transferOverrides = existing.transferId
+      ? await overridesForUpdate(
+          tx,
+          'shipment',
+          id,
+          existing.transferId,
+          itemsForInsert.map((i, idx) => ({
+            clientId: i.clientId,
+            transferItemId: input.items[idx]?.transferItemId ?? null,
+            nameRaw: i.nameRaw,
+            unit: i.unit,
+            lineNo: i.lineNo,
+            itemKind: i.itemKind,
+            materialId: i.materialId,
+            qtyPlanned: i.qtyPlanned,
+          })),
+        )
+      : null;
     await tx.delete(shipmentItems).where(eq(shipmentItems.shipmentId, id));
     if (itemsForInsert.length) {
       await tx.insert(shipmentItems).values(
@@ -2992,6 +3104,7 @@ async function updateShipment(
           unit: unitByIndex.get(idx) ?? i.unit,
           sourceDocumentId: origins[idx]?.sourceDocumentId ?? null,
           sourceDocumentItemId: origins[idx]?.sourceDocumentItemId ?? null,
+          ...(transferOverrides?.[idx] ?? {}),
         })),
       );
     }
@@ -3011,6 +3124,14 @@ async function updateShipment(
     // Бамп updated_at всё равно нужен: реквизиты отгрузки могли поменяться, а
     // мобильный Inbox фильтрует документы по привязкам и ждёт дельту.
     await touchSourceDocuments({ db: tx }, linkedDocumentIds);
+    if (existing.transferId) {
+      await afterOperationWrite(
+        tx,
+        existing.transferId,
+        { kind: 'shipment', id },
+        { actorUserId: userId, source },
+      );
+    }
   });
 }
 

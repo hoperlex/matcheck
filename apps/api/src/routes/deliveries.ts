@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { notifyTransferOfOperation } from './transfers.js';
 import { siteInScope, siteScopeCondition, siteScopeOf } from '../lib/site-scope.js';
 import {
   and,
@@ -161,6 +162,14 @@ import { MONEY_FMT, QTY_FMT, fmtDateTimeRu } from '../lib/xlsx-format.js';
 import { registerDeliveryEdoRoutes } from './delivery-edo.js';
 import { registerDeliveryDispatcherRoutes } from './delivery-dispatcher.js';
 import { registerDeliveryEdoExpenseRoutes } from './delivery-edo-expenses.js';
+import {
+  afterOperationWrite,
+  linkForCreate,
+  lockTransferRow,
+  overridesForCreate,
+  overridesForUpdate,
+  staleUpsertDecision,
+} from '../domain/transfers/upsert.js';
 import { recordDispatcherEvent, verificationStaleness } from '../domain/dispatcher/stages.js';
 import { registerDeliveryGroupRoutes } from './delivery-groups.js';
 import {
@@ -2009,12 +2018,47 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
               });
             }
             if (input.baseVersion !== undefined && input.baseVersion !== existing.version) {
-              const server = await buildDeliveryDto(app, existing.id, req.user?.role);
-              return reply.code(409).send({
-                error: 'conflict' as const,
-                serverVersion: existing.version,
-                server: server!,
-              });
+              // Приёмка по заявке на перемещение с планшета (0172, принцип 8): 409
+              // заморозил бы очередь планшета. Подтверждённая — сверка (первое
+              // подтверждение побеждает), неподтверждённая — сохранение применяется.
+              const decision =
+                existing.transferId && isMobileClient(req)
+                  ? await app.db.transaction(async (tx) => {
+                      await lockTransferRow(tx, existing.transferId!);
+                      return staleUpsertDecision(
+                        tx,
+                        'delivery',
+                        existing,
+                        input.items.map((i) => ({
+                          clientId: i.id ?? null,
+                          transferItemId: i.transferItemId ?? null,
+                          nameRaw: i.nameRaw,
+                          unit: i.unit,
+                          lineNo: i.lineNo,
+                          itemKind: i.itemKind,
+                          materialId: i.materialId ?? null,
+                          qtyPlanned: i.qtyPlanned ?? null,
+                        })),
+                        (idx) => input.items[idx]?.qtyActual,
+                        req.user?.id ?? null,
+                      );
+                    })
+                  : null;
+              if (decision === 'reconciled') {
+                const server = await buildDeliveryDto(app, existing.id, req.user?.role);
+                if (!server) return reply.code(404).send({ error: 'not_found' });
+                return server;
+              }
+              if (decision !== 'apply') {
+                const server = await buildDeliveryDto(app, existing.id, req.user?.role);
+                return reply.code(409).send({
+                  error: 'conflict' as const,
+                  serverVersion: existing.version,
+                  server: server!,
+                });
+              }
+              // Применить: сверка версии в самом UPDATE сняла бы решение обратно в 409.
+              input.baseVersion = undefined;
             }
             await updateDelivery(
               app,
@@ -2031,6 +2075,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           }
           const dto = await buildDeliveryDto(app, input.id, req.user?.role);
           if (!dto) return reply.code(404).send({ error: 'not_found' });
+          await notifyTransferOfOperation(app, 'delivery', dto.id);
           publishEvent(app, {
             type: 'delivery_updated',
             entityId: dto.id,
@@ -2065,6 +2110,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         }
         const dto = await buildDeliveryDto(app, created.id, req.user?.role);
         if (!dto) throw new Error('Delivery missing after create');
+        await notifyTransferOfOperation(app, 'delivery', dto.id);
         publishEvent(app, {
           type: 'delivery_updated',
           entityId: dto.id,
@@ -4154,6 +4200,15 @@ async function createDelivery(
             ctx: claimCtx,
           })
         : null;
+    // Приёмка по заявке на перемещение (0172): заявка блокируется до шапки; по
+    // заявке уже есть основная приёмка — это повторное оформление для сверки.
+    const transferLink = await linkForCreate(
+      tx,
+      'delivery',
+      input.transferId,
+      input.siteId,
+      claimCtx?.actorUserId ?? inspectorId,
+    );
     // Получатель — МОЛ → «Свои силы»; подрядчик — вид пары подрядчик × объект
     // из справочника «Объекты и вид» (domain/operations/delivery-purpose.ts).
     const initialPurpose = await purposeOnInsert(
@@ -4189,6 +4244,10 @@ async function createDelivery(
           confirmedByMolAt: confirmedAtCandidate,
         }),
         createdBySessionId,
+        ...(transferLink && {
+          transferId: transferLink.transferId,
+          transferDuplicate: transferLink.duplicate,
+        }),
         version: 1,
       })
       .returning();
@@ -4306,6 +4365,20 @@ async function createDelivery(
       }
       const unitByIndex =
         unitMode === 'on' ? new Map(unitDecisions.map((d) => [d.index, d.unit])) : new Map();
+      const transferOverrides = transferLink
+        ? overridesForCreate(
+            transferLink,
+            input.items.map((i) => ({
+              transferItemId: i.transferItemId ?? null,
+              nameRaw: i.nameRaw,
+              unit: i.unit,
+              lineNo: i.lineNo,
+              itemKind: i.itemKind,
+              materialId: i.materialId ?? null,
+              qtyPlanned: i.qtyPlanned ?? null,
+            })),
+          )
+        : null;
       await tx.insert(deliveryItems).values(
         input.items.map((i, idx) => ({
           deliveryId: created.id,
@@ -4329,6 +4402,8 @@ async function createDelivery(
           vatSum: i.vatSum ?? null,
           volumeConfidence: i.volumeConfidence ?? null,
           groupName: i.groupName ?? null,
+          // Поля, которыми владеет строка заявки (вид, ОС, связь).
+          ...(transferOverrides?.[idx] ?? {}),
         })),
       );
     }
@@ -4352,6 +4427,14 @@ async function createDelivery(
       // /sync и инспектор увидел изменение видимости без logout/login.
       // См. domain/sourceDocuments/touch.ts.
       await touchSourceDocuments({ db: tx }, input.sourceDocumentIds);
+    }
+    if (transferLink) {
+      await afterOperationWrite(
+        tx,
+        transferLink.transferId,
+        { kind: 'delivery', id: created.id },
+        { actorUserId: inspectorId, source: claimCtx?.mobile ? 'tablet' : 'portal' },
+      );
     }
     return created;
   });
@@ -4469,6 +4552,9 @@ async function updateDelivery(
   // одна транзакция (см. createDelivery). Раньше delete items проходил, а
   // insert падал → приёмка теряла все позиции.
   return await app.db.transaction(async (tx: typeof app.db) => {
+    // Приёмка по заявке на перемещение (0172): заявка — первой блокировкой, порядок
+    // «заявка → операция» общий с командами портала.
+    if (existing.transferId) await lockTransferRow(tx, existing.transferId);
     // keepRecipient — получателя в форме портала не правили (он сохраняется
     // отдельным PATCH): колонки получателя не пишем вовсе, иначе устаревшая
     // форма вернула бы прежнее значение. Планшет флаг не шлёт.
@@ -4706,6 +4792,25 @@ async function updateDelivery(
     const unitByIndex =
       unitMode === 'on' ? new Map(unitDecisions.map((d) => [d.index, d.unit])) : new Map();
 
+    // Связь строк со строками заявки — из БД, до удаления строк (0172).
+    const transferOverrides = existing.transferId
+      ? await overridesForUpdate(
+          tx,
+          'delivery',
+          id,
+          existing.transferId,
+          itemsForInsert.map((i, idx) => ({
+            clientId: i.clientId,
+            transferItemId: input.items[idx]?.transferItemId ?? null,
+            nameRaw: i.nameRaw,
+            unit: i.unit,
+            lineNo: i.lineNo,
+            itemKind: i.itemKind,
+            materialId: i.materialId,
+            qtyPlanned: i.qtyPlanned,
+          })),
+        )
+      : null;
     await tx.delete(deliveryItems).where(eq(deliveryItems.deliveryId, id));
     if (itemsForInsert.length) {
       await tx.insert(deliveryItems).values(
@@ -4715,6 +4820,7 @@ async function updateDelivery(
           unit: unitByIndex.get(idx) ?? i.unit,
           sourceDocumentId: origins[idx]?.sourceDocumentId ?? null,
           sourceDocumentItemId: origins[idx]?.sourceDocumentItemId ?? null,
+          ...(transferOverrides?.[idx] ?? {}),
         })),
       );
     }
@@ -4734,6 +4840,14 @@ async function updateDelivery(
     // Бамп updated_at всё равно нужен: реквизиты приёмки могли поменяться, а
     // мобильный Inbox фильтрует документы по привязкам и ждёт дельту.
     await touchSourceDocuments({ db: tx }, linkedDocumentIds);
+    if (existing.transferId) {
+      await afterOperationWrite(
+        tx,
+        existing.transferId,
+        { kind: 'delivery', id },
+        { actorUserId: userId, source: nameOnlyFallback ? 'tablet' : 'portal' },
+      );
+    }
   });
 }
 

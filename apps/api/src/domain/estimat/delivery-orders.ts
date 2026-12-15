@@ -259,6 +259,7 @@ export async function linkOrder(
         displayId: deliveries.displayId,
         pendingDeletionAt: deliveries.pendingDeletionAt,
         sourceShipmentId: deliveries.sourceShipmentId,
+        transferId: deliveries.transferId,
       })
       .from(deliveries)
       .where(eq(deliveries.id, input.deliveryId))
@@ -272,7 +273,7 @@ export async function linkOrder(
         message: 'Приёмка помечена на удаление — привязать заказ нельзя',
       } as const;
     }
-    if (delivery.sourceShipmentId !== null) {
+    if (delivery.sourceShipmentId !== null || delivery.transferId !== null) {
       return {
         ok: false,
         status: 409,

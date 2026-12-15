@@ -61,6 +61,7 @@ type LockedDelivery = {
   siteId: string;
   pendingDeletionAt: Date | null;
   sourceShipmentId: string | null;
+  transferId: string | null;
   statusCode: string | null;
 };
 
@@ -80,6 +81,7 @@ async function lockDeliveries(tx: Exec, ids: readonly string[]): Promise<LockedD
       siteId: deliveries.siteId,
       pendingDeletionAt: deliveries.pendingDeletionAt,
       sourceShipmentId: deliveries.sourceShipmentId,
+      transferId: deliveries.transferId,
       statusCode: drSql<
         string | null
       >`(select ${statuses.code} from ${statuses} where ${statuses.id} = ${deliveries.statusId})`,
@@ -210,7 +212,7 @@ export async function composeDeliveryGroup(tx: Exec, input: ComposeInput): Promi
   if (drafts.length) return { status: 'draft', deliveries: drafts };
   const pending = failing((row) => row.pendingDeletionAt !== null);
   if (pending.length) return { status: 'pending_deletion', deliveries: pending };
-  const fromShipment = failing((row) => row.sourceShipmentId !== null);
+  const fromShipment = failing((row) => row.sourceShipmentId !== null || row.transferId !== null);
   if (fromShipment.length) return { status: 'from_shipment', deliveries: fromShipment };
 
   // Под блокировкой приёмок их членство уже не сменится: вступить в другую

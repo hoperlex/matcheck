@@ -81,7 +81,7 @@ export async function loadDispatcherHeaders(
     ...(await ex.execute(sql`
       select d.id::text as id, d.display_id, d.site_id::text as site_id, s.code as status_code,
              (d.pending_deletion_at is not null) as pending_deletion,
-             (d.source_shipment_id is not null) as transfer,
+             (d.source_shipment_id is not null or d.transfer_id is not null) as transfer,
              to_char(d.dispatcher_checked_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as stage1_at,
              u1.email as stage1_by,
              to_char(d.dispatcher_verified_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as stage2_at,

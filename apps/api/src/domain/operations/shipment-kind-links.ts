@@ -80,8 +80,8 @@ export function validateKindLinks(input: KindLinksInput): KindLinksError | null 
     if (!destSiteId) return bad('Для перемещения нужен объект-получатель');
     if (destSiteId === siteId) return bad('Объект-получатель не может совпадать с источником');
     if (hasBothReceivers) return bad('Укажите получателя одним способом: подрядчик или МОЛ');
-    if (!hasAnyReceiver)
-      return noReceiver('Для перемещения нужен получатель на новом объекте (подрядчик или МОЛ)');
+    // Получатель на новом объекте может быть ещё не известен отправителю — его
+    // уточнит заявка или сторона получателя (0172, shipments_kind_links_chk).
     return null;
   }
   // writeoff

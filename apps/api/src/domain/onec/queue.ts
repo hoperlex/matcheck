@@ -82,6 +82,7 @@ export async function listQueue(
           left join delivery_onec_exports e on e.delivery_id = d.id
          where d.pending_deletion_at is null
            and d.source_shipment_id is null
+           and d.transfer_id is null
            and d.confirmed_by_mol_at >= ${opts.since}::timestamptz
            and (${opts.confirmedBefore ?? null}::timestamptz is null
                 or d.confirmed_by_mol_at < ${opts.confirmedBefore ?? null}::timestamptz)

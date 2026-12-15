@@ -642,6 +642,12 @@ export const DeliveryUpsertItemSchema = z.object({
   vatSum: decimalString({ precision: 18, scale: 2 }),
   volumeConfidence: VolumeConfidenceSchema.nullable().optional(),
   groupName: z.string().nullable().optional(),
+  /**
+   * Строка заявки на перемещение (0172). Учитывается только при создании операции
+   * по заявке; у существующей строки связь берёт сервер из БД. Не прислано — ничего
+   * не стирает.
+   */
+  transferItemId: z.string().uuid().nullable().optional(),
 });
 
 export const DeliveryUpsertSchema = z.object({
@@ -689,6 +695,12 @@ export const DeliveryUpsertSchema = z.object({
   sourceDocumentIds: z.array(z.string().uuid()).default([]),
   items: z.array(DeliveryUpsertItemSchema).default([]),
   baseVersion: z.number().int().nonnegative().optional(),
+  /**
+   * Заявка на перемещение (0172), по которой оформлена операция. Только при
+   * создании; у существующей операции связь и поля заявки (вид, «Куда», получатель)
+   * сервер не меняет по телу запроса. Не прислано — ничего не стирает.
+   */
+  transferId: z.string().uuid().nullable().optional(),
   ...GroupOperationFields,
 });
 export type DeliveryUpsert = z.infer<typeof DeliveryUpsertSchema>;

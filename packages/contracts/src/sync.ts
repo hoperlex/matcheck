@@ -119,6 +119,10 @@ export const SseEventSchema = z.object({
     'counterparty_updated',
     'material_updated',
     'site_updated',
+    // Заявка на перемещение изменилась (0172). Публикуется дважды — объекту-отправителю
+    // и объекту-получателю. Планшет до выпуска с перемещениями тип не знает и молча
+    // пропускает.
+    'transfer_updated',
     // user_updated публикуется при PATCH /users/:id. На мобиле обычно
     // влияет только смена user.siteId (см. SyncRepository.syncOnce →
     // refreshSiteIdFromServer); клиент тригерит requestImmediateSync,

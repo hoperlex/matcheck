@@ -72,6 +72,7 @@ export const ManagedRoleSchema = UserRoleSchema.exclude(['admin']);
 export const PAGE_IDS = [
   'operations.deliveries',
   'operations.shipments',
+  'operations.transfers',
   'documents.list',
   'documents.mail',
   'documents.extra_only',
@@ -218,6 +219,24 @@ export const PAGE_CATALOG: PageCatalogEntry[] = [
     label: 'Отгрузки',
     actions: CRUD_WITH_REVIEW,
     base: operationsBase,
+  },
+  {
+    id: 'operations.transfers',
+    group: 'operations',
+    label: 'Перемещения',
+    actions: CRUD_WITH_REVIEW,
+    // Заявки на перемещение между объектами (0172). create — завести заявку, edit —
+    // править её до первого факта и отмечать отгрузку/приёмку на портале, delete —
+    // отменить, review — согласовать или отклонить (сервер дополнительно требует,
+    // чтобы согласующий не был автором). Инспектор видит перемещения своего объекта
+    // (откуда или куда); подрядчик — отдельным этапом, после его кабинета.
+    base: {
+      view: ['manager', 'inspector_kpp', 'monitor'],
+      create: ['manager'],
+      edit: ['manager'],
+      delete: ['manager'],
+      review: ['manager'],
+    },
   },
   {
     id: 'documents.list',
@@ -585,6 +604,7 @@ export const WRITE_BLOCKED_ROLES: ManagedRole[] = ['contractor', 'observer'];
 export const OBSERVER_PAGES: ReadonlySet<PageId> = new Set<PageId>([
   'operations.deliveries',
   'operations.shipments',
+  'operations.transfers',
   'documents.list',
   'documents.extra_only',
   'materials_journal',
@@ -613,6 +633,7 @@ export const ROW_SCOPED_ROLES: ManagedRole[] = ['inspector_kpp'];
 export const ROW_SCOPED_PAGES: PageId[] = [
   'operations.deliveries',
   'operations.shipments',
+  'operations.transfers',
   'documents.list',
 ];
 

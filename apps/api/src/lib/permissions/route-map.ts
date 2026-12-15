@@ -657,6 +657,33 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ],
   ['DELETE /api/v1/shipments/:id', st('operations.shipments', 'delete')],
   ['POST /api/v1/shipments/:id/mark-deletion', st('operations.shipments', 'delete')],
+  // Перемещения между объектами (0172). Согласовать/отклонить — review; сервер
+  // дополнительно требует, чтобы согласующий не был автором заявки.
+  ['GET /api/v1/transfers', st('operations.transfers', 'view')],
+  ['GET /api/v1/transfers/:id', st('operations.transfers', 'view')],
+  ['POST /api/v1/transfers', st('operations.transfers', 'create')],
+  ['PATCH /api/v1/transfers/:id', st('operations.transfers', 'edit')],
+  ['POST /api/v1/transfers/:id/approve', st('operations.transfers', 'review')],
+  ['POST /api/v1/transfers/:id/reject', st('operations.transfers', 'review')],
+  ['POST /api/v1/transfers/:id/cancel', st('operations.transfers', 'delete')],
+  // Факты с портала — права самих операций на объекте отправителя/получателя.
+  ['POST /api/v1/transfers/:id/ship', st('operations.shipments', 'create')],
+  ['POST /api/v1/transfers/:id/arrive', st('operations.deliveries', 'create')],
+  ['POST /api/v1/transfers/:id/receive', st('operations.deliveries', 'create')],
+  [
+    'GET /api/v1/transfers/:id/link-candidates',
+    inHandler('Сторона в запросе: отгрузки объекта-отправителя или приёмки объекта-получателя.', [
+      { page: 'operations.shipments', action: 'view' },
+      { page: 'operations.deliveries', action: 'view' },
+    ]),
+  ],
+  [
+    'POST /api/v1/transfers/:id/link',
+    inHandler('Сторона в теле: привязывается отгрузка или приёмка.', [
+      { page: 'operations.shipments', action: 'edit' },
+      { page: 'operations.deliveries', action: 'edit' },
+    ]),
+  ],
   ['POST /api/v1/shipments/:id/unmark-deletion', st('operations.shipments', 'delete')],
   [
     'POST /api/v1/shipments/bulk-mark-deletion',

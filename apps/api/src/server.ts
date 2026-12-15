@@ -41,6 +41,7 @@ import { sourceDocumentRoutes } from './routes/source-documents.js';
 import { machineMergeRoutes } from './routes/source-document-machine-merge.js';
 import { deliveryRoutes } from './routes/deliveries.js';
 import { shipmentRoutes } from './routes/shipments.js';
+import { transferRoutes } from './routes/transfers.js';
 import { reportRoutes } from './routes/reports.js';
 import { statusRoutes } from './routes/statuses.js';
 import { photoRoutes } from './routes/photos.js';
@@ -152,6 +153,7 @@ export async function buildServer() {
   await app.register(machineMergeRoutes);
   await app.register(deliveryRoutes);
   await app.register(shipmentRoutes);
+  await app.register(transferRoutes);
   await app.register(reportRoutes);
   await app.register(statusRoutes);
   await app.register(photoRoutes);

@@ -1,0 +1,338 @@
+// Заявки на перемещение между объектами (0172) — портал. Логика и транзакции — в
+// domain/transfers/service.ts; здесь права, схемы и события для вкладок и планшетов.
+//
+// Подрядчик (этап 1d) сюда пока не допускается: его скоуп и исключение из запрета
+// записи появятся отдельно, после кабинета подрядчика.
+
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { sql } from 'drizzle-orm';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import {
+  ErrorResponseSchema,
+  TransferArriveSchema,
+  TransferLinkCandidatesQuerySchema,
+  TransferLinkCandidatesResponseSchema,
+  TransferLinkSchema,
+  TransferReceiveSchema,
+  TransferShipSchema,
+  TransferApproveSchema,
+  TransferCancelSchema,
+  TransferCreateSchema,
+  TransferListQuerySchema,
+  TransferListResponseSchema,
+  TransferRejectSchema,
+  TransferSchema,
+  TransferUpdateSchema,
+} from '@matcheck/contracts';
+import { assertPermission } from '../lib/permissions/assert.js';
+import { publishEvent } from './events.js';
+import {
+  TransferError,
+  approveTransfer,
+  cancelTransfer,
+  createTransfer,
+  listTransfers,
+  loadTransferCard,
+  rejectTransfer,
+  transferSites,
+  updateTransfer,
+  type CommandResult,
+  type TransferActor,
+} from '../domain/transfers/service.js';
+import {
+  arriveTransfer,
+  linkCandidates,
+  linkTransfer,
+  receiveTransfer,
+  shipTransfer,
+} from '../domain/transfers/facts.js';
+
+const IdParams = z.object({ id: z.string().uuid() });
+
+const errorResponses = {
+  400: ErrorResponseSchema,
+  403: ErrorResponseSchema,
+  404: ErrorResponseSchema,
+  409: ErrorResponseSchema,
+};
+
+/**
+ * После сохранения операции по заявке (upsert приёмки/отгрузки): событие заявки
+ * обоим объектам и, если система оформила автоотгрузку, — событие о ней объекту
+ * отправителя. Операция не по заявке — ничего.
+ */
+export async function notifyTransferOfOperation(
+  app: FastifyInstance,
+  kind: 'delivery' | 'shipment',
+  operationId: string,
+): Promise<void> {
+  const rows = await app.db.execute<{
+    transfer_id: string;
+    from_site_id: string;
+    to_site_id: string;
+    auto_id: string | null;
+  }>(sql`
+    SELECT t.id AS transfer_id, t.from_site_id, t.to_site_id,
+           (SELECT s.id FROM shipments s
+             WHERE s.transfer_id = t.id AND s.auto_from_delivery_id IS NOT NULL
+               AND s.pending_deletion_at IS NULL LIMIT 1) AS auto_id
+    FROM ${kind === 'delivery' ? sql`deliveries` : sql`shipments`} o
+    JOIN transfers t ON t.id = o.transfer_id
+    WHERE o.id = ${operationId}`);
+  const r = [...rows][0];
+  if (!r) return;
+  const ts = new Date().toISOString();
+  for (const siteId of new Set([r.from_site_id, r.to_site_id])) {
+    publishEvent(app, { type: 'transfer_updated', entityId: r.transfer_id, siteId, ts });
+  }
+  if (r.auto_id) {
+    publishEvent(app, { type: 'shipment_updated', entityId: r.auto_id, siteId: r.from_site_id, ts });
+  }
+}
+
+export async function transferRoutes(app: FastifyInstance): Promise<void> {
+  const r = app.withTypeProvider<ZodTypeProvider>();
+
+  const actorOf = (req: { user?: TransferActor }): TransferActor => {
+    if (!req.user) throw new TransferError(403, 'forbidden', 'Нет доступа');
+    return req.user;
+  };
+
+  const sendError = (reply: FastifyReply, err: unknown) => {
+    if (err instanceof TransferError) {
+      return reply.code(err.status).send({
+        error: err.code,
+        message: err.message,
+        ...(err.extra ? { details: err.extra } : {}),
+      });
+    }
+    throw err;
+  };
+
+  /** После изменения — событие обоим объектам: отправителю и получателю. */
+  const notify = async (result: CommandResult) => {
+    if (!result.changed) return;
+    const sitesOf = await transferSites(app.db, result.id);
+    if (!sitesOf) return;
+    const ts = new Date().toISOString();
+    for (const siteId of new Set([sitesOf.fromSiteId, sitesOf.toSiteId])) {
+      publishEvent(app, { type: 'transfer_updated', entityId: result.id, siteId, ts });
+    }
+    for (const op of result.touched ?? []) {
+      publishEvent(app, {
+        type: op.kind === 'delivery' ? 'delivery_updated' : 'shipment_updated',
+        entityId: op.id,
+        siteId: op.siteId,
+        ts,
+      });
+    }
+  };
+
+  const cardOrNotFound = async (reply: FastifyReply, id: string, actor: TransferActor) => {
+    const card = await loadTransferCard(app.db, id, actor);
+    if (!card) return reply.code(404).send({ error: 'not_found', message: 'Перемещение не найдено' });
+    return card;
+  };
+
+  r.get(
+    '/api/v1/transfers',
+    {
+      preHandler: [
+        app.authenticate,
+        // Наблюдателю — только если администратор включит ему «Перемещения» в матрице
+        // (тогда плагин прав снимает этот список); скоуп — его объекты.
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor'),
+      ],
+      schema: { querystring: TransferListQuerySchema, response: { 200: TransferListResponseSchema } },
+    },
+    async (req) => {
+      await assertPermission(req, 'operations.transfers', 'view');
+      return listTransfers(app.db, req.query, actorOf(req));
+    },
+  );
+
+  r.get(
+    '/api/v1/transfers/:id',
+    {
+      preHandler: [
+        app.authenticate,
+        // Наблюдателю — только если администратор включит ему «Перемещения» в матрице
+        // (тогда плагин прав снимает этот список); скоуп — его объекты.
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor'),
+      ],
+      schema: { params: IdParams, response: { 200: TransferSchema, 404: ErrorResponseSchema } },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'view');
+      return cardOrNotFound(reply, req.params.id, actorOf(req));
+    },
+  );
+
+  r.post(
+    '/api/v1/transfers',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      schema: { body: TransferCreateSchema, response: { 200: TransferSchema, ...errorResponses } },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'create');
+      const actor = actorOf(req);
+      try {
+        const result = await createTransfer(app.db, req.body, actor);
+        await notify(result);
+        return cardOrNotFound(reply, result.id, actor);
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
+  r.patch(
+    '/api/v1/transfers/:id',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      schema: {
+        params: IdParams,
+        body: TransferUpdateSchema,
+        response: { 200: TransferSchema, ...errorResponses },
+      },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'edit');
+      const actor = actorOf(req);
+      try {
+        const result = await updateTransfer(app.db, req.params.id, req.body, actor);
+        await notify(result);
+        return cardOrNotFound(reply, result.id, actor);
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
+  const decision = <T extends z.ZodTypeAny>(
+    path: string,
+    body: T,
+    action: 'review' | 'delete',
+    run: (id: string, input: z.infer<T>, actor: TransferActor) => Promise<CommandResult>,
+  ) =>
+    r.post(
+      path,
+      {
+        preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+        schema: { params: IdParams, body, response: { 200: TransferSchema, ...errorResponses } },
+      },
+      async (req, reply) => {
+        await assertPermission(req, 'operations.transfers', action);
+        const actor = actorOf(req);
+        const { id } = req.params as z.infer<typeof IdParams>;
+        try {
+          const result = await run(id, req.body as z.infer<T>, actor);
+          await notify(result);
+          return cardOrNotFound(reply, id, actor);
+        } catch (err) {
+          return sendError(reply, err);
+        }
+      },
+    );
+
+  decision('/api/v1/transfers/:id/approve', TransferApproveSchema, 'review', (id, input, actor) =>
+    approveTransfer(app.db, id, input, actor),
+  );
+  decision('/api/v1/transfers/:id/reject', TransferRejectSchema, 'review', (id, input, actor) =>
+    rejectTransfer(app.db, id, input, actor),
+  );
+  decision('/api/v1/transfers/:id/cancel', TransferCancelSchema, 'delete', (id, input, actor) =>
+    cancelTransfer(app.db, id, input, actor),
+  );
+
+  // ─── Факты с портала (1a-II) ─────────────────────────────────────────────
+  // Права — как у самих операций: отгрузку отмечает тот, кто может оформить
+  // отгрузку на объекте-отправителе, приёмку — на объекте-получателе (инспектор —
+  // только своего объекта, это сверяет сервис).
+
+  const fact = <T extends z.ZodTypeAny>(
+    path: string,
+    body: T,
+    cell: { page: 'operations.shipments' | 'operations.deliveries'; action: 'create' | 'edit' } | null,
+    run: (id: string, input: z.infer<T>, actor: TransferActor) => Promise<CommandResult>,
+  ) =>
+    r.post(
+      path,
+      {
+        preHandler: [app.authenticate, app.authorize('admin', 'manager', 'inspector_kpp')],
+        schema: { params: IdParams, body, response: { 200: TransferSchema, ...errorResponses } },
+      },
+      async (req, reply) => {
+        const input = req.body as z.infer<T>;
+        if (cell) {
+          await assertPermission(req, cell.page, cell.action);
+        } else {
+          // Привязка: страница зависит от стороны в теле.
+          const side = (input as { side: 'shipment' | 'delivery' }).side;
+          await assertPermission(
+            req,
+            side === 'shipment' ? 'operations.shipments' : 'operations.deliveries',
+            'edit',
+          );
+        }
+        const actor = actorOf(req);
+        const { id } = req.params as z.infer<typeof IdParams>;
+        try {
+          const result = await run(id, input, actor);
+          await notify(result);
+          return cardOrNotFound(reply, id, actor);
+        } catch (err) {
+          return sendError(reply, err);
+        }
+      },
+    );
+
+  fact(
+    '/api/v1/transfers/:id/ship',
+    TransferShipSchema,
+    { page: 'operations.shipments', action: 'create' },
+    (id, input, actor) => shipTransfer(app.db, id, input, actor),
+  );
+  fact(
+    '/api/v1/transfers/:id/arrive',
+    TransferArriveSchema,
+    { page: 'operations.deliveries', action: 'create' },
+    (id, input, actor) => arriveTransfer(app.db, id, input, actor),
+  );
+  fact(
+    '/api/v1/transfers/:id/receive',
+    TransferReceiveSchema,
+    { page: 'operations.deliveries', action: 'create' },
+    (id, input, actor) => receiveTransfer(app.db, id, input, actor),
+  );
+  fact('/api/v1/transfers/:id/link', TransferLinkSchema, null, (id, input, actor) =>
+    linkTransfer(app.db, id, input, actor),
+  );
+
+  r.get(
+    '/api/v1/transfers/:id/link-candidates',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'inspector_kpp')],
+      schema: {
+        params: IdParams,
+        querystring: TransferLinkCandidatesQuerySchema,
+        response: { 200: TransferLinkCandidatesResponseSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const side = req.query.side;
+      await assertPermission(
+        req,
+        side === 'shipment' ? 'operations.shipments' : 'operations.deliveries',
+        'view',
+      );
+      try {
+        return { items: await linkCandidates(app.db, req.params.id, side, actorOf(req)) };
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+}

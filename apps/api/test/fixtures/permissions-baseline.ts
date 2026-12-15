@@ -20,6 +20,8 @@ export const NAV_ACCESS: Record<PageId, ManagedRole[]> = {
   // navItems.ts: «Операции» открыты всем пяти ролям.
   'operations.deliveries': ['manager', 'inspector_kpp', 'contractor', 'monitor'],
   'operations.shipments': ['manager', 'inspector_kpp', 'contractor', 'monitor'],
+  // Новая страница (0172): вкладка «Перемещения» внутри «Операций»; подрядчику — позже.
+  'operations.transfers': ['manager', 'inspector_kpp', 'monitor'],
   // router.tsx: /documents — admin, manager, contractor.
   'documents.list': ['manager', 'contractor'],
   // router.tsx: /documents/mail и /documents/extra-only — admin, manager.
@@ -241,6 +243,15 @@ export const RUNTIME_RULE_COVERAGE: Record<string, { page: PageId; action: PageA
   'POST /api/v1/shipments': [
     { page: 'operations.shipments', action: 'create' },
     { page: 'operations.shipments', action: 'edit' },
+  ],
+  // Перемещения (0172): сторона — в запросе (кандидаты) или в теле (привязка).
+  'GET /api/v1/transfers/:id/link-candidates': [
+    { page: 'operations.shipments', action: 'view' },
+    { page: 'operations.deliveries', action: 'view' },
+  ],
+  'POST /api/v1/transfers/:id/link': [
+    { page: 'operations.shipments', action: 'edit' },
+    { page: 'operations.deliveries', action: 'edit' },
   ],
   // Фото: вид операции берётся из тела (presign) либо из found.kind.
   'POST /api/v1/photos/presign': [

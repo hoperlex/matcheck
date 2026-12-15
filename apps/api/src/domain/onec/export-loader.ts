@@ -121,6 +121,7 @@ export async function loadDeliveryBundles(
     mol_name: string | null;
     source_shipment_id: string | null;
     shipment_display_id: string | null;
+    is_transfer: boolean;
   }>(
     ex,
     sql`
@@ -139,15 +140,22 @@ export async function loadDeliveryBundles(
              con.id::text as contractor_id, con.inn as contractor_inn, con.kpp as contractor_kpp,
              con.name as contractor_name,
              rp.id::text as mol_id, rp.full_name as mol_name,
-             d.source_shipment_id::text as source_shipment_id,
-             sh.display_id::text as shipment_display_id
+             coalesce(d.source_shipment_id, tsh.id)::text as source_shipment_id,
+             sh.display_id::text as shipment_display_id,
+             -- Перемещение: старая парная приёмка или приёмка по заявке (0172).
+             (d.source_shipment_id is not null or d.transfer_id is not null) as is_transfer
         from deliveries d
         join statuses s on s.id = d.status_id
         join sites st on st.id = d.site_id
         left join counterparties sup on sup.id = d.supplier_id
         left join counterparties con on con.id = d.contractor_id
         left join responsible_persons rp on rp.id = d.recipient_mol_id
-        left join shipments sh on sh.id = d.source_shipment_id
+        left join lateral (
+          select s.id from shipments s
+           where s.transfer_id = d.transfer_id and s.pending_deletion_at is null
+             and not s.transfer_duplicate
+           limit 1) tsh on d.transfer_id is not null
+        left join shipments sh on sh.id = coalesce(d.source_shipment_id, tsh.id)
        where d.id = any(${ids})`,
   );
   if (headers.length === 0) return out;
@@ -480,6 +488,7 @@ export async function loadDeliveryBundles(
       mol: mol(h.mol_id, h.mol_name),
       sourceShipmentId: h.source_shipment_id,
       sourceShipmentDisplayId: num(h.shipment_display_id),
+      transfer: h.is_transfer,
     };
     const myItems: RawItem[] = (itemsBy.get(h.id) ?? []).map((i) => ({
       lineNo: i.line_no,

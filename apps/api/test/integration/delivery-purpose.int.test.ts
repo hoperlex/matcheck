@@ -14,7 +14,6 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { UserRole } from '@matcheck/contracts';
 import { deliveryRoutes } from '../../src/routes/deliveries.js';
-import { syncPairedTransferDelivery } from '../../src/domain/transfers/pair.js';
 import {
   counterparties,
   deliveries,
@@ -296,24 +295,6 @@ suite('признак приёмки', () => {
     // Снятие получателя признак не трогает.
     expect((await upsert(other, {})).statusCode).toBe(200);
     expect(await purposeOf(other)).toBe('realization');
-  });
-
-  it('парная приёмка перемещения следует тому же правилу', async () => {
-    const [shipped] = await sql<{ id: string }[]>`
-      SELECT id FROM statuses WHERE entity_type = 'shipment' AND code = 'shipped' LIMIT 1`;
-    const shipmentId = randomUUID();
-    await sql`INSERT INTO shipments (id, site_id, dest_site_id, status_id, kind, receiver_mol_id, version)
-      VALUES (${shipmentId}, ${siteId}, ${destSiteId}, ${shipped!.id}, 'transfer', ${molA}, 1)`;
-    const fakeApp = { db };
-    await syncPairedTransferDelivery(fakeApp, shipmentId);
-    const [paired] = await sql<{ id: string; purpose: string | null }[]>`
-      SELECT id, purpose FROM deliveries WHERE source_shipment_id = ${shipmentId}`;
-    expect(paired!.purpose).toBe('own_forces');
-
-    await sql`UPDATE shipments SET receiver_mol_id = NULL, receiver_counterparty_id = ${contractorId}
-      WHERE id = ${shipmentId}`;
-    await syncPairedTransferDelivery(fakeApp, shipmentId);
-    expect(await purposeOf(paired!.id)).toBeNull();
   });
 
   /**

@@ -47,6 +47,8 @@ export type RawHeader = {
   mol: RawMol | null;
   sourceShipmentId: string | null;
   sourceShipmentDisplayId: number | null;
+  /** Приёмка-перемещение (старая парная или по заявке 0172), даже если отгрузки ещё нет. */
+  transfer?: boolean;
 };
 
 export type RawItem = {
@@ -412,7 +414,7 @@ export function buildDeliveryBody(bundle: RawBundle, snapshotAt: string): OnecDe
     arrivedAt: header.arrivedAt,
     snapshotAt,
     deletion: header.pendingDeletionAt ? { pendingSince: header.pendingDeletionAt } : null,
-    operation: header.sourceShipmentId ? 'transfer' : 'supply',
+    operation: header.transfer || header.sourceShipmentId ? 'transfer' : 'supply',
     sourceShipmentDisplayId: header.sourceShipmentDisplayId,
     site: { code: header.siteCode, name: header.siteName, fotSiteId: header.fotSiteId },
     purpose: header.purpose,

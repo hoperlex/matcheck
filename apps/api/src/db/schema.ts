@@ -2331,6 +2331,14 @@ export const deliveries = pgTable(
     // Источник для парных delivery, создаваемых из shipment.kind='transfer'.
     // Уникален по миграции 0031: один shipment → не более одного парного delivery.
     sourceShipmentId: uuid('source_shipment_id'),
+    // Заявка на перемещение (0172), по которой оформлена приёмка. Основная
+    // действующая приёмка на заявку одна (частичный UNIQUE ниже).
+    transferId: uuid('transfer_id').references((): AnyPgColumn => transfers.id, {
+      onDelete: 'restrict',
+    }),
+    // Повторное оформление той же заявки с планшета (портал или другой планшет уже
+    // приняли): запись живая — 2 этап и фото проходят, — но в учёт не идёт.
+    transferDuplicate: boolean('transfer_duplicate').notNull().default(false),
     // Soft-delete: пометка на удаление. Окончательно стирает только админ.
     // Применимо к статусам filled/confirmed_mol; CHECK гарантирует, что три
     // поля заполнены/пусты согласованно.
@@ -2371,6 +2379,18 @@ export const deliveries = pgTable(
     uniqueIndex('deliveries_source_shipment_unique')
       .on(t.sourceShipmentId)
       .where(sql`${t.sourceShipmentId} is not null`),
+    uniqueIndex('deliveries_transfer_primary_unique')
+      .on(t.transferId)
+      .where(
+        sql`${t.transferId} is not null and ${t.pendingDeletionAt} is null and not ${t.transferDuplicate}`,
+      ),
+    index('deliveries_transfer_idx')
+      .on(t.transferId)
+      .where(sql`${t.transferId} is not null`),
+    check(
+      'deliveries_transfer_duplicate_chk',
+      sql`NOT ${t.transferDuplicate} OR ${t.transferId} IS NOT NULL`,
+    ),
     index('deliveries_arrived_at_idx')
       .on(t.siteId, t.arrivedAt)
       .where(sql`${t.arrivedAt} is not null`),
@@ -2677,8 +2697,16 @@ export const deliveryItems = pgTable(
     vatSum: numeric('vat_sum', { precision: 18, scale: 2 }),
     volumeConfidence: text('volume_confidence'),
     groupName: text('group_name'),
+    // Строка заявки на перемещение (0172): сверка «заявлено / принято» идёт по этой
+    // ссылке, а не по номеру строки. Переносится при деструктивном upsert строк из БД.
+    transferItemId: uuid('transfer_item_id').references((): AnyPgColumn => transferItems.id, {
+      onDelete: 'set null',
+    }),
   },
   (t) => [
+    index('delivery_items_transfer_item_idx')
+      .on(t.transferItemId)
+      .where(sql`${t.transferItemId} is not null`),
     index('delivery_items_asset_idx')
       .on(t.assetId)
       .where(sql`${t.assetId} is not null`),
@@ -2812,11 +2840,38 @@ export const shipments = pgTable(
     createdBySessionId: uuid('created_by_session_id').references(() => sessions.id, {
       onDelete: 'set null',
     }),
+    // Заявка на перемещение (0172) — см. deliveries.transfer_id.
+    transferId: uuid('transfer_id').references((): AnyPgColumn => transfers.id, {
+      onDelete: 'restrict',
+    }),
+    transferDuplicate: boolean('transfer_duplicate').notNull().default(false),
+    // Отгрузку оформила система по факту этой приёмки (отправитель не отметил
+    // отгрузку). Пока поле заполнено, строки следуют за принятым количеством.
+    autoFromDeliveryId: uuid('auto_from_delivery_id').references(
+      (): AnyPgColumn => deliveries.id,
+      { onDelete: 'set null' },
+    ),
     version: integer('version').notNull().default(1),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    uniqueIndex('shipments_transfer_primary_unique')
+      .on(t.transferId)
+      .where(
+        sql`${t.transferId} is not null and ${t.pendingDeletionAt} is null and not ${t.transferDuplicate}`,
+      ),
+    index('shipments_transfer_idx')
+      .on(t.transferId)
+      .where(sql`${t.transferId} is not null`),
+    check(
+      'shipments_transfer_duplicate_chk',
+      sql`NOT ${t.transferDuplicate} OR ${t.transferId} IS NOT NULL`,
+    ),
+    check(
+      'shipments_auto_transfer_chk',
+      sql`${t.autoFromDeliveryId} IS NULL OR ${t.transferId} IS NOT NULL`,
+    ),
     index('shipment_site_updated_idx').on(t.siteId, t.updatedAt),
     index('shipments_created_by_session_idx')
       .on(t.createdBySessionId, t.createdAt)
@@ -2923,8 +2978,15 @@ export const shipmentItems = pgTable(
     vatSum: numeric('vat_sum', { precision: 18, scale: 2 }),
     volumeConfidence: text('volume_confidence'),
     groupName: text('group_name'),
+    // Строка заявки на перемещение (0172) — см. delivery_items.transfer_item_id.
+    transferItemId: uuid('transfer_item_id').references((): AnyPgColumn => transferItems.id, {
+      onDelete: 'set null',
+    }),
   },
   (t) => [
+    index('shipment_items_transfer_item_idx')
+      .on(t.transferItemId)
+      .where(sql`${t.transferItemId} is not null`),
     index('shipment_items_material_idx').on(t.materialId),
     index('shipment_items_source_document_idx')
       .on(t.sourceDocumentId)
@@ -2936,6 +2998,210 @@ export const shipmentItems = pgTable(
       'shipment_items_kind_target_chk',
       sql`(${t.itemKind} = 'material' AND ${t.assetId} IS NULL)
           OR (${t.itemKind} = 'asset' AND ${t.assetId} IS NOT NULL AND ${t.materialId} IS NULL)`,
+    ),
+  ],
+);
+
+// ─── Перемещения между объектами (0172) ────────────────────────────────────
+// Заявка-документ: откуда → куда, позиции, решения (согласовано / отклонено /
+// отменено). Факты — отгрузка и приёмка — живут в shipments/deliveries и ссылаются
+// на заявку (transfer_id). state — кэш функции фактов (domain/transfers/state.ts).
+
+export type TransferOwnerKindDb = 'mol' | 'contractor';
+export type TransferStateDb =
+  | 'requested'
+  | 'approved'
+  | 'shipped'
+  | 'arrived'
+  | 'received'
+  | 'rejected'
+  | 'cancelled';
+
+export const transfers = pgTable(
+  'transfers',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    // «П-N» на экране; своя последовательность, назначает БД.
+    displayId: bigint('display_id', { mode: 'number' })
+      .notNull()
+      .default(sql`nextval('transfers_display_id_seq')`),
+    // mol — материалы на МОЛ компании (оба МОЛ обязательны); contractor — материалы
+    // подрядчика (contractor_customer_id обязателен, МОЛ не нужны).
+    ownerKind: varchar('owner_kind', { length: 16 })
+      .$type<TransferOwnerKindDb>()
+      .notNull()
+      .default('mol'),
+    fromSiteId: uuid('from_site_id')
+      .notNull()
+      .references(() => sites.id, { onDelete: 'restrict' }),
+    toSiteId: uuid('to_site_id')
+      .notNull()
+      .references(() => sites.id, { onDelete: 'restrict' }),
+    fromMolId: uuid('from_mol_id').references(() => responsiblePersons.id, {
+      onDelete: 'restrict',
+    }),
+    toMolId: uuid('to_mol_id').references(() => responsiblePersons.id, { onDelete: 'restrict' }),
+    contractorCustomerId: uuid('contractor_customer_id').references(
+      () => customerCounterparties.id,
+      { onDelete: 'restrict' },
+    ),
+    comment: text('comment'),
+    createdByUserId: uuid('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    // Хеш исходного запроса создания: повтор создания с тем же id после правки
+    // сравнивается с ним, а не с текущим содержимым.
+    createRequestHash: varchar('create_request_hash', { length: 64 }).notNull(),
+    approvedByUserId: uuid('approved_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    rejectedByUserId: uuid('rejected_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    rejectedAt: timestamp('rejected_at', { withTimezone: true }),
+    rejectedReason: text('rejected_reason'),
+    cancelledByUserId: uuid('cancelled_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
+    cancelledReason: text('cancelled_reason'),
+    // Первый факт (отгрузка или прибытие) случился без согласования. Не снимается
+    // поздним согласованием.
+    withoutPriorApproval: boolean('without_prior_approval').notNull().default(false),
+    state: varchar('state', { length: 16 }).$type<TransferStateDb>().notNull().default('requested'),
+    version: integer('version').notNull().default(1),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('transfers_display_id_unique').on(t.displayId),
+    index('transfers_from_site_idx').on(t.fromSiteId, t.updatedAt),
+    index('transfers_to_site_idx').on(t.toSiteId, t.updatedAt),
+    index('transfers_state_idx').on(t.state, t.updatedAt),
+    index('transfers_contractor_idx')
+      .on(t.contractorCustomerId)
+      .where(sql`${t.contractorCustomerId} is not null`),
+    check('transfers_sites_differ_chk', sql`${t.fromSiteId} <> ${t.toSiteId}`),
+    check('transfers_owner_kind_chk', sql`${t.ownerKind} IN ('mol', 'contractor')`),
+    check(
+      'transfers_owner_chk',
+      sql`(${t.ownerKind} = 'mol' AND ${t.fromMolId} IS NOT NULL AND ${t.toMolId} IS NOT NULL
+            AND ${t.contractorCustomerId} IS NULL)
+          OR (${t.ownerKind} = 'contractor' AND ${t.contractorCustomerId} IS NOT NULL)`,
+    ),
+    check(
+      'transfers_state_chk',
+      sql`${t.state} IN ('requested', 'approved', 'shipped', 'arrived', 'received', 'rejected', 'cancelled')`,
+    ),
+    check(
+      'transfers_rejected_chk',
+      sql`${t.rejectedAt} IS NULL OR (${t.approvedAt} IS NULL AND ${t.cancelledAt} IS NULL
+            AND ${t.rejectedReason} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const transferItems = pgTable(
+  'transfer_items',
+  {
+    // Устойчивый id: строки отгрузки и приёмки ссылаются на него.
+    id: uuid('id').primaryKey().defaultRandom(),
+    transferId: uuid('transfer_id')
+      .notNull()
+      .references(() => transfers.id, { onDelete: 'cascade' }),
+    // Только порядок отображения — сверка идёт по id.
+    lineNo: integer('line_no').notNull(),
+    itemKind: itemKindEnum('item_kind').notNull().default('material'),
+    materialId: uuid('material_id').references(() => materials.id, { onDelete: 'set null' }),
+    // Справочник ОС может быть пуст: номер экземпляра хранится текстом, запись
+    // справочника заводится при оформлении факта.
+    assetId: uuid('asset_id').references(() => assets.id, { onDelete: 'set null' }),
+    inventoryNumber: text('inventory_number'),
+    serialNumber: text('serial_number'),
+    nameRaw: text('name_raw').notNull(),
+    unit: varchar('unit', { length: 16 }).notNull().default('шт'),
+    qty: numeric('qty', { precision: 18, scale: 4 }).notNull(),
+    comment: text('comment'),
+  },
+  (t) => [
+    uniqueIndex('transfer_items_line_unique').on(t.transferId, t.lineNo),
+    check('transfer_items_qty_chk', sql`${t.qty} > 0`),
+    check('transfer_items_asset_qty_chk', sql`${t.itemKind} <> 'asset' OR ${t.qty} = 1`),
+    check('transfer_items_name_chk', sql`btrim(${t.nameRaw}) <> ''`),
+  ],
+);
+
+export type TransferEventSourceDb = 'portal' | 'tablet' | 'system';
+
+// История по фактам, только добавление. Без FK на заявку — переживает удаление
+// (как delivery_dispatcher_events). (transfer_id, event_key) уникален: повтор того
+// же запроса событие не плодит.
+export const transferEvents = pgTable(
+  'transfer_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    transferId: uuid('transfer_id').notNull(),
+    eventKey: text('event_key').notNull(),
+    event: varchar('event', { length: 32 }).notNull(),
+    source: varchar('source', { length: 8 }).$type<TransferEventSourceDb>().notNull(),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    // МОЛ по заявке — отдельно от пользователя, нажавшего кнопку: учётки к МОЛ не
+    // привязаны.
+    molId: uuid('mol_id').references(() => responsiblePersons.id, { onDelete: 'set null' }),
+    shipmentId: uuid('shipment_id'),
+    deliveryId: uuid('delivery_id'),
+    details: jsonb('details').$type<Record<string, unknown>>().notNull().default({}),
+    // Время факта (с устройства или серверное) и время записи — раздельно: при
+    // офлайне они расходятся на часы.
+    occurredAt: timestamp('occurred_at', { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+    recordedAt: timestamp('recorded_at', { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    uniqueIndex('transfer_events_key_unique').on(t.transferId, t.eventKey),
+    index('transfer_events_transfer_idx').on(t.transferId, t.id),
+    check('transfer_events_source_chk', sql`${t.source} IN ('portal', 'tablet', 'system')`),
+  ],
+);
+
+export const transferAttachments = pgTable(
+  'transfer_attachments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    transferId: uuid('transfer_id')
+      .notNull()
+      .references(() => transfers.id, { onDelete: 'cascade' }),
+    // Ключ по uuid; имя файла — отдельно (плюс и пробелы в ключ не попадают).
+    s3Key: text('s3_key').notNull(),
+    fileName: text('file_name').notNull(),
+    mime: varchar('mime', { length: 128 }).notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    contentHash: varchar('content_hash', { length: 64 }).notNull(),
+    uploadedByUserId: uuid('uploaded_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    uploadedAt: timestamp('uploaded_at', { withTimezone: true }),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    deletedByUserId: uuid('deleted_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+  },
+  (t) => [
+    uniqueIndex('transfer_attachments_s3_key_unique').on(t.s3Key),
+    uniqueIndex('transfer_attachments_hash_unique')
+      .on(t.transferId, t.contentHash)
+      .where(sql`${t.deletedAt} is null`),
+    index('transfer_attachments_orphan_idx')
+      .on(t.createdAt)
+      .where(sql`${t.uploadedAt} is null`),
+    check(
+      'transfer_attachments_size_chk',
+      sql`${t.sizeBytes} > 0 AND ${t.sizeBytes} <= 20971520`,
     ),
   ],
 );

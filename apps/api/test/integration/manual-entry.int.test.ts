@@ -366,10 +366,10 @@ suite('ручной внос / вынос — is_manual (реальный Postgr
     expect(ok.statusCode).toBe(200);
     // Маркер есть, но перемещение ручным быть не может.
     expect(await isManualOf('shipments', id)).toBe(false);
-    // Парная приёмка перемещения — обычная.
-    const [pair] = await sql<{ is_manual: boolean }[]>`
-      SELECT is_manual FROM deliveries WHERE source_shipment_id = ${id}`;
-    expect(pair?.is_manual).toBe(false);
+    // Парную приёмку сервер больше не заводит (0172): приёмку перемещения оформляет
+    // тот, кто фиксирует факт, по заявке.
+    const paired = await sql`SELECT 1 FROM deliveries WHERE source_shipment_id = ${id}`;
+    expect(paired).toHaveLength(0);
   });
 
   /** Короткие id строк верхнего уровня выгрузки (колонка «id»). */

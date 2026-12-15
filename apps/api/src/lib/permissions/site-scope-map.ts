@@ -36,6 +36,10 @@ const ENFORCED = [
   'GET /api/v1/shipments',
   'GET /api/v1/shipments/export.xlsx',
   'GET /api/v1/shipments/:id',
+  // Перемещения: заявка видна, если её объект откуда или куда — в скоупе.
+  'GET /api/v1/transfers',
+  'GET /api/v1/transfers/:id',
+  'GET /api/v1/transfers/:id/link-candidates',
   // Счётчики Операций
   'GET /api/v1/reports/operations-counters',
   // Фото

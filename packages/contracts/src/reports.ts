@@ -111,7 +111,14 @@ export type ShipmentJournalResponse = z.infer<typeof ShipmentJournalResponseSche
  * приходят null.
  */
 export const MovementRowSchema = z.object({
+  /** Сторона строки. Значения прежние: старая сборка веба знает только их. */
   type: z.enum(['intake', 'shipment']),
+  /**
+   * Перемещение между объектами (0172): in — перемещение · поступление, out —
+   * перемещение · отгрузка; null — не перемещение. Старые отгрузки «Тип отгрузки:
+   * Перемещение на объект» — out с legacyTransfer.
+   */
+  transfer: z.enum(['in', 'out']).nullable().optional(),
   /** Уникальный ключ строки: `intake:<itemId>` / `shipment:<itemId>`. */
   rowKey: z.string(),
   itemId: z.string().uuid(),
@@ -124,7 +131,17 @@ export const MovementRowSchema = z.object({
   materialId: z.string().uuid().nullable(),
   materialName: z.string(),
   qty: z.string().nullable(),
+  /** План строки отгрузки-перемещения до сверки (qty тогда пусто). */
+  plannedQty: z.string().nullable().optional(),
   unit: z.string(),
+  /** Заявка на перемещение и вторая сторона (для перемещений). */
+  transferId: z.string().uuid().nullable().optional(),
+  transferDisplayId: z.number().int().nullable().optional(),
+  counterSiteCode: z.string().nullable().optional(),
+  counterSiteName: z.string().nullable().optional(),
+  counterMolName: z.string().nullable().optional(),
+  /** Отгрузка «Перемещение на объект», оформленная до заявок: получатель не указан. */
+  legacyTransfer: z.boolean().optional(),
   supplierName: z.string().nullable(),
   contractorName: z.string().nullable(),
   receiverName: z.string().nullable(),

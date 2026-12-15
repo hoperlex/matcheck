@@ -67,7 +67,8 @@ export async function materialRoutes(rawApp: FastifyInstance): Promise<void> {
     async (req) => {
       const { q, supplierId, from, to, limit, offset } = req.query;
       const filledStatusId = await resolveStatusId(app, 'delivery', 'filled');
-      const conditions = [eq(deliveries.statusId, filledStatusId)];
+      // Повторное оформление перемещения (0172) — только для сверки, в журнал не идёт.
+      const conditions = [eq(deliveries.statusId, filledStatusId), eq(deliveries.transferDuplicate, false)];
       if (q) {
         const like = escapeLike(q);
         conditions.push(

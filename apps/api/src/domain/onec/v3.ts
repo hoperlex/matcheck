@@ -86,6 +86,7 @@ export async function listQueueV3(
             left join delivery_onec_exports e on e.delivery_id = d.id
            where d.pending_deletion_at is null
              and d.source_shipment_id is null
+             and d.transfer_id is null
              and d.confirmed_by_mol_at >= ${opts.since}::timestamptz
              and (${opts.confirmedBefore ?? null}::timestamptz is null
                   or d.confirmed_by_mol_at < ${opts.confirmedBefore ?? null}::timestamptz)
@@ -433,7 +434,7 @@ export async function readDeliveriesV3(db: Db, deliveryIds: readonly string[]): 
       ...(await tx.execute(sql`
         select d.id::text as id,
                ${isoUtc('d.pending_deletion_at')} as pending_since,
-               (d.source_shipment_id is not null) as transfer,
+               (d.source_shipment_id is not null or d.transfer_id is not null) as transfer,
                ${isoUtc('d.dispatcher_checked_at')} as upd_present_at,
                ${isoUtc('d.dispatcher_verified_at')} as verified_at,
                u.email as verified_by,

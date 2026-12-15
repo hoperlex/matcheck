@@ -74,6 +74,18 @@ const TYPE_LABELS: Record<RowType, { label: string; color: string }> = {
   shipment: { label: 'Отгрузка', color: 'purple' },
 };
 
+// Перемещения между объектами (0172): строка остаётся своей стороной (type), а
+// признак перемещения приходит отдельным полем — старый ответ и старая сборка
+// продолжают работать как раньше.
+const TRANSFER_LABELS = {
+  in: { label: 'Перемещение · поступление', color: 'cyan' },
+  out: { label: 'Перемещение · отгрузка', color: 'geekblue' },
+} as const;
+
+function typeTagOf(r: Pick<MovementRow, 'type' | 'transfer'>): { label: string; color: string } {
+  return r.transfer ? TRANSFER_LABELS[r.transfer] : TYPE_LABELS[r.type];
+}
+
 /**
  * Строка журнала приходит с сервера уже унифицированной (/reports/movements):
  * поступления и отгрузки — одна лента по дате. Раньше страница делала два
@@ -330,9 +342,14 @@ export default function MaterialsPage() {
                 const targetKind = r.type === 'intake' ? 'delivery' : 'shipment';
                 return (
                   <Space size={4}>
-                    <Tag color={TYPE_LABELS[r.type].color} style={{ marginInlineEnd: 0 }}>
-                      {TYPE_LABELS[r.type].label}
+                    <Tag color={typeTagOf(r).color} style={{ marginInlineEnd: 0 }}>
+                      {typeTagOf(r).label}
                     </Tag>
+                    {r.legacyTransfer && (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        старое · получатель не указан
+                      </Typography.Text>
+                    )}
                     {targetId && (
                       <Tooltip title="Фото">
                         <Button
@@ -458,7 +475,7 @@ export default function MaterialsPage() {
                 </Typography.Text>
               </Space>
               <Space>
-                <Tag color={TYPE_LABELS[r.type].color}>{TYPE_LABELS[r.type].label}</Tag>
+                <Tag color={typeTagOf(r).color}>{typeTagOf(r).label}</Tag>
                 <Tag color={statusTagColor(r.statusCode)}>{r.statusLabel}</Tag>
                 <Typography.Text type="secondary">
                   {r.siteCode} · {r.siteName}

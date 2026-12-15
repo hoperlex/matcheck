@@ -375,6 +375,7 @@ async function lineOwners(
         on ds.delivery_id = k.delivery_id and ds.source_document_id = k.section_document_id
      where d.pending_deletion_at is null
        and d.source_shipment_id is null
+       and d.transfer_id is null
        and (${since}::timestamptz is null or d.confirmed_by_mol_at >= ${since}::timestamptz)
        and not coalesce(
              (case when k.section_document_id is not null

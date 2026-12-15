@@ -96,6 +96,7 @@ export async function runDetectionPass(
                join statuses s on s.id = d.status_id
               where d.id = e.delivery_id and d.pending_deletion_at is null
                 and d.source_shipment_id is null
+                and d.transfer_id is null
                 and s.entity_type = 'delivery' and s.code = 'confirmed_mol')
         returning 1)
       select count(*)::text as n from u`);

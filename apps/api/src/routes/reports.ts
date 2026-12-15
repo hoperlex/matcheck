@@ -272,6 +272,10 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           WHERE st.entity_type = 'delivery'
             AND st.code IN ('filled','confirmed_mol')
             AND d.pending_deletion_at IS NULL
+            -- Перемещение (0172): повторное оформление в учёт не идёт; приход —
+            -- только подтверждённая приёмка и только по факту (прибытие — процесс).
+            AND NOT d.transfer_duplicate
+            AND (d.transfer_id IS NULL OR (st.code = 'confirmed_mol' AND di.qty_actual IS NOT NULL))
             AND COALESCE(di.qty_actual, di.qty_planned) IS NOT NULL
             ${dateFilterDelivery}
             ${contractorFilterDelivery}
@@ -296,6 +300,10 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           WHERE st.entity_type = 'shipment'
             AND st.code IN ('shipped','confirmed_mol')
             AND s.pending_deletion_at IS NULL
+            -- Отгрузка-перемещение — расход по факту; план (строки из заявки до
+            -- сверки) расходом не считается.
+            AND NOT s.transfer_duplicate
+            AND (s.transfer_id IS NULL OR si.qty_actual IS NOT NULL)
             AND COALESCE(si.qty_actual, si.qty_planned) IS NOT NULL
             ${dateFilterShipment}
             ${contractorFilterShipment}
@@ -317,6 +325,11 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             AND s.pending_deletion_at IS NULL
             AND s.kind = 'transfer'
             AND s.dest_site_id IS NOT NULL
+            -- Приход перемещения по заявке (0172) — это приёмка в intakes; здесь
+            -- остаются только старые отгрузки-перемещения без парной приёмки, иначе
+            -- приход считался бы дважды.
+            AND s.transfer_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM deliveries pd WHERE pd.source_shipment_id = s.id)
             AND COALESCE(si.qty_actual, si.qty_planned) IS NOT NULL
             ${dateFilterShipment}
           GROUP BY s.dest_site_id, ${groupKeyShipment}, si.unit
@@ -433,6 +446,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const where: string[] = [
         `st.entity_type = 'delivery'`,
         `st.code IN ('filled', 'confirmed_mol')`,
+        `NOT d.transfer_duplicate`,
       ];
       // Инспектор КПП видит только свой объект — как в /deliveries. Без этого
       // журнал показывал ему поступления всех площадок.
@@ -565,7 +579,11 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
   // ничего, а фильтры по датам и сортировки работали по случайному срезу — при
   // тысячах записей это последние сутки.
   const MovementsQuerySchema = z.object({
+    // Сторона: поступление или отгрузка; перемещения входят в свою сторону. Значения
+    // прежние — старая сборка веба (PWA) знает только их.
     type: z.enum(['intake', 'shipment']).optional(),
+    // Перемещения (0172): only — только они, exclude — без них; без параметра — все.
+    transfer: z.enum(['only', 'exclude']).optional(),
     siteId: z.string().optional(),
     contractorId: z.string().optional(),
     q: z.string().trim().min(1).max(200).optional(),
@@ -609,10 +627,15 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const intakeWhere: string[] = [
         `st.entity_type = 'delivery'`,
         `st.code IN ('filled', 'confirmed_mol')`,
+        // Перемещение (0172): повторное оформление — только для сверки; приход по
+        // перемещению появляется после подтверждения приёмки, прибытие — процесс.
+        `NOT d.transfer_duplicate`,
+        `(d.transfer_id IS NULL OR st.code = 'confirmed_mol')`,
       ];
       const shipmentWhere: string[] = [
         `st.entity_type = 'shipment'`,
         `st.code IN ('shipped', 'confirmed_mol')`,
+        `NOT s.transfer_duplicate`,
       ];
       if (inspectorSite === null) {
         intakeWhere.push('false');
@@ -672,6 +695,8 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const intakeSql = `
         SELECT
           'intake'::text AS type,
+          CASE WHEN d.transfer_id IS NOT NULL OR d.source_shipment_id IS NOT NULL
+               THEN 'in' END AS transfer,
           'intake:' || di.id::text AS "rowKey",
           di.id AS "itemId",
           d.id AS "deliveryId",
@@ -682,8 +707,16 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           si.name AS "siteName",
           di.material_id AS "materialId",
           COALESCE(m.name, di.name_raw) AS "materialName",
-          COALESCE(di.qty_actual, di.qty_planned)::text AS qty,
+          CASE WHEN d.transfer_id IS NOT NULL THEN di.qty_actual
+               ELSE COALESCE(di.qty_actual, di.qty_planned) END::text AS qty,
+          NULL::text AS "plannedQty",
           di.unit AS unit,
+          d.transfer_id AS "transferId",
+          tr.display_id AS "transferDisplayId",
+          tfs.code AS "counterSiteCode",
+          tfs.name AS "counterSiteName",
+          tfm.full_name AS "counterMolName",
+          false AS "legacyTransfer",
           sup.name AS "supplierName",
           con.name AS "contractorName",
           NULL::text AS "receiverName",
@@ -712,11 +745,17 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           ORDER BY sdoc.doc_date DESC NULLS LAST
           LIMIT 1
         ) sd ON true
+        LEFT JOIN transfers tr ON tr.id = d.transfer_id
+        LEFT JOIN sites tfs ON tfs.id = tr.from_site_id
+        LEFT JOIN responsible_persons tfm ON tfm.id = tr.from_mol_id
         WHERE ${intakeWhere.join(' AND ')}`;
 
       const shipmentSql = `
         SELECT
           'shipment'::text AS type,
+          CASE WHEN s.kind = 'transfer' OR s.transfer_id IS NOT NULL
+                    OR s.purpose = 'Перемещение на объект'
+               THEN 'out' END AS transfer,
           'shipment:' || si2.id::text AS "rowKey",
           si2.id AS "itemId",
           NULL::uuid AS "deliveryId",
@@ -727,8 +766,19 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           so.name AS "siteName",
           si2.material_id AS "materialId",
           COALESCE(m.name, si2.name_raw) AS "materialName",
-          COALESCE(si2.qty_actual, si2.qty_planned)::text AS qty,
+          -- По заявке расход — только факт; строки из заявки до сверки — план.
+          CASE WHEN s.transfer_id IS NOT NULL THEN si2.qty_actual
+               ELSE COALESCE(si2.qty_actual, si2.qty_planned) END::text AS qty,
+          CASE WHEN s.transfer_id IS NOT NULL AND si2.qty_actual IS NULL
+               THEN si2.qty_planned::text END AS "plannedQty",
           si2.unit AS unit,
+          s.transfer_id AS "transferId",
+          tr.display_id AS "transferDisplayId",
+          ds2.code AS "counterSiteCode",
+          ds2.name AS "counterSiteName",
+          COALESCE(rmol.full_name, ttm.full_name) AS "counterMolName",
+          (s.transfer_id IS NULL AND s.kind <> 'transfer'
+            AND s.purpose = 'Перемещение на объект') AS "legacyTransfer",
           NULL::text AS "supplierName",
           NULL::text AS "contractorName",
           CASE
@@ -758,14 +808,24 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           ORDER BY sdoc.doc_date DESC NULLS LAST
           LIMIT 1
         ) sd ON true
+        LEFT JOIN responsible_persons rmol ON rmol.id = s.receiver_mol_id
+        LEFT JOIN transfers tr ON tr.id = s.transfer_id
+        LEFT JOIN responsible_persons ttm ON ttm.id = tr.to_mol_id
         WHERE ${shipmentWhere.join(' AND ')}`;
 
-      const union =
+      const sides =
         type === 'intake'
           ? intakeSql
           : type === 'shipment'
             ? shipmentSql
             : `${intakeSql} UNION ALL ${shipmentSql}`;
+      const transferFilter =
+        req.query.transfer === 'only'
+          ? 'WHERE u.transfer IS NOT NULL'
+          : req.query.transfer === 'exclude'
+            ? 'WHERE u.transfer IS NULL'
+            : '';
+      const union = `SELECT * FROM (${sides}) u ${transferFilter}`;
 
       // Сортировка по колонкам таблицы. qty и sum — числовые, поэтому
       // приводятся обратно: сравнение текстом поставило бы «9» после «10».
@@ -791,6 +851,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       return {
         items: rows.map((r) => ({
           type: r.type as 'intake' | 'shipment',
+          transfer: (r.transfer as 'in' | 'out' | null) ?? null,
           rowKey: String(r.rowKey),
           itemId: String(r.itemId),
           deliveryId: (r.deliveryId as string | null) ?? null,
@@ -803,6 +864,13 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           materialName: String(r.materialName),
           qty: r.qty === null || r.qty === undefined ? null : String(r.qty),
           unit: String(r.unit),
+          plannedQty: r.plannedQty == null ? null : String(r.plannedQty),
+          transferId: (r.transferId as string | null) ?? null,
+          transferDisplayId: r.transferDisplayId == null ? null : Number(r.transferDisplayId),
+          counterSiteCode: (r.counterSiteCode as string | null) ?? null,
+          counterSiteName: (r.counterSiteName as string | null) ?? null,
+          counterMolName: (r.counterMolName as string | null) ?? null,
+          legacyTransfer: r.legacyTransfer === true,
           supplierName: (r.supplierName as string | null) ?? null,
           contractorName: (r.contractorName as string | null) ?? null,
           receiverName: (r.receiverName as string | null) ?? null,
@@ -845,6 +913,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const where: string[] = [
         `st.entity_type = 'shipment'`,
         `st.code IN ('shipped', 'confirmed_mol')`,
+        `NOT s.transfer_duplicate`,
       ];
       if (req.user?.role === 'inspector_kpp') {
         if (!req.user.siteId) where.push('false');
@@ -1244,7 +1313,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             JOIN statuses st ON st.id = d.status_id
             CROSS JOIN bounds b
             WHERE st.entity_type = 'delivery' AND st.code = 'confirmed_mol'
-              AND d.pending_deletion_at IS NULL
+              AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
               AND d.confirmed_by_mol_at >= b.today_start
               AND d.confirmed_by_mol_at < b.today_start + interval '1 day'
               ${siteFilterD}
@@ -1255,7 +1324,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             JOIN statuses st ON st.id = s.status_id
             CROSS JOIN bounds b
             WHERE st.entity_type = 'shipment' AND st.code = 'confirmed_mol'
-              AND s.pending_deletion_at IS NULL
+              AND s.pending_deletion_at IS NULL AND NOT s.transfer_duplicate
               AND s.confirmed_by_mol_at >= b.today_start
               AND s.confirmed_by_mol_at < b.today_start + interval '1 day'
               ${siteFilterS}
@@ -1266,7 +1335,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             JOIN statuses st ON st.id = d.status_id
             CROSS JOIN bounds b
             WHERE st.entity_type = 'delivery' AND st.code = 'filled'
-              AND d.pending_deletion_at IS NULL
+              AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
               AND d.arrived_at >= b.today_start
               AND d.arrived_at < b.today_start + interval '1 day'
               ${siteFilterD}
@@ -1277,7 +1346,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             JOIN statuses st ON st.id = s.status_id
             CROSS JOIN bounds b
             WHERE st.entity_type = 'shipment' AND st.code = 'shipped'
-              AND s.pending_deletion_at IS NULL
+              AND s.pending_deletion_at IS NULL AND NOT s.transfer_duplicate
               AND s.shipped_at >= b.today_start
               AND s.shipped_at < b.today_start + interval '1 day'
               ${siteFilterS}
@@ -1288,7 +1357,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             JOIN statuses st ON st.id = d.status_id
             CROSS JOIN bounds b
             WHERE st.entity_type = 'delivery' AND st.code = 'filled'
-              AND d.pending_deletion_at IS NULL
+              AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
               AND (d.arrived_at IS NULL OR d.arrived_at < b.today_start)
               ${siteFilterD}
           ),
@@ -1298,7 +1367,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             JOIN statuses st ON st.id = s.status_id
             CROSS JOIN bounds b
             WHERE st.entity_type = 'shipment' AND st.code = 'shipped'
-              AND s.pending_deletion_at IS NULL
+              AND s.pending_deletion_at IS NULL AND NOT s.transfer_duplicate
               AND (s.shipped_at IS NULL OR s.shipped_at < b.today_start)
               ${siteFilterS}
           )
@@ -1401,8 +1470,8 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const periodD = `${dateExprD} BETWEEN '${fromStr}'::date AND '${toStr}'::date`;
       const periodS = `${dateExprS} BETWEEN '${fromStr}'::date AND '${toStr}'::date`;
 
-      const extraD: string[] = [`d.pending_deletion_at IS NULL`];
-      const extraS: string[] = [`s.pending_deletion_at IS NULL`];
+      const extraD: string[] = [`d.pending_deletion_at IS NULL`, `NOT d.transfer_duplicate`];
+      const extraS: string[] = [`s.pending_deletion_at IS NULL`, `NOT s.transfer_duplicate`];
       if (sIds.length) {
         extraD.push(uuidInClause('d.site_id', sIds));
         extraS.push(uuidInClause('s.site_id', sIds));
@@ -1534,7 +1603,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             FROM deliveries d
             JOIN statuses st ON st.id = d.status_id
             WHERE st.entity_type = 'delivery' AND st.code = 'filled'
-              AND d.pending_deletion_at IS NULL
+              AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
               AND d.arrived_at IS NOT NULL
               AND DATE(d.arrived_at AT TIME ZONE 'Europe/Moscow')
                 = DATE(NOW() AT TIME ZONE 'Europe/Moscow')
@@ -1545,7 +1614,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             FROM shipments s
             JOIN statuses st ON st.id = s.status_id
             WHERE st.entity_type = 'shipment' AND st.code = 'shipped'
-              AND s.pending_deletion_at IS NULL
+              AND s.pending_deletion_at IS NULL AND NOT s.transfer_duplicate
               AND s.shipped_at IS NOT NULL
               AND DATE(s.shipped_at AT TIME ZONE 'Europe/Moscow')
                 = DATE(NOW() AT TIME ZONE 'Europe/Moscow')
@@ -1556,7 +1625,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             FROM deliveries d
             JOIN statuses st ON st.id = d.status_id
             WHERE st.entity_type = 'delivery' AND st.code = 'filled'
-              AND d.pending_deletion_at IS NULL
+              AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
               AND (d.arrived_at IS NULL OR
                    DATE(d.arrived_at AT TIME ZONE 'Europe/Moscow')
                      < DATE(NOW() AT TIME ZONE 'Europe/Moscow'))
@@ -1567,7 +1636,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
             FROM shipments s
             JOIN statuses st ON st.id = s.status_id
             WHERE st.entity_type = 'shipment' AND st.code = 'shipped'
-              AND s.pending_deletion_at IS NULL
+              AND s.pending_deletion_at IS NULL AND NOT s.transfer_duplicate
               AND (s.shipped_at IS NULL OR
                    DATE(s.shipped_at AT TIME ZONE 'Europe/Moscow')
                      < DATE(NOW() AT TIME ZONE 'Europe/Moscow'))
