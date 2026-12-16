@@ -316,7 +316,7 @@ suite('ручной внос / вынос — is_manual (реальный Postgr
     expect(row).toBeUndefined();
   });
 
-  it('планшетный ручной вынос → true; перевод в перемещение → 422', async () => {
+  it('планшетный ручной вынос → true; перевод в перемещение — 200, без 422 (очередь планшета не встаёт)', async () => {
     currentUser = asInspector();
     const id = randomUUID();
 
@@ -333,28 +333,28 @@ suite('ручной внос / вынос — is_manual (реальный Postgr
       baseVersion: 1,
     });
 
-    expect(toTransfer.statusCode).toBe(422);
-    expect(toTransfer.json().error).toBe('manual_transfer_forbidden');
-    const [row] = await sql<{ kind: string; version: number }[]>`
-      SELECT kind, version FROM shipments WHERE id = ${id}`;
-    expect(row).toEqual({ kind: 'contractor', version: 1 });
+    expect(toTransfer.statusCode).toBe(200);
+    const [row] = await sql<{ kind: string; version: number; is_manual: boolean }[]>`
+      SELECT kind, version, is_manual FROM shipments WHERE id = ${id}`;
+    expect(row).toEqual({ kind: 'transfer', version: 2, is_manual: true });
     // Парная приёмка не заведена.
     const paired = await sql`SELECT 1 FROM deliveries WHERE source_shipment_id = ${id}`;
     expect(paired).toHaveLength(0);
   });
 
-  it('портал: явный ручной вынос перемещением → 400, обычное перемещение → false', async () => {
+  it('портал: явный ручной вынос перемещением — ручной; по маркеру — тоже', async () => {
     currentUser = asManager();
-    const bad = await post('/api/v1/shipments', {
-      ...tabletManualShipment(randomUUID()),
+    const explicitId = randomUUID();
+    const explicit = await post('/api/v1/shipments', {
+      ...tabletManualShipment(explicitId),
       comment: null,
       kind: 'transfer',
       destSiteId: otherSiteId,
       receiverCounterpartyId: counterpartyId,
       isManual: true,
     });
-    expect(bad.statusCode).toBe(400);
-    expect(bad.json().error).toBe('invalid_manual_entry');
+    expect(explicit.statusCode).toBe(200);
+    expect(await isManualOf('shipments', explicitId)).toBe(true);
 
     const id = randomUUID();
     const ok = await post('/api/v1/shipments', {
@@ -364,8 +364,7 @@ suite('ручной внос / вынос — is_manual (реальный Postgr
       receiverCounterpartyId: counterpartyId,
     });
     expect(ok.statusCode).toBe(200);
-    // Маркер есть, но перемещение ручным быть не может.
-    expect(await isManualOf('shipments', id)).toBe(false);
+    expect(await isManualOf('shipments', id)).toBe(true);
     // Парную приёмку сервер больше не заводит (0172): приёмку перемещения оформляет
     // тот, кто фиксирует факт, по заявке.
     const paired = await sql`SELECT 1 FROM deliveries WHERE source_shipment_id = ${id}`;

@@ -220,6 +220,12 @@ export const ShipmentUpsertSchema = z.object({
   siteId: z.string().uuid(),
   receiverCounterpartyId: z.string().uuid().nullable().optional(),
   receiverMolId: z.string().uuid().nullable().optional(),
+  /**
+   * МОЛ-отправитель срочного рейса с планшета (2a): вид «перемещение», «Куда»,
+   * receiverMolId и этот МОЛ без transferId — сервер заводит заявку по самой
+   * отгрузке (id тот же). В отгрузке не хранится; старые сборки поле не шлют.
+   */
+  senderMolId: z.string().uuid().nullable().optional(),
   destSiteId: z.string().uuid().nullable().optional(),
   /** Поставщик материала — см. ShipmentSchema.supplierId. */
   supplierId: z.string().uuid().nullable().optional(),

@@ -60,7 +60,6 @@ import { resolveConfirmedAt } from '../domain/operations/confirmed-at.js';
 import {
   decideManualOnCreate,
   InvalidManualEntryError,
-  MANUAL_TRANSFER_FORBIDDEN_MESSAGE,
 } from '../domain/operations/manual-entry.js';
 import { FOREIGN_SITE_RESPONSE, ForeignSiteError } from '../domain/operations/foreign-site.js';
 import { VersionConflictError } from '../domain/operations/version-conflict.js';
@@ -72,6 +71,7 @@ import {
 import { decideUnitsFromDocument, type DocumentItemUnit } from '../domain/operations/item-units.js';
 import { isMobileClient } from '../lib/client-type.js';
 import { hardDeleteShipmentInTx } from '../domain/operations/shipment-hard-delete.js';
+import { ensureOriginTransfer, mirrorOriginItems } from '../domain/transfers/origin.js';
 import {
   afterOperationHardDeleted,
   afterOperationMarked,
@@ -1425,17 +1425,8 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
               // Применить: сверка версии в самом UPDATE сняла бы решение обратно в 409.
               input.baseVersion = undefined;
             }
-            // Ручной вынос перемещением не бывает: перемещение заводит парную
-            // приёмку, а её 1 этап на планшете требует госномер. is_manual после
-            // создания не меняется, поэтому чтение вне транзакции гонки не даёт.
-            // Отгрузка, уже связанная с заявкой (привязка ручного выноса с портала),
-            // — перемещение по определению: вид задаёт заявка, не тело запроса.
-            if (existing.isManual && input.kind === 'transfer' && !existing.transferId) {
-              return reply.code(422).send({
-                error: 'manual_transfer_forbidden',
-                message: MANUAL_TRANSFER_FORBIDDEN_MESSAGE,
-              });
-            }
+            // Ручной вынос может быть перемещением (2a): запрет держался на парной
+            // приёмке, которой больше нет (0172), а 422 замораживал очередь планшета.
             await updateShipment(
               app,
               existing,
@@ -2656,10 +2647,25 @@ async function createShipment(
     // Отгрузка по заявке на перемещение (0172): заявка блокируется до шапки, поля
     // заявки (вид, «Куда», получатель) — от неё; по заявке уже есть основная
     // отгрузка — повторное оформление для сверки.
+    // Срочный рейс с планшета без заявки (2a): заявка заводится по самой отгрузке.
+    const originTransferId =
+      !input.transferId &&
+      input.kind === 'transfer' &&
+      input.id &&
+      (await ensureOriginTransfer(tx, {
+        shipmentId: input.id,
+        siteId: input.siteId,
+        destSiteId: input.destSiteId,
+        senderMolId: input.senderMolId,
+        receiverMolId: input.receiverMolId,
+        actorUserId: inspectorId,
+      }))
+        ? input.id
+        : null;
     const transferLink = await linkForCreate(
       tx,
       'shipment',
-      input.transferId,
+      input.transferId ?? originTransferId,
       input.siteId,
       inspectorId,
     );
@@ -2819,6 +2825,8 @@ async function createShipment(
       await touchSourceDocuments({ db: tx }, input.sourceDocumentIds);
     }
     if (transferLink) {
+      // Заявка по этой отгрузке — её позиции = строки отгрузки (до приёмки).
+      await mirrorOriginItems(tx, transferLink.transferId, created.id);
       await afterOperationWrite(
         tx,
         transferLink.transferId,
@@ -3164,6 +3172,7 @@ async function updateShipment(
     // мобильный Inbox фильтрует документы по привязкам и ждёт дельту.
     await touchSourceDocuments({ db: tx }, linkedDocumentIds);
     if (existing.transferId) {
+      await mirrorOriginItems(tx, existing.transferId, id);
       await afterOperationWrite(
         tx,
         existing.transferId,

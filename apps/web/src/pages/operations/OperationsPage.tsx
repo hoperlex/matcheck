@@ -30,6 +30,7 @@ import { ShipmentsHistory } from '../shipments/ShipmentsHistory';
 import { operationsListQuery, readOperationsFilters } from './operationsQuery';
 import { OPERATIONS_TAB_KEYS, applyOperationsTabMemory, pageUrl } from '../../shared/listMemory';
 import { TransfersSection, useAwaitingMyApproval } from '../transfers/TransfersSection';
+import { IncomingTransfersBlock } from '../transfers/IncomingTransfersBlock';
 
 // KppPage и ShipmentPage — крупные модули с собственными зависимостями
 // (IndexedDB, photoPipeline). Грузим лениво — модалка не появится без
@@ -552,7 +553,11 @@ export default function OperationsPage() {
           <TransfersSection bucket={tab === 'accepted' ? 'closed' : 'active'} />
         ) : tab === 'expected' ? (
           type === 'delivery' ? (
-            <ExpectedUpds onOpen={createFromUpd} filtersExtra={headerExtras} />
+            <>
+              {/* Входящие перемещения — над ожидаемыми УПД, как на планшете получателя. */}
+              {canSeeTransfers ? <IncomingTransfersBlock /> : null}
+              <ExpectedUpds onOpen={createFromUpd} filtersExtra={headerExtras} />
+            </>
           ) : (
             <ExpectedOutbound onOpen={createFromUpd} filtersExtra={headerExtras} />
           )

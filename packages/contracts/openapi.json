@@ -6466,6 +6466,13 @@
             ],
             "format": "uuid"
           },
+          "senderMolId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
           "destSiteId": {
             "type": [
               "string",

@@ -64,9 +64,6 @@ export function manualEntryViolation(
   if (input.inTransit) {
     return `${noun} не может быть транзитом`;
   }
-  if (kind === 'shipment' && input.kind === 'transfer') {
-    return 'Ручной вынос не может быть перемещением — оформите отгрузку с машиной';
-  }
   return null;
 }
 
@@ -104,6 +101,3 @@ export class InvalidManualEntryError extends Error {
   }
 }
 
-/** Перевод ручной отгрузки в перемещение — 422 `manual_transfer_forbidden`. */
-export const MANUAL_TRANSFER_FORBIDDEN_MESSAGE =
-  'Ручной вынос не может быть перемещением — оформите отгрузку с машиной';

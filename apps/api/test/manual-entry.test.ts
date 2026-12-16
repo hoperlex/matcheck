@@ -56,12 +56,12 @@ describe('decideManualOnCreate — подпись планшета', () => {
     ).toEqual({ ok: true, isManual: false });
   });
 
-  it('ручной вынос: contractor → да, transfer → нет', () => {
+  it('ручной вынос: и подрядчику, и перемещением (2a: парной приёмки больше нет)', () => {
     const sh = { ...tabletDelivery, comment: 'Ручной вынос', kind: 'contractor' };
     expect(decideManualOnCreate('shipment', sh)).toEqual({ ok: true, isManual: true });
     expect(decideManualOnCreate('shipment', { ...sh, kind: 'transfer' })).toEqual({
       ok: true,
-      isManual: false,
+      isManual: true,
     });
   });
 });
@@ -77,9 +77,10 @@ describe('decideManualOnCreate — явный флаг портала', () => {
     const r = decideManualOnCreate('delivery', { ...portal, vehiclePlate: 'А1' });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.message).toMatch(/без госномера/);
-    const t = decideManualOnCreate('shipment', { ...portal, kind: 'transfer' });
-    expect(t.ok).toBe(false);
-    if (!t.ok) expect(t.message).toMatch(/перемещением/);
+    expect(decideManualOnCreate('shipment', { ...portal, kind: 'transfer' })).toEqual({
+      ok: true,
+      isManual: true,
+    });
   });
 
   it('явный false перекрывает маркер', () => {
