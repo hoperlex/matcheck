@@ -58,6 +58,9 @@ export async function hasDeltaChanges(
   // поэтому и проверка обязана видеть оба — иначе удаление справочной записи
   // не доедет до планшета никогда.
   const deletionScope = site ? sql`and (site_id = ${site}::uuid or site_id is null)` : sql``;
+  const transferScope = site
+    ? sql`and (t.from_site_id = ${site}::uuid or t.to_site_id = ${site}::uuid)`
+    : sql``;
 
   const rows = await db.execute(sql`
     select (
@@ -75,6 +78,17 @@ export async function hasDeltaChanges(
            select 1 from source_document_visibility_events
             where created_at >= ${since}::timestamptz ${visibilityScope}
          )
+      -- Заявки на перемещение (этап 2a): объект — отправитель или получатель. Те
+      -- же источники, что у loadSyncTransfers: заявка, её история, её приёмки и
+      -- отгрузки (в том числе на объекте другой стороны).
+      or exists (select 1 from transfers t
+                  where t.updated_at >= ${since}::timestamptz ${transferScope})
+      or exists (select 1 from transfer_events e join transfers t on t.id = e.transfer_id
+                  where e.recorded_at >= ${since}::timestamptz ${transferScope})
+      or exists (select 1 from deliveries d join transfers t on t.id = d.transfer_id
+                  where d.updated_at >= ${since}::timestamptz ${transferScope})
+      or exists (select 1 from shipments s join transfers t on t.id = s.transfer_id
+                  where s.updated_at >= ${since}::timestamptz ${transferScope})
     ) as changed
   `);
 

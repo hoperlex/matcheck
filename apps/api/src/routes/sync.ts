@@ -47,6 +47,7 @@ import {
 } from '../domain/sourceDocuments/visibility-events.js';
 import { parseCapabilities, resolveGroupMode } from '../domain/groups/group-mode.js';
 import { hasDeltaChanges } from '../domain/sync/delta-changes.js';
+import { loadSyncTransfers } from '../domain/transfers/sync.js';
 import {
   decodePageToken,
   encodePageToken,
@@ -164,6 +165,7 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
           sites: [],
           statuses: [],
           units: [],
+          transfers: [],
           sourceDocuments: [],
           deliveries: [],
           shipments: [],
@@ -231,6 +233,7 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
               createdAt: u.createdAt.toISOString(),
               updatedAt: u.updatedAt.toISOString(),
             })),
+            transfers: [],
             sourceDocuments: [],
             deliveries: [],
             shipments: [],
@@ -280,6 +283,18 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
         .from(units)
         .where(eq(units.isActive, true))
         .orderBy(units.name);
+
+      // Заявки на перемещение объекта (этап 2a) — только на первой странице
+      // обхода: курсор снимка заморожен ею же, изменения во время листания
+      // приедут следующей дельтой.
+      const transferRows = req.query.pageToken
+        ? []
+        : await loadSyncTransfers(app.db, {
+            actor: req.user!,
+            siteId: inspectorOnly ? userSiteId : null,
+            since,
+            windowStart: effectiveSince,
+          });
 
       // Источниковые документы: для inspector_kpp фильтруем только по siteId.
       // Раньше тут был дополнительный фильтр not_exists (отдавать только не
@@ -846,6 +861,7 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
           createdAt: u.createdAt.toISOString(),
           updatedAt: u.updatedAt.toISOString(),
         })),
+        transfers: transferRows,
         sourceDocuments: sdRows.map((sd) => {
           const creator = sd.createdByUserId ? sdCreatorById.get(sd.createdByUserId) : null;
           // COALESCE-логика как в веб-портале (/source-documents list:527):

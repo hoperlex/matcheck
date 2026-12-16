@@ -86,6 +86,19 @@ export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>
   }
 }
 
+/** Статус приёмки или отгрузки — для блоков карточки (полная подпись — в самой операции). */
+const OP_STATUS_LABELS: Record<string, string> = {
+  not_filled: 'Не оформлена',
+  draft: 'Черновик',
+  filled: '1 этап',
+  shipped: 'Оформлена',
+  confirmed_mol: 'Подтверждено МОЛ',
+};
+
+export function opStatusLabel(code: string): string {
+  return OP_STATUS_LABELS[code] ?? code;
+}
+
 export const SOURCE_LABELS: Record<string, string> = {
   portal: 'портал',
   tablet: 'планшет',

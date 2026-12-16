@@ -324,7 +324,8 @@ export default function MaterialsPage() {
             {
               title: 'Тип',
               key: 'type',
-              width: 130,
+              // Шире прежних 130: «Перемещение · поступление» и строка П-N под ним.
+              width: 215,
               // По умолчанию открыт только «Поступление» — раздел исторически
               // называется «История поступлений». Пользователь снимает галочку
               // или ставит «Отгрузка», чтобы посмотреть исходящее движение.
@@ -346,41 +347,44 @@ export default function MaterialsPage() {
                 const targetId = r.type === 'intake' ? r.deliveryId : r.shipmentId;
                 const targetKind = r.type === 'intake' ? 'delivery' : 'shipment';
                 return (
-                  <Space size={4}>
-                    <Tag color={typeTagOf(r).color} style={{ marginInlineEnd: 0 }}>
-                      {typeTagOf(r).label}
-                    </Tag>
-                    {r.legacyTransfer && (
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        старое · получатель не указан
-                      </Typography.Text>
-                    )}
+                  <div>
+                    <Space size={4}>
+                      <Tag color={typeTagOf(r).color} style={{ marginInlineEnd: 0 }}>
+                        {typeTagOf(r).label}
+                      </Tag>
+                      {targetId && (
+                        <Tooltip title="Фото">
+                          <Button
+                            type="text"
+                            size="small"
+                            icon={<PictureOutlined />}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPhotosFor({ kind: targetKind, id: targetId });
+                            }}
+                          />
+                        </Tooltip>
+                      )}
+                    </Space>
+                    {/* Вторая строка: номер заявки (карточка перемещения; клик по
+                      строке — сама операция) или пометка старой отгрузки. */}
                     {r.transferId && r.transferDisplayId ? (
-                      // П-N — карточка перемещения; клик по строке — сама операция.
-                      <a
-                        style={{ fontSize: 12 }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigate(`/operations?type=transfer&transfer=${r.transferId}`);
-                        }}
-                      >
-                        П-{r.transferDisplayId}
-                      </a>
-                    ) : null}
-                    {targetId && (
-                      <Tooltip title="Фото">
-                        <Button
-                          type="text"
-                          size="small"
-                          icon={<PictureOutlined />}
+                      <div style={{ fontSize: 12 }}>
+                        <a
                           onClick={(e) => {
                             e.stopPropagation();
-                            setPhotosFor({ kind: targetKind, id: targetId });
+                            navigate(`/operations?type=transfer&transfer=${r.transferId}`);
                           }}
-                        />
-                      </Tooltip>
-                    )}
-                  </Space>
+                        >
+                          П-{r.transferDisplayId}
+                        </a>
+                      </div>
+                    ) : r.legacyTransfer ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
+                        старое · получатель не указан
+                      </Typography.Text>
+                    ) : null}
+                  </div>
                 );
               },
             },

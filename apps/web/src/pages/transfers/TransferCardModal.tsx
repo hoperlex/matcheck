@@ -34,7 +34,7 @@ import { operationCardUrl } from '../../shared/listMemory';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
 import { openTransferAttachment, transfersApi, transfersKeys } from '../../services/transfers';
 import { ReasonModal, TransferFactModal, transferErrorText, type FactKind } from './TransferFactModals';
-import { SOURCE_LABELS, eventText, flagLabels, qtyDiff, stateLabel, transferNo } from './transferLabels';
+import { SOURCE_LABELS, eventText, flagLabels, opStatusLabel, qtyDiff, stateLabel, transferNo } from './transferLabels';
 
 const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 
@@ -298,7 +298,7 @@ export function TransferCardModal({
             return (
               <Space key={d.id} style={{ display: 'flex', marginBottom: 6 }}>
                 <OpLink kind={d.side} op={d} />
-                <Tag>{d.statusCode}</Tag>
+                <Tag>{opStatusLabel(d.statusCode)}</Tag>
                 {allowed ? (
                   <Popconfirm
                     title="Сделать основной?"

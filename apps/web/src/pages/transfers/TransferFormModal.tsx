@@ -360,7 +360,9 @@ export function TransferFormModal({
             title: 'Ед.',
             key: 'unit',
             width: 110,
-            render: (_, i) => <UnitSelect value={i.unit} onChange={(v) => patch(i.key, { unit: v })} />,
+            render: (_, i) => (
+              <UnitSelect value={i.unit} onChange={(v) => patch(i.key, { unit: v })} style={{ width: '100%' }} />
+            ),
           },
           {
             title: 'Кол-во',
@@ -380,7 +382,7 @@ export function TransferFormModal({
           {
             title: 'Тип',
             key: 'kind',
-            width: 120,
+            width: 140,
             render: (_, i) => (
               <Select
                 style={{ width: '100%' }}
@@ -410,7 +412,7 @@ export function TransferFormModal({
           {
             title: 'Комментарий',
             key: 'comment',
-            width: 180,
+            width: 160,
             render: (_, i) => <Input value={i.comment ?? ''} onChange={(e) => patch(i.key, { comment: e.target.value })} maxLength={1000} />,
           },
           {

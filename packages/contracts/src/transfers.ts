@@ -399,3 +399,14 @@ export const TransferItemsImportResponseSchema = z.object({
   withErrors: z.number().int(),
 });
 export type TransferItemsImportResponse = z.infer<typeof TransferItemsImportResponseSchema>;
+
+// ─── Планшет (этап 2a) ──────────────────────────────────────────────────────
+
+/**
+ * Заявка в /sync для планшета: карточка без истории и без «доступных действий»
+ * (их считает портал по правам пользователя). Объект планшета — отправитель или
+ * получатель. Заявки не удаляются — меняется состояние; блок «Ожидаемые
+ * перемещения» фильтрует по нему.
+ */
+export const SyncTransferSchema = TransferSchema.omit({ events: true, allowedActions: true });
+export type SyncTransfer = z.infer<typeof SyncTransferSchema>;

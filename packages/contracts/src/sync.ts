@@ -9,6 +9,7 @@ import { AssetSchema } from './assets.js';
 import { SiteSchema } from './sites.js';
 import { StatusSchema } from './statuses.js';
 import { UnitSchema } from './units.js';
+import { SyncTransferSchema } from './transfers.js';
 
 // Журнал hard-delete операций. Возвращается /sync с фильтром `deleted_at >= since`
 // (для initial-sync без since — пустые массивы; полная история не нужна).
@@ -49,6 +50,11 @@ export const SyncDeltaResponseSchema = z.object({
   // на мобиле. Меняются редко. На клиенте сохраняются в Room, далее
   // используются как whitelist при добавлении строк материалов.
   units: z.array(UnitSchema),
+  // Заявки на перемещение (0172, этап 2a) объекта планшета — откуда или куда.
+  // Аддитивно: 1.0.42 поле игнорирует. Стоят после объектов и единиц, на
+  // которые ссылаются, и до приёмок/отгрузок, которые ссылаются на них
+  // (правило совместимости №6). Отдаются на первой странице обхода.
+  transfers: z.array(SyncTransferSchema).optional(),
   deletedIds: SyncDeletedIdsSchema,
   // Почему документ из deletedIds.sourceDocuments ушёл из выдачи: 'deleted' —
   // удалён (entity_deletions), 'hidden' — скрыт меткой видимости и может

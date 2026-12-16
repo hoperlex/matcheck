@@ -17463,6 +17463,547 @@
               ]
             }
           },
+          "transfers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "displayId": {
+                  "type": "integer"
+                },
+                "ownerKind": {
+                  "type": "string",
+                  "enum": [
+                    "mol",
+                    "contractor"
+                  ]
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "requested",
+                    "approved",
+                    "shipped",
+                    "arrived",
+                    "received",
+                    "rejected",
+                    "cancelled"
+                  ]
+                },
+                "flags": {
+                  "type": "object",
+                  "properties": {
+                    "withoutPriorApproval": {
+                      "type": "boolean"
+                    },
+                    "factAfterClose": {
+                      "type": "boolean"
+                    },
+                    "discrepancy": {
+                      "type": "boolean"
+                    },
+                    "autoShipment": {
+                      "type": "boolean"
+                    },
+                    "hasDuplicate": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "withoutPriorApproval",
+                    "factAfterClose",
+                    "discrepancy",
+                    "autoShipment",
+                    "hasDuplicate"
+                  ]
+                },
+                "fromSite": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "code",
+                    "name"
+                  ]
+                },
+                "toSite": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "code",
+                    "name"
+                  ]
+                },
+                "fromMol": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "toMol": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "contractor": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "comment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "createdBy": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "createdAt": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "integer"
+                },
+                "approvedBy": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "approvedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "rejectedBy": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "rejectedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "rejectedReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "cancelledBy": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "cancelledAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "cancelledReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "shipment": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "displayId": {
+                      "type": "integer"
+                    },
+                    "statusCode": {
+                      "type": "string"
+                    },
+                    "auto": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "displayId",
+                    "statusCode",
+                    "auto"
+                  ]
+                },
+                "delivery": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "displayId": {
+                      "type": "integer"
+                    },
+                    "statusCode": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "displayId",
+                    "statusCode"
+                  ]
+                },
+                "duplicates": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "displayId": {
+                        "type": "integer"
+                      },
+                      "statusCode": {
+                        "type": "string"
+                      },
+                      "side": {
+                        "type": "string",
+                        "enum": [
+                          "shipment",
+                          "delivery"
+                        ]
+                      },
+                      "qty": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "displayId",
+                      "statusCode",
+                      "side",
+                      "qty"
+                    ]
+                  }
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "lineNo": {
+                        "type": "integer"
+                      },
+                      "itemKind": {
+                        "type": "string",
+                        "enum": [
+                          "material",
+                          "asset"
+                        ]
+                      },
+                      "materialId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
+                      "assetId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
+                      "inventoryNumber": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "serialNumber": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "nameRaw": {
+                        "type": "string"
+                      },
+                      "unit": {
+                        "type": "string"
+                      },
+                      "qty": {
+                        "type": "string"
+                      },
+                      "comment": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "shippedQty": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "receivedQty": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "lineNo",
+                      "itemKind",
+                      "materialId",
+                      "assetId",
+                      "inventoryNumber",
+                      "serialNumber",
+                      "nameRaw",
+                      "unit",
+                      "qty",
+                      "comment",
+                      "shippedQty",
+                      "receivedQty"
+                    ]
+                  }
+                },
+                "attachments": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "fileName": {
+                        "type": "string"
+                      },
+                      "mime": {
+                        "type": "string"
+                      },
+                      "sizeBytes": {
+                        "type": "integer"
+                      },
+                      "uploadedBy": {
+                        "type": [
+                          "object",
+                          "null"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "name": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name"
+                        ]
+                      },
+                      "uploadedAt": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "fileName",
+                      "mime",
+                      "sizeBytes",
+                      "uploadedBy",
+                      "uploadedAt"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "displayId",
+                "ownerKind",
+                "state",
+                "flags",
+                "fromSite",
+                "toSite",
+                "fromMol",
+                "toMol",
+                "contractor",
+                "comment",
+                "createdBy",
+                "createdAt",
+                "updatedAt",
+                "version",
+                "approvedBy",
+                "approvedAt",
+                "rejectedBy",
+                "rejectedAt",
+                "rejectedReason",
+                "cancelledBy",
+                "cancelledAt",
+                "cancelledReason",
+                "shipment",
+                "delivery",
+                "duplicates",
+                "items",
+                "attachments"
+              ]
+            }
+          },
           "deletedIds": {
             "type": "object",
             "properties": {
