@@ -62,6 +62,12 @@ export function TransferCardModal({
   const user = useAuthStore((s) => s.user);
   const { can } = usePermissions();
   const [fact, setFact] = useState<FactKind | null>(null);
+  // Отгрузка, отмеченная при переходе из подсказки «сначала привяжите отгрузку».
+  const [factPicked, setFactPicked] = useState<string | null>(null);
+  const closeFact = () => {
+    setFact(null);
+    setFactPicked(null);
+  };
   const [reason, setReason] = useState<'reject' | 'cancel' | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -112,6 +118,8 @@ export function TransferCardModal({
   const canManageFiles =
     !closed && can('operations.transfers', 'edit') && (t.createdBy?.id === user?.id || ['admin', 'manager'].includes(user?.role ?? ''));
   const shipmentPending = !t.shipment || t.shipment.auto;
+  const canLinkShipment =
+    !closed && t.state !== 'received' && can('operations.shipments', 'edit') && onFrom && !t.shipment;
 
   const actions: { key: string; label: string; primary?: boolean; danger?: boolean; onClick: () => void }[] = [];
   if (t.allowedActions.approve) {
@@ -127,7 +135,7 @@ export function TransferCardModal({
         actions.push({ key: 'receive', label: 'Принять сразу', onClick: () => setFact('receive') });
       }
     }
-    if (can('operations.shipments', 'edit') && onFrom && !t.shipment) {
+    if (canLinkShipment) {
       actions.push({ key: 'link-shipment', label: 'Привязать оформленную отгрузку', onClick: () => setFact('link-shipment') });
     }
     if (can('operations.deliveries', 'edit') && onTo && !t.delivery) {
@@ -414,12 +422,24 @@ export function TransferCardModal({
 
       {fact ? (
         <TransferFactModal
+          // Новое окно на каждое действие: переход из приёмки к привязке отгрузки
+          // не должен унести введённое количество и id операции прошлого окна.
+          key={`${fact}:${factPicked ?? ''}`}
           kind={fact}
           transfer={t}
-          onClose={() => setFact(null)}
+          initialPicked={fact === 'link-shipment' ? factPicked : null}
+          onLinkShipment={
+            canLinkShipment
+              ? (shipmentId) => {
+                  setFactPicked(shipmentId);
+                  setFact('link-shipment');
+                }
+              : undefined
+          }
+          onClose={closeFact}
           onDone={(next) => {
             apply(next);
-            setFact(null);
+            closeFact();
           }}
         />
       ) : null}
