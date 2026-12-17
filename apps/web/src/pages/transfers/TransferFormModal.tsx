@@ -82,6 +82,19 @@ export function draftItemErrors(i: DraftItem): string[] {
   return out;
 }
 
+/** Нетронутая строка: в ней ничего не введено — не ошибка и при сохранении отбрасывается. */
+export function isBlankDraft(i: DraftItem): boolean {
+  return (
+    !i.importErrors?.length &&
+    !i.nameRaw.trim() &&
+    !i.unit &&
+    (i.qty === null || i.qty === '') &&
+    !i.inventoryNumber?.trim() &&
+    !i.serialNumber?.trim() &&
+    !i.comment?.trim()
+  );
+}
+
 export function itemsFromCard(card: Transfer): DraftItem[] {
   return card.items.map((i) => ({
     key: i.id,
@@ -177,8 +190,11 @@ export function TransferFormModal({
       }),
     );
 
-  const rowErrors = items.map((i) => (i.importErrors?.length ? i.importErrors : draftItemErrors(i)));
+  const rowErrors = items.map((i) =>
+    isBlankDraft(i) ? [] : i.importErrors?.length ? i.importErrors : draftItemErrors(i),
+  );
   const invalidRows = rowErrors.filter((e) => e.length > 0).length;
+  const filled = items.filter((i) => !isBlankDraft(i));
   const headerError = !fromSiteId || !toSiteId
     ? 'Выберите объекты «Откуда» и «Куда»'
     : fromSiteId === toSiteId
@@ -203,7 +219,7 @@ export function TransferFormModal({
         comment: r.comment,
         importErrors: r.errors.length ? r.errors.map((e) => `Строка ${r.rowNo}: ${e}`) : undefined,
       }));
-      setItems((prev) => [...prev.filter((i) => i.nameRaw.trim() || i.qty || i.unit), ...imported]);
+      setItems((prev) => [...prev.filter((i) => !isBlankDraft(i)), ...imported]);
       if (res.withErrors) {
         message.warning(`Загружено строк: ${res.rows.length}, с ошибками: ${res.withErrors} — исправьте их или удалите`);
       } else {
@@ -218,7 +234,7 @@ export function TransferFormModal({
   };
 
   const save = async () => {
-    if (headerError || invalidRows > 0 || items.length === 0) return;
+    if (headerError || invalidRows > 0 || filled.length === 0) return;
     setBusy(true);
     setError(null);
     const body = {
@@ -228,7 +244,7 @@ export function TransferFormModal({
       fromMolId,
       toMolId,
       comment: comment.trim() || null,
-      items: items.map(toInput),
+      items: filled.map(toInput),
     };
     try {
       let card = editing
@@ -262,11 +278,20 @@ export function TransferFormModal({
         <Space>
           {invalidRows > 0 ? <Typography.Text type="danger">Строк с ошибками: {invalidRows}</Typography.Text> : null}
           <Button onClick={onClose}>Отмена</Button>
-          <Tooltip title={headerError ?? (invalidRows ? 'Исправьте или удалите строки с ошибками' : null)}>
+          <Tooltip
+            title={
+              headerError ??
+              (invalidRows
+                ? 'Исправьте или удалите строки с ошибками'
+                : filled.length === 0
+                  ? 'Добавьте хотя бы одну позицию'
+                  : null)
+            }
+          >
             <Button
               type="primary"
               loading={busy}
-              disabled={!!headerError || invalidRows > 0 || items.length === 0}
+              disabled={!!headerError || invalidRows > 0 || filled.length === 0}
               onClick={() => void save()}
             >
               {editing
@@ -348,7 +373,7 @@ export function TransferFormModal({
             render: (_, i, idx) => (
               <div>
                 <Input value={i.nameRaw} onChange={(e) => patch(i.key, { nameRaw: e.target.value })} maxLength={500} />
-                {rowErrors[idx]?.length && (i.importErrors?.length || i.nameRaw || i.qty || i.unit) ? (
+                {rowErrors[idx]?.length ? (
                   <Typography.Text type="danger" style={{ fontSize: 12 }}>
                     {rowErrors[idx]!.join('; ')}
                   </Typography.Text>
