@@ -655,6 +655,7 @@ function assembleDeliveryDto(
     id: i.id,
     sourceDocumentId: i.sourceDocumentId,
     sourceDocumentItemId: i.sourceDocumentItemId,
+    transferItemId: i.transferItemId,
     itemKind: i.itemKind,
     materialId: i.materialId,
     assetId: i.assetId,

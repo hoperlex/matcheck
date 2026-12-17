@@ -270,7 +270,16 @@ async function validateBody(db: DbOrTx, b: NormalizedBody): Promise<void> {
 // ─── Факты и состояние ──────────────────────────────────────────────────────
 
 export type Facts = {
-  shipment: { id: string; displayId: number; statusCode: string; auto: boolean } | null;
+  // vehiclePlate/shippedAt — для карточки и /sync получателя (этап 2b-0): чужие
+  // отгрузки ему не приходят, а «В пути» показывается с госномером.
+  shipment: {
+    id: string;
+    displayId: number;
+    statusCode: string;
+    auto: boolean;
+    vehiclePlate: string | null;
+    shippedAt: string | null;
+  } | null;
   delivery: { id: string; displayId: number; statusCode: string } | null;
   hasDuplicate: boolean;
 };
@@ -282,6 +291,8 @@ export async function loadFacts(db: DbOrTx, transferId: string): Promise<Facts> 
       displayId: shipments.displayId,
       statusCode: statuses.code,
       autoFrom: shipments.autoFromDeliveryId,
+      vehiclePlate: shipments.vehiclePlate,
+      shippedAt: shipments.shippedAt,
     })
     .from(shipments)
     .innerJoin(statuses, eq(statuses.id, shipments.statusId))
@@ -319,6 +330,8 @@ export async function loadFacts(db: DbOrTx, transferId: string): Promise<Facts> 
           displayId: shipment.displayId,
           statusCode: shipment.statusCode,
           auto: shipment.autoFrom !== null,
+          vehiclePlate: shipment.vehiclePlate,
+          shippedAt: shipment.shippedAt?.toISOString() ?? null,
         }
       : null,
     delivery: delivery ?? null,

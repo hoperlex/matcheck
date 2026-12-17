@@ -413,6 +413,13 @@
             ],
             "format": "uuid"
           },
+          "transferItemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
           "itemKind": {
             "type": "string",
             "enum": [
@@ -1128,6 +1135,13 @@
                   "format": "uuid"
                 },
                 "sourceDocumentItemId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "transferItemId": {
                   "type": [
                     "string",
                     "null"
@@ -2879,6 +2893,13 @@
                         ],
                         "format": "uuid"
                       },
+                      "transferItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
                       "itemKind": {
                         "type": "string",
                         "enum": [
@@ -4368,6 +4389,13 @@
                       ],
                       "format": "uuid"
                     },
+                    "transferItemId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    },
                     "itemKind": {
                       "type": "string",
                       "enum": [
@@ -5328,6 +5356,13 @@
             ],
             "format": "uuid"
           },
+          "transferItemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
           "itemKind": {
             "type": "string",
             "enum": [
@@ -5801,6 +5836,13 @@
                   "format": "uuid"
                 },
                 "sourceDocumentItemId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "transferItemId": {
                   "type": [
                     "string",
                     "null"
@@ -7024,6 +7066,13 @@
                         ],
                         "format": "uuid"
                       },
+                      "transferItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
                       "itemKind": {
                         "type": "string",
                         "enum": [
@@ -7958,6 +8007,13 @@
                       "format": "uuid"
                     },
                     "sourceDocumentItemId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    },
+                    "transferItemId": {
                       "type": [
                         "string",
                         "null"
@@ -13491,6 +13547,13 @@
                         ],
                         "format": "uuid"
                       },
+                      "transferItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
                       "itemKind": {
                         "type": "string",
                         "enum": [
@@ -14701,6 +14764,13 @@
                         "format": "uuid"
                       },
                       "sourceDocumentItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
+                      "transferItemId": {
                         "type": [
                           "string",
                           "null"
@@ -17764,6 +17834,18 @@
                     },
                     "auto": {
                       "type": "boolean"
+                    },
+                    "vehiclePlate": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "shippedAt": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [

@@ -228,7 +228,16 @@ export const TransferSchema = z.object({
   cancelledBy: RefSchema.nullable(),
   cancelledAt: z.string().nullable(),
   cancelledReason: z.string().nullable(),
-  shipment: OperationRefSchema.extend({ auto: z.boolean() }).nullable(),
+  /**
+   * vehiclePlate и shippedAt — госномер и время рейса для объекта-получателя: чужие
+   * отгрузки ему в /sync не приходят, а планшету нужно показать «В пути» с номером
+   * машины. optional — аддитивно (этап 2b-0).
+   */
+  shipment: OperationRefSchema.extend({
+    auto: z.boolean(),
+    vehiclePlate: z.string().nullable().optional(),
+    shippedAt: z.string().nullable().optional(),
+  }).nullable(),
   delivery: OperationRefSchema.nullable(),
   /**
    * Повторные оформления (не помеченные на удаление) — для сверки и «Сделать
