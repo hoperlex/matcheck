@@ -7,7 +7,8 @@
  *     строками со склада, и заявка уходит с ключом позиции и признаком;
  *   - форма: «больше доступного» — предупреждение, ручная строка при загруженном
  *     складе — пометка «нет в материалах отправителя»;
- *   - меню: «Склады» у админа, менеджера и мониторинга, у инспектора — нет.
+ *   - меню: «Склады» у админа, менеджера и мониторинга, у инспектора — нет;
+ *   - колонка «Учётка» (Э5c): роль, число учёток, не включённые.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -222,6 +223,46 @@ describe('список ответственных', () => {
     expect(screen.getByText(/получатель Студзинский Виктор Михайлович/)).toBeTruthy();
     expect(screen.getByText(/3 позиции/)).toBeTruthy();
     expect(screen.getByText('в пути')).toBeTruthy();
+  });
+
+  it('«Учётка»: роль одной учётки, число нескольких, не включённые серым; без учёток и без поля — прочерк', async () => {
+    const row = (n: number, name: string, accounts?: object) => ({
+      ...holder,
+      holder: `mol:0000000${n}-0000-4000-8000-000000000000`,
+      id: `0000000${n}-0000-4000-8000-000000000000`,
+      name,
+      sites: [],
+      positions: 0,
+      inTransitOut: [],
+      inTransitIn: [],
+      lastMovementAt: null,
+      lastMovementKind: null,
+      ...(accounts ? { accounts } : {}),
+    });
+    state.holders = [
+      row(1, 'Пользователь Один', { active: 1, inactive: 0, role: 'member' }),
+      row(2, 'Менеджер Два', { active: 1, inactive: 0, role: 'manager' }),
+      row(3, 'Подрядчик Три', { active: 2, inactive: 1, role: null }),
+      row(4, 'Заявки Четыре', { active: 0, inactive: 2, role: null }),
+      row(5, 'Заявка Пять', { active: 0, inactive: 1, role: null }),
+      row(6, 'Без учётки Шесть', { active: 0, inactive: 0, role: null }),
+      row(7, 'Старый API Семь'),
+    ];
+    renderAt('/warehouses');
+    expect(await screen.findByText('Пользователь Один')).toBeTruthy();
+    expect(screen.getAllByText('Учётка').length).toBeGreaterThan(0);
+    const lastCell = (name: string) => {
+      const cells = screen.getByText(name).closest('tr')!.querySelectorAll('td');
+      return cells[cells.length - 1]!.textContent;
+    };
+    expect(lastCell('Пользователь Один')).toBe('Пользователь');
+    expect(lastCell('Менеджер Два')).toBe('Менеджер');
+    // Не включённые — второй строкой.
+    expect(lastCell('Подрядчик Три')).toBe('2 учётки+1 не включена');
+    expect(lastCell('Заявки Четыре')).toBe('2 не включены');
+    expect(lastCell('Заявка Пять')).toBe('не включена');
+    expect(lastCell('Без учётки Шесть')).toBe('—');
+    expect(lastCell('Старый API Семь')).toBe('—');
   });
 
   it('склонение: 1 перемещение, 2 перемещения, 5 перемещений', async () => {

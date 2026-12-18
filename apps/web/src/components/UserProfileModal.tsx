@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
 import {
   Alert,
   Button,
@@ -12,13 +14,55 @@ import {
   message,
   type FormInstance,
 } from 'antd';
-import { KeyOutlined, LogoutOutlined, PhoneOutlined } from '@ant-design/icons';
+import { KeyOutlined, LogoutOutlined, PhoneOutlined, UserOutlined } from '@ant-design/icons';
 import type { UserDto } from '@matcheck/contracts';
 import { api, ApiError } from '../services/api';
 import { localizeApiError } from '../services/errorMessages';
 import { ssoEnabled, useAuthConfig } from '../services/authConfig';
 import { useAuthStore } from '../stores/auth';
 import { useLogout } from './useLogout';
+import { hasMyMaterials, MY_MATERIALS_PATH } from '../app/layout/navItems';
+import { ME_HOLDER, mskToday, warehousesApi, warehousesKeys } from '../services/warehouses';
+import { plural } from '../pages/warehouses/shared';
+
+/**
+ * «Мои материалы: N позиций на M объектах →» (склады Э5c). Запрос и ключ кэша — те же,
+ * что у шапки «Моих материалов» (HolderMaterialsPage): только `/warehouses/me`, матрица
+ * «Пользователю» закрыта.
+ */
+function MyMaterialsLine({ onOpen }: { onOpen: () => void }) {
+  const date = mskToday();
+  const q = useQuery({
+    queryKey: warehousesKeys.holder(ME_HOLDER, { head: true, date }),
+    queryFn: () => warehousesApi.me({ date, limit: 1 }),
+    staleTime: 60_000,
+  });
+  if (q.error instanceof ApiError && q.error.code === 'not_bound') {
+    return (
+      <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
+        <UserOutlined /> Мои материалы: учётка не привязана к МОЛ или подрядчику — обратитесь к администратору
+      </Typography.Paragraph>
+    );
+  }
+  let tail = '';
+  if (q.isLoading) tail = '…';
+  else if (q.data && !q.data.started) tail = 'учёт ещё не начат';
+  else if (q.data) {
+    const n = q.data.sites.reduce((sum, x) => sum + x.positions, 0);
+    const m = q.data.sites.length;
+    tail =
+      n === 0
+        ? 'пока ничего не числится'
+        : `${n} ${plural(n, 'позиция', 'позиции', 'позиций')} на ${m} ${plural(m, 'объекте', 'объектах', 'объектах')}`;
+  }
+  return (
+    <Typography.Paragraph style={{ marginBottom: 16 }}>
+      <Typography.Link onClick={onOpen}>
+        <UserOutlined /> Мои материалы{tail ? `: ${tail}` : ''} →
+      </Typography.Link>
+    </Typography.Paragraph>
+  );
+}
 
 /**
  * Личный кабинет: модалка с двумя секциями.
@@ -42,12 +86,16 @@ import { useLogout } from './useLogout';
  *
  * Выход — с повторами и «Выход не завершён» (components/useLogout.ts): в su10
  * уходим только после того, как сервер подтвердил выход из портала.
+ *
+ * Над профилем — ссылка «Мои материалы» с числом позиций и объектов, если они у учётки
+ * есть (hasMyMaterials: «Пользователь» или привязанная запись МОЛ).
  */
 export function UserProfileModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const user = useAuthStore((s) => s.user);
   const { config } = useAuthConfig();
   const { pending: loggingOut, failed: logoutFailed, logout, retry } = useLogout();
   const setUser = useAuthStore((s) => s.setUser);
+  const navigate = useNavigate();
   const [profileForm] = Form.useForm<{ fullName: string; phone: string }>();
   const [passwordForm] = Form.useForm<{
     currentPassword: string;
@@ -195,6 +243,14 @@ export function UserProfileModal({ open, onClose }: { open: boolean; onClose: ()
               Повторить
             </Button>
           }
+        />
+      ) : null}
+      {open && hasMyMaterials(user) ? (
+        <MyMaterialsLine
+          onOpen={() => {
+            onClose();
+            navigate(MY_MATERIALS_PATH);
+          }}
         />
       ) : null}
       <Typography.Title level={5} style={{ marginTop: 0 }}>

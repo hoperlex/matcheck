@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { UserRoleSchema } from './auth.js';
 import { DeliveryPurposeSchema, ItemKindSchema } from './deliveries.js';
 import { decimalString } from './decimal-string.js';
 
@@ -85,6 +86,20 @@ export type WarehouseHolderTransit = z.infer<typeof WarehouseHolderTransitSchema
 export const WarehouseMoveKindSchema = z.enum(['upload', 'receipt', 'transfer_in', 'transfer_out']);
 export type WarehouseMoveKind = z.infer<typeof WarehouseMoveKindSchema>;
 
+/**
+ * Учётки, которым открыты «Мои материалы» этого держателя (склады Э5c): у МОЛ — учётка
+ * «Пользователь» или «Менеджер» с привязанной записью (одна), у подрядчика —
+ * «Пользователи» с его привязкой. Учётки кабинета подрядчика не считаются.
+ */
+export const WarehouseHolderAccountsSchema = z.object({
+  active: z.number().int(),
+  /** Учётка есть, но не включена администратором. */
+  inactive: z.number().int(),
+  /** Роль активной учётки, если она одна. */
+  role: UserRoleSchema.nullable(),
+});
+export type WarehouseHolderAccounts = z.infer<typeof WarehouseHolderAccountsSchema>;
+
 export const WarehouseHolderRowSchema = WarehouseHolderSchema.extend({
   /** Объекты, где у держателя есть остаток, со счётом позиций. */
   sites: z.array(SiteRef.extend({ positions: z.number().int() })),
@@ -96,6 +111,7 @@ export const WarehouseHolderRowSchema = WarehouseHolderSchema.extend({
   /** Последняя запись книги держателя не позже конца дня. */
   lastMovementAt: z.string().nullable(),
   lastMovementKind: WarehouseMoveKindSchema.nullable(),
+  accounts: WarehouseHolderAccountsSchema,
 });
 export type WarehouseHolderRow = z.infer<typeof WarehouseHolderRowSchema>;
 

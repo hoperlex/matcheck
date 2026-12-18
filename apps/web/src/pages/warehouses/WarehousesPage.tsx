@@ -2,13 +2,14 @@
 // подрядчики, все позиции. Клик по держателю — его материалы; по позиции — путь.
 
 import { useMemo, useState } from 'react';
-import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Typography } from 'antd';
+import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Tooltip, Typography } from 'antd';
 import dayjs from 'dayjs';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type {
   CustomerCounterparty,
   Site,
+  WarehouseHolderAccounts,
   WarehouseHolderRow,
   WarehousePosition,
 } from '@matcheck/contracts';
@@ -26,6 +27,7 @@ import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { FilterSelect } from '../../shared/ui/FilterSelect';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
 import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelect';
+import { roleLabel } from '../../shared/constants/roleLabels';
 import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
 import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
@@ -45,6 +47,66 @@ import {
 
 type Tab = 'mol' | 'contractor' | 'items';
 const PAGE = 100;
+
+/**
+ * «Учётка» держателя (Э5c): активные — роль одной учётки или их число, не включённые —
+ * отдельно серым. Нет поля (веб новее API) или учёток — null.
+ */
+function accountsText(a: WarehouseHolderAccounts | undefined): { main: string | null; off: string | null } | null {
+  if (!a || (a.active === 0 && a.inactive === 0)) return null;
+  const main =
+    a.active === 0
+      ? null
+      : a.active === 1 && a.role
+        ? roleLabel(a.role)
+        : `${a.active} ${plural(a.active, 'учётка', 'учётки', 'учёток')}`;
+  const n = a.inactive;
+  const off =
+    n === 0
+      ? null
+      : n === 1 && !main
+        ? 'не включена'
+        : `${main ? '+' : ''}${n} не ${plural(n, 'включена', 'включены', 'включено')}`;
+  return { main, off };
+}
+
+const ACCOUNT_OFF_HINT = 'Учётка есть, но не включена — включает администратор в «Пользователях».';
+
+/** Не включённые — второй строкой: в узкой колонке строка через «·» обрезалась бы. */
+function AccountsCell({ accounts, inline = false }: { accounts: WarehouseHolderAccounts | undefined; inline?: boolean }) {
+  const t = accountsText(accounts);
+  if (!t) return <>—</>;
+  const off = t.off ? (
+    <Tooltip title={ACCOUNT_OFF_HINT}>
+      <Typography.Text type="secondary" style={inline || !t.main ? undefined : { fontSize: 12 }}>
+        {inline && t.main ? ' · ' : ''}
+        {t.off}
+      </Typography.Text>
+    </Tooltip>
+  ) : null;
+  if (inline) {
+    return (
+      <span>
+        {t.main}
+        {off}
+      </span>
+    );
+  }
+  return (
+    <div>
+      {t.main ? <div>{t.main}</div> : null}
+      {off ? <div>{off}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * Ширины колонок держателей. Таблица с фиксированной раскладкой: колонка без ширины
+ * получает остаток, и на экране с меню ФИО сжималось бы первым. Поэтому у ФИО своя
+ * ширина, а если экран меньше суммы ширин, таблица прокручивается (scrollX), как «Пользователи».
+ */
+const HOLDER_COL = { name: 260, sites: 260, positions: 185, out: 190, in: 190, last: 250, accounts: 140 };
+const HOLDERS_MIN_WIDTH = Object.values(HOLDER_COL).reduce((a, b) => a + b, 0);
 
 export default function WarehousesPage() {
   const navigate = useNavigate();
@@ -128,6 +190,7 @@ export default function WarehousesPage() {
     {
       title: isContractorTab ? 'Подрядчик' : 'Ответственный (МОЛ)',
       key: 'name',
+      width: HOLDER_COL.name,
       render: (_: unknown, r: WarehouseHolderRow) => (
         <Space direction="vertical" size={0}>
           <Typography.Text strong>{r.name}</Typography.Text>
@@ -143,7 +206,7 @@ export default function WarehousesPage() {
         />
       ),
       key: 'sites',
-      width: 260,
+      width: HOLDER_COL.sites,
       render: (_: unknown, r: WarehouseHolderRow) =>
         r.sites.length ? (
           <Space size={4} wrap>
@@ -165,7 +228,7 @@ export default function WarehousesPage() {
         />
       ),
       key: 'positions',
-      width: 185,
+      width: HOLDER_COL.positions,
       align: 'right' as const,
       render: (_: unknown, r: WarehouseHolderRow) =>
         r.positions ? (
@@ -189,7 +252,7 @@ export default function WarehousesPage() {
         />
       ),
       key: 'out',
-      width: 190,
+      width: HOLDER_COL.out,
       render: (_: unknown, r: WarehouseHolderRow) => (
         <TransitCell list={r.inTransitOut} direction="out" onOpenTransfer={openTransfer} />
       ),
@@ -202,7 +265,7 @@ export default function WarehousesPage() {
         />
       ),
       key: 'in',
-      width: 190,
+      width: HOLDER_COL.in,
       render: (_: unknown, r: WarehouseHolderRow) => (
         <TransitCell list={r.inTransitIn} direction="in" onOpenTransfer={openTransfer} />
       ),
@@ -215,7 +278,7 @@ export default function WarehousesPage() {
         />
       ),
       key: 'last',
-      width: 250,
+      width: HOLDER_COL.last,
       render: (_: unknown, r: WarehouseHolderRow) =>
         r.lastMovementAt ? (
           <span>
@@ -227,6 +290,17 @@ export default function WarehousesPage() {
         ) : (
           '—'
         ),
+    },
+    {
+      title: (
+        <HeaderHint
+          title="Учётка"
+          hint={`Есть ли ${isContractorTab ? 'у сотрудников подрядчика учётки' : 'у ответственного своя учётка'} на портале: тогда ${isContractorTab ? 'они сами видят' : 'он сам видит'} «Мои материалы» и ${isContractorTab ? 'оформляют' : 'оформляет'} перемещения. Включает учётку администратор в «Пользователях».`}
+        />
+      ),
+      key: 'accounts',
+      width: HOLDER_COL.accounts,
+      render: (_: unknown, r: WarehouseHolderRow) => <AccountsCell accounts={r.accounts} />,
     },
   ];
 
@@ -432,6 +506,7 @@ export default function WarehousesPage() {
           loading={holders.isLoading}
           rowKey="holder"
           columns={holderColumns}
+          scrollX={HOLDERS_MIN_WIDTH}
           onRowClick={(r) => openHolder(r.holder)}
           emptyText={startDate ? 'Ни у кого ничего не числится' : 'Учёт ещё не начат'}
           pagination={{
@@ -451,6 +526,11 @@ export default function WarehousesPage() {
               </div>
               {r.inTransitOut.length ? <div>Отправлено (в пути): {r.inTransitOut.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
               {r.inTransitIn.length ? <div>Ожидается (в пути): {r.inTransitIn.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
+              {accountsText(r.accounts) ? (
+                <div>
+                  Учётка: <AccountsCell accounts={r.accounts} inline />
+                </div>
+              ) : null}
             </div>
           )}
         />

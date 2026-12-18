@@ -12,7 +12,8 @@
  *     несопоставленная строка приёмки не переносится; «В заявках» — только на сегодня;
  *   - период: на начало, обороты, поправка загрузкой;
  *   - путь материала по цепочке держателей;
- *   - журнал движений: МОЛ строки и фильтр по МОЛ.
+ *   - журнал движений: МОЛ строки и фильтр по МОЛ;
+ *   - «Учётка» в списке держателей (Э5c): кому открыты «Мои материалы» держателя.
  *
  * Запуск: TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5444/<база>
  */
@@ -62,6 +63,8 @@ suite('склады: книга движений (реальный PostgreSQL)',
   const admin = randomUUID();
   const managerA = randomUUID();
   const managerB = randomUUID();
+  /** Учётки теста «Учётка» — удаляются до записей МОЛ (FK RESTRICT). */
+  const accountIds: string[] = [];
   const deliveryIds: string[] = [];
   const docIds: string[] = [];
   const transferIds: string[] = [];
@@ -206,6 +209,7 @@ suite('склады: книга движений (реальный PostgreSQL)',
     await sql`DELETE FROM source_documents WHERE id = ANY(${docIds})`;
     await sql`DELETE FROM transfer_events WHERE transfer_id = ANY(${transferIds})`;
     await sql`DELETE FROM transfers WHERE id = ANY(${transferIds})`;
+    await sql`DELETE FROM users WHERE id = ANY(${accountIds})`;
     await sql`DELETE FROM users WHERE id IN (${admin}, ${managerA}, ${managerB})`;
     await sql`DELETE FROM responsible_persons WHERE id IN (${molA}, ${molB}, ${molC})`;
     await sql`DELETE FROM counterparties WHERE id IN (${opX}, ${opD}, ${opN})`;
@@ -513,6 +517,66 @@ suite('склады: книга движений (реальный PostgreSQL)',
     expect(a16.inTransitOut).toEqual([]);
     expect(a16.lastMovementKind).toBe('transfer_out');
     expect(day16.find((r) => r.holder === `mol:${molB}`)!.lastMovementKind).toBe('transfer_in');
+  });
+
+  it('«Учётка»: МОЛ — Пользователь или Менеджер с привязкой, подрядчик — только Пользователи; строки те же', async () => {
+    type Accounts = { active: number; inactive: number; role: string | null };
+    type Row = { holder: string; positions: number; accounts: Accounts };
+    const list = async (kind: 'mol' | 'contractor', date: string) =>
+      get<{ items: Row[]; total: number }>(
+        `/api/v1/warehouses?kind=${kind}&date=${date}&includeEmpty=true&siteId=${siteA},${siteB}&q=${encodeURIComponent(RUN)}`,
+      );
+    const strip = (b: { items: Row[]; total: number }) => ({
+      total: b.total,
+      items: b.items.map(({ accounts: _a, ...rest }) => rest),
+    });
+    const account = async (o: { role: string; active: boolean; mol?: string; contractor?: string }) => {
+      const id = randomUUID();
+      accountIds.push(id);
+      await sql`INSERT INTO users (id, email, password_hash, role, full_name, is_active,
+                  responsible_person_id, contractor_customer_id)
+        VALUES (${id}, ${`wh-acc-${id}@test`}, 'x', ${o.role}, 'Учётка', ${o.active},
+                ${o.mol ?? null}, ${o.contractor ?? null})`;
+      return id;
+    };
+    const molBefore = await list('mol', '2026-02-02');
+    const conBefore = await list('contractor', '2026-01-14');
+    const none = { active: 0, inactive: 0, role: null };
+    expect(molBefore.items.map((r) => r.accounts)).toEqual(molBefore.items.map(() => none));
+    expect(conBefore.items.map((r) => r.accounts)).toEqual(conBefore.items.map(() => none));
+
+    await account({ role: 'member', active: true, mol: molA });
+    await account({ role: 'manager', active: true, mol: molB });
+    // Привязка у администратора «Моих материалов» не открывает — не учётка держателя.
+    await account({ role: 'admin', active: true, mol: molC });
+    await account({ role: 'member', active: true, contractor: ccX });
+    await account({ role: 'member', active: false, contractor: ccX });
+    // Учётка кабинета подрядчика «Моих материалов» не видит.
+    await account({ role: 'contractor', active: true, contractor: ccX });
+
+    const mol = await list('mol', '2026-02-02');
+    const byMol = new Map(mol.items.map((r) => [r.holder, r.accounts]));
+    expect(byMol.get(`mol:${molA}`)).toEqual({ active: 1, inactive: 0, role: 'member' });
+    expect(byMol.get(`mol:${molB}`)).toEqual({ active: 1, inactive: 0, role: 'manager' });
+    expect(byMol.get(`mol:${molC}`)).toEqual(none);
+    const con = await list('contractor', '2026-01-14');
+    const byCon = new Map(con.items.map((r) => [r.holder, r.accounts]));
+    expect(byCon.get(`contractor:${ccX}`)).toEqual({ active: 1, inactive: 1, role: 'member' });
+    expect(byCon.get(`contractor_op:${opN}`)).toEqual(none);
+    expect(byCon.get(`contractor_op:${opD}`)).toEqual(none);
+    // Учётки строк не размножают и не меняют.
+    expect(strip(mol)).toEqual(strip(molBefore));
+    expect(strip(con)).toEqual(strip(conBefore));
+
+    // Две активные — число без роли.
+    await account({ role: 'member', active: true, contractor: ccX });
+    const con2 = await list('contractor', '2026-01-14');
+    expect(con2.items.find((r) => r.holder === `contractor:${ccX}`)!.accounts).toEqual({
+      active: 2,
+      inactive: 1,
+      role: null,
+    });
+    expect(strip(con2)).toEqual(strip(conBefore));
   });
 
   it('наблюдатель: только записи его объектов', async () => {

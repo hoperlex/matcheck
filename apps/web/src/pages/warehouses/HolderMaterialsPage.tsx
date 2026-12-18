@@ -128,6 +128,8 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
     enabled: tab !== 'materials',
   });
   const info = tab === 'materials' ? data.data : head.data;
+  // Привязки нет (сервер ответил not_bound): ни имени держателя, ни «учёт не начат».
+  const notBound = me && [data.error, head.error].some((e) => e instanceof ApiError && e.code === 'not_bound');
 
   const today = mskToday();
   const isCurrent = period.mode === 'date' && period.date === today;
@@ -199,7 +201,9 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
             {r.code} · {r.name} <Typography.Text type="secondary">({r.count})</Typography.Text>
           </Typography.Text>
         ) : (
-          <div style={{ display: 'inline-block', verticalAlign: 'top' }}>
+          // Рядом с отступом дерева (15 + 17 + 8 px у antd): без ограничения длинное
+          // название уходило целиком на следующую строку, оставляя первую пустой.
+          <div style={{ display: 'inline-block', verticalAlign: 'top', maxWidth: 'calc(100% - 44px)' }}>
             <a onClick={() => setTrail({ holder, key: r.p.key, name: r.p.name })}>{r.p.name}</a>
             {r.p.inventoryNumber ? <Typography.Text type="secondary"> · инв. {r.p.inventoryNumber}</Typography.Text> : null}
             {siteId ? <Typography.Text type="secondary"> · {r.p.site.code}</Typography.Text> : null}
@@ -296,7 +300,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
               </Link>
             )}
             <Typography.Title level={3} style={{ margin: 0 }}>
-              {info?.holder.name ?? '…'}
+              {info?.holder.name ?? (notBound ? 'Мои материалы' : '…')}
             </Typography.Title>
             {info ? <HolderTags holder={info.holder} /> : null}
           </Space>
@@ -315,7 +319,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
         </Space>
       }
     >
-      {me && [data.error, head.error].some((e) => e instanceof ApiError && e.code === 'not_bound') ? (
+      {notBound ? (
         <Alert
           type="warning"
           showIcon
@@ -448,7 +452,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
                 }
               : undefined
           }
-          locale={{ emptyText: info?.started ? 'Ничего не числится' : 'Учёт ещё не начат' }}
+          locale={{ emptyText: notBound ? 'Нет привязки к МОЛ или подрядчику' : info?.started ? 'Ничего не числится' : 'Учёт ещё не начат' }}
           pagination={{
             current: page,
             pageSize: PAGE,

@@ -2,7 +2,8 @@
 /**
  * «Мои материалы» (склады Э5) под «Пользователем»: страница ходит только в свои
  * маршруты (/warehouses/me*, /transfers), держателя в адресе нет, загрузок остатков и
- * перехода в «Склады» нет; вкладка «Перемещения» и «Переместить выбранное» есть.
+ * перехода в «Склады» нет; вкладка «Перемещения» и «Переместить выбранное» есть; без
+ * привязки — заголовок «Мои материалы» и подсказка вместо «…» и «Учёт ещё не начат».
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -60,6 +61,18 @@ const options: WarehouseTransferOptions = {
 };
 
 const gets = vi.hoisted(() => [] as string[]);
+const flags = vi.hoisted(() => ({ notBound: false }));
+const ApiErrorMock = vi.hoisted(
+  () =>
+    class extends Error {
+      constructor(
+        public status = 0,
+        public code = '',
+      ) {
+        super(code);
+      }
+    },
+);
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -67,7 +80,10 @@ vi.mock('../../services/api', () => ({
       gets.push(path);
       if (path.startsWith('/warehouses/me/transfer-options')) return options;
       if (path.startsWith('/warehouses/me/history')) return { started: true, startDate: '2026-01-01', holder, items: [], total: 0 };
-      if (path.startsWith('/warehouses/me')) return meResponse();
+      if (path.startsWith('/warehouses/me')) {
+        if (flags.notBound) throw new ApiErrorMock(404, 'not_bound');
+        return meResponse();
+      }
       if (path.startsWith('/transfers')) return { items: [], total: 0 };
       return { items: [], total: 0 };
     },
@@ -79,7 +95,7 @@ vi.mock('../../services/api', () => ({
   apiDownload: async () => ({ blob: new Blob(), filename: '' }),
   apiUploadFile: async () => ({}),
   saveBlobAsFile: () => undefined,
-  ApiError: class extends Error {},
+  ApiError: ApiErrorMock,
 }));
 vi.mock('../../shared/hooks/usePermissions', () => ({
   usePermissions: () => ({ can: () => false, canView: () => false }),
@@ -112,6 +128,7 @@ function renderMe() {
 
 beforeEach(() => {
   gets.length = 0;
+  flags.notBound = false;
   useAuthStore.setState({ user: member } as never);
 });
 afterEach(() => cleanup());
@@ -137,5 +154,17 @@ describe('«Мои материалы» под «Пользователем»', 
     fireEvent.click(screen.getByRole('tab', { name: 'Перемещения' }));
     await waitFor(() => expect(gets.some((p) => p.startsWith('/transfers?'))).toBe(true));
     expect(screen.getByText('Текущих заявок нет')).toBeTruthy();
+  });
+});
+
+describe('«Мои материалы» без привязки', () => {
+  it('заголовок «Мои материалы», подсказка, таблица без «Учёт ещё не начат»', async () => {
+    flags.notBound = true;
+    renderMe();
+    expect(await screen.findByText(/Учётка не привязана к МОЛ или подрядчику/)).toBeTruthy();
+    expect(screen.getByText('Мои материалы')).toBeTruthy();
+    expect(screen.queryByText('…')).toBeNull();
+    expect(screen.getByText('Нет привязки к МОЛ или подрядчику')).toBeTruthy();
+    expect(screen.queryByText('Учёт ещё не начат')).toBeNull();
   });
 });

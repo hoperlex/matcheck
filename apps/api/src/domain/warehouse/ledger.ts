@@ -17,6 +17,7 @@ import type {
   DeliveryPurpose,
   WarehouseEntry,
   WarehouseHolder,
+  WarehouseHolderAccounts,
   WarehouseHolderRow,
   WarehousePosition,
   WarehouseTransit,
@@ -614,6 +615,46 @@ type HolderAggRow = {
   last_kind: WarehouseHolderRow['lastMovementKind'];
 };
 
+type AccountsRow = { holder: string; active: number; inactive: number; role: WarehouseHolderAccounts['role'] };
+
+const NO_ACCOUNTS: WarehouseHolderAccounts = { active: 0, inactive: 0, role: null };
+
+/**
+ * Учётки держателей страницы «Складов» (Э5c): кому `/warehouses/me` откроет этого
+ * держателя — как meHolder + ME_ROLES в routes/warehouses.ts. МОЛ — «Пользователь» или
+ * «Менеджер» с привязанной записью; подрядчик — только «Пользователи» (у учётки кабинета
+ * подрядчика «Моих материалов» нет). У подрядчика не из справочника учёток не бывает.
+ * Отдельный запрос по держателям страницы — список держателей от него не тяжелеет.
+ */
+export async function loadHolderAccounts(
+  ex: Exec,
+  holders: string[],
+): Promise<Map<string, WarehouseHolderAccounts>> {
+  const out = new Map<string, WarehouseHolderAccounts>();
+  const parsed = holders.map(parseHolder).filter((h): h is HolderRef => h !== null);
+  const mol = parsed.filter((h) => h.kind === 'mol').map((h) => h.id);
+  const con = parsed.filter((h) => h.kind === 'contractor').map((h) => h.id);
+  if (!mol.length && !con.length) return out;
+  const found = await rows<AccountsRow>(
+    ex,
+    sql`SELECT CASE WHEN u.responsible_person_id IS NOT NULL THEN 'mol:' || u.responsible_person_id
+                    ELSE 'contractor:' || u.contractor_customer_id END AS holder,
+               count(*) FILTER (WHERE u.is_active)::int AS active,
+               count(*) FILTER (WHERE NOT u.is_active)::int AS inactive,
+               min(u.role::text) FILTER (WHERE u.is_active) AS role
+          FROM users u
+         WHERE (u.responsible_person_id = ANY(${uuidArr(mol)}) AND u.role IN ('member', 'manager'))
+            OR (u.contractor_customer_id = ANY(${uuidArr(con)}) AND u.role = 'member'
+                AND u.responsible_person_id IS NULL)
+         GROUP BY 1`,
+  );
+  for (const r of found) {
+    const active = Number(r.active);
+    out.set(r.holder, { active, inactive: Number(r.inactive), role: active === 1 ? r.role : null });
+  }
+  return out;
+}
+
 export async function loadHolders(
   ex: Exec,
   p: HoldersParams,
@@ -700,6 +741,7 @@ export async function loadHolders(
     .filter(({ h }) => !needle || h.name.toLowerCase().replace(/ё/g, 'е').includes(needle))
     .sort((a, b) => a.h.name.localeCompare(b.h.name, 'ru'));
   const page = filtered.slice(p.offset, p.offset + p.limit);
+  const accounts = await loadHolderAccounts(ex, page.map(({ r }) => r.holder));
   const transit = (list: TransitRaw[] | null, self: string) =>
     (list ?? []).map((t) => ({
       transferId: t.transferId,
@@ -722,6 +764,7 @@ export async function loadHolders(
       inTransitIn: transit(r.in_transit, r.holder),
       lastMovementAt: r.last_at ? new Date(r.last_at).toISOString() : null,
       lastMovementKind: r.last_kind ?? null,
+      accounts: accounts.get(r.holder) ?? NO_ACCOUNTS,
     })),
   };
 }
