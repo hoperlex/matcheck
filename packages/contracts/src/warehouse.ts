@@ -61,16 +61,41 @@ export const WarehouseHoldersQuerySchema = z.object({
 });
 export type WarehouseHoldersQuery = z.infer<typeof WarehouseHoldersQuerySchema>;
 
+/**
+ * Перемещение в пути в списке держателей: отгружено, приёмка ещё не подтверждена (груз
+ * числится за отправителем). Поля кроме transferId/displayId добавлены 18.12 — для
+ * всплывающего списка «Отправлено / Ожидается (в пути)».
+ */
+export const WarehouseHolderTransitSchema = z.object({
+  transferId: z.string().uuid(),
+  displayId: z.number().int(),
+  fromSite: SiteRef,
+  toSite: SiteRef,
+  /** Вторая сторона: получатель у «Отправлено», отправитель у «Ожидается». */
+  counterHolder: WarehouseHolderSchema.nullable(),
+  shippedAt: z.string().nullable(),
+  /** Машина прибыла, приёмка ещё не подтверждена. */
+  arrived: z.boolean(),
+  /** Разных позиций в отгрузке. */
+  positions: z.number().int(),
+});
+export type WarehouseHolderTransit = z.infer<typeof WarehouseHolderTransitSchema>;
+
+/** Вид записи книги (без пометки «отгружено»): загрузка, приёмка, получено, передано. */
+export const WarehouseMoveKindSchema = z.enum(['upload', 'receipt', 'transfer_in', 'transfer_out']);
+export type WarehouseMoveKind = z.infer<typeof WarehouseMoveKindSchema>;
+
 export const WarehouseHolderRowSchema = WarehouseHolderSchema.extend({
   /** Объекты, где у держателя есть остаток, со счётом позиций. */
   sites: z.array(SiteRef.extend({ positions: z.number().int() })),
   positions: z.number().int(),
-  /** Заявки, по которым от держателя груз в пути на конец дня. */
-  inTransitOut: z.array(z.object({ transferId: z.string().uuid(), displayId: z.number().int() })),
-  /** Заявки, по которым к держателю груз в пути на конец дня. */
-  inTransitIn: z.array(z.object({ transferId: z.string().uuid(), displayId: z.number().int() })),
+  /** Перемещения, по которым от держателя груз в пути на конец дня. */
+  inTransitOut: z.array(WarehouseHolderTransitSchema),
+  /** Перемещения, по которым к держателю груз в пути на конец дня. */
+  inTransitIn: z.array(WarehouseHolderTransitSchema),
   /** Последняя запись книги держателя не позже конца дня. */
   lastMovementAt: z.string().nullable(),
+  lastMovementKind: WarehouseMoveKindSchema.nullable(),
 });
 export type WarehouseHolderRow = z.infer<typeof WarehouseHolderRowSchema>;
 

@@ -1,12 +1,15 @@
 // Общие части экранов «Склады» и материалов держателя.
 
-import { DatePicker, Segmented, Space, Tag, Tooltip, Typography } from 'antd';
+import { DatePicker, Popover, Segmented, Space, Tag, Tooltip, Typography } from 'antd';
+import { QuestionCircleOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
 import type { ReactNode } from 'react';
 import type {
   DeliveryPurpose,
   WarehouseEntry,
   WarehouseHolder,
+  WarehouseHolderTransit,
+  WarehouseMoveKind,
   WarehousePosition,
 } from '@matcheck/contracts';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
@@ -248,4 +251,73 @@ export function formatDateTime(iso: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+/** Заголовок колонки с подсказкой ⓘ. */
+export function HeaderHint({ title, hint }: { title: string; hint: string }) {
+  return (
+    <Space size={4}>
+      <span>{title}</span>
+      <Tooltip title={hint}>
+        <QuestionCircleOutlined style={{ color: 'rgba(0, 0, 0, 0.45)', cursor: 'help' }} />
+      </Tooltip>
+    </Space>
+  );
+}
+
+/** 1 перемещение, 2 перемещения, 5 перемещений. */
+export function plural(n: number, one: string, few: string, many: string): string {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+export const MOVE_KIND_LABEL: Record<WarehouseMoveKind, string> = {
+  upload: 'загрузка остатков',
+  receipt: 'приёмка',
+  transfer_in: 'получено',
+  transfer_out: 'передано',
+};
+
+/**
+ * «N перемещений» в пути со всплывающим списком: П-N · откуда → куда · вторая сторона ·
+ * когда отгружено · статус · позиций. Клики внутри не открывают строку таблицы.
+ */
+export function TransitCell({
+  list,
+  direction,
+  onOpenTransfer,
+}: {
+  list: WarehouseHolderTransit[];
+  direction: 'out' | 'in';
+  onOpenTransfer: (id: string) => void;
+}) {
+  if (!list.length) return <Typography.Text type="secondary">—</Typography.Text>;
+  const content = (
+    <div style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+      {list.map((t) => (
+        <div key={t.transferId} style={{ padding: '4px 0' }}>
+          <a onClick={() => onOpenTransfer(t.transferId)}>П-{t.displayId}</a> · {t.fromSite.code} → {t.toSite.code}
+          {t.counterHolder ? ` · ${direction === 'out' ? 'получатель' : 'от'} ${t.counterHolder.name}` : ''}
+          {t.shippedAt ? ` · отгружено ${formatDateTime(t.shippedAt)}` : ''} ·{' '}
+          <Typography.Text type="warning">{t.arrived ? 'прибыло, ждёт подтверждения' : 'в пути'}</Typography.Text> ·{' '}
+          {t.positions} {plural(t.positions, 'позиция', 'позиции', 'позиций')}
+        </div>
+      ))}
+    </div>
+  );
+  return (
+    <Popover
+      trigger="click"
+      placement="bottomLeft"
+      title={direction === 'out' ? 'Отправлено, ещё не принято' : 'Едет к нему, ещё не принято'}
+      content={content}
+    >
+      <a onClick={(e) => e.stopPropagation()}>
+        {list.length} {plural(list.length, 'перемещение', 'перемещения', 'перемещений')}
+      </a>
+    </Popover>
+  );
 }

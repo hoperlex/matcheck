@@ -29,7 +29,19 @@ import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelec
 import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
 import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
-import { HolderTags, PeriodControl, PositionMarks, mskDate, periodPatch, purposeLabel, readPeriod } from './shared';
+import {
+  HeaderHint,
+  HolderTags,
+  MOVE_KIND_LABEL,
+  PeriodControl,
+  PositionMarks,
+  TransitCell,
+  mskDate,
+  periodPatch,
+  plural,
+  purposeLabel,
+  readPeriod,
+} from './shared';
 
 type Tab = 'mol' | 'contractor' | 'items';
 const PAGE = 100;
@@ -111,9 +123,10 @@ export default function WarehousesPage() {
     setStartOpen(false);
   };
 
+  const isContractorTab = tab === 'contractor';
   const holderColumns = [
     {
-      title: tab === 'contractor' ? 'Подрядчик' : 'Человек (МОЛ)',
+      title: isContractorTab ? 'Подрядчик' : 'Ответственный (МОЛ)',
       key: 'name',
       render: (_: unknown, r: WarehouseHolderRow) => (
         <Space direction="vertical" size={0}>
@@ -123,7 +136,12 @@ export default function WarehousesPage() {
       ),
     },
     {
-      title: 'Объекты',
+      title: (
+        <HeaderHint
+          title="Объекты"
+          hint={`Объекты, где за ${isContractorTab ? 'подрядчиком' : 'ответственным'} что-то числится, и сколько позиций на каждом.`}
+        />
+      ),
       key: 'sites',
       width: 260,
       render: (_: unknown, r: WarehouseHolderRow) =>
@@ -139,31 +157,83 @@ export default function WarehousesPage() {
           '—'
         ),
     },
-    { title: 'Позиций', key: 'positions', width: 100, align: 'right' as const, render: (_: unknown, r: WarehouseHolderRow) => r.positions },
     {
-      title: 'От него в пути',
+      title: (
+        <HeaderHint
+          title="Позиций на учёте"
+          hint="Сколько разных позиций числится на выбранную дату — это не количество материала. Нажмите на число, чтобы открыть список материалов."
+        />
+      ),
+      key: 'positions',
+      width: 185,
+      align: 'right' as const,
+      render: (_: unknown, r: WarehouseHolderRow) =>
+        r.positions ? (
+          <a
+            onClick={(e) => {
+              e.stopPropagation();
+              openHolder(r.holder);
+            }}
+          >
+            {r.positions}
+          </a>
+        ) : (
+          0
+        ),
+    },
+    {
+      title: (
+        <HeaderHint
+          title="Отправлено (в пути)"
+          hint="Перемещения от него: груз отгружен, получатель ещё не подтвердил приёмку. Пока груз в пути, он числится за отправителем."
+        />
+      ),
       key: 'out',
-      width: 150,
-      render: (_: unknown, r: WarehouseHolderRow) => transfersTags(r.inTransitOut, openTransfer),
+      width: 190,
+      render: (_: unknown, r: WarehouseHolderRow) => (
+        <TransitCell list={r.inTransitOut} direction="out" onOpenTransfer={openTransfer} />
+      ),
     },
     {
-      title: 'К нему едет',
+      title: (
+        <HeaderHint
+          title="Ожидается (в пути)"
+          hint="Перемещения к нему: груз отгружен, но ещё не принят. До подтверждения приёмки он числится за отправителем."
+        />
+      ),
       key: 'in',
-      width: 150,
-      render: (_: unknown, r: WarehouseHolderRow) => transfersTags(r.inTransitIn, openTransfer),
+      width: 190,
+      render: (_: unknown, r: WarehouseHolderRow) => (
+        <TransitCell list={r.inTransitIn} direction="in" onOpenTransfer={openTransfer} />
+      ),
     },
     {
-      title: 'Последнее движение',
+      title: (
+        <HeaderHint
+          title="Последняя операция"
+          hint="Дата и вид последней записи на выбранную дату: приёмка, получено или передано по перемещению, загрузка остатков."
+        />
+      ),
       key: 'last',
-      width: 160,
-      render: (_: unknown, r: WarehouseHolderRow) => (r.lastMovementAt ? mskDate(r.lastMovementAt) : '—'),
+      width: 250,
+      render: (_: unknown, r: WarehouseHolderRow) =>
+        r.lastMovementAt ? (
+          <span>
+            {mskDate(r.lastMovementAt)}
+            {r.lastMovementKind ? (
+              <Typography.Text type="secondary"> · {MOVE_KIND_LABEL[r.lastMovementKind]}</Typography.Text>
+            ) : null}
+          </span>
+        ) : (
+          '—'
+        ),
     },
   ];
 
   const isPeriod = period.mode === 'period';
   const itemColumns = [
     {
-      title: 'Кто',
+      title: 'Ответственный',
       key: 'holder',
       width: 220,
       render: (_: unknown, r: WarehousePosition) => (
@@ -267,7 +337,7 @@ export default function WarehousesPage() {
         activeKey={tab}
         onChange={(k) => update({ tab: k === 'mol' ? null : k, page: null })}
         items={[
-          { key: 'mol', label: 'Люди (МОЛ)' },
+          { key: 'mol', label: 'Ответственные (МОЛ)' },
           { key: 'contractor', label: 'Подрядчики' },
           { key: 'items', label: 'Все позиции' },
         ]}
@@ -376,8 +446,11 @@ export default function WarehousesPage() {
             <div>
               <Typography.Text strong>{r.name}</Typography.Text>
               <div>
-                {r.positions} поз. · {r.sites.map((s) => s.code).join(', ') || '—'}
+                {r.positions} {plural(r.positions, 'позиция', 'позиции', 'позиций')} на учёте ·{' '}
+                {r.sites.map((s) => s.code).join(', ') || '—'}
               </div>
+              {r.inTransitOut.length ? <div>Отправлено (в пути): {r.inTransitOut.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
+              {r.inTransitIn.length ? <div>Ожидается (в пути): {r.inTransitIn.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
             </div>
           )}
         />
@@ -392,27 +465,6 @@ export default function WarehousesPage() {
         <StartDateModal current={startDate} onCancel={() => setStartOpen(false)} onOk={(d) => setStart(d)} />
       ) : null}
     </StickyPageHeader>
-  );
-}
-
-function transfersTags(list: { transferId: string; displayId: number }[], open: (id: string) => void) {
-  if (!list.length) return '—';
-  return (
-    <Space size={4} wrap>
-      {list.map((t) => (
-        <Tag
-          key={t.transferId}
-          color="gold"
-          style={{ cursor: 'pointer' }}
-          onClick={(e) => {
-            e.stopPropagation();
-            open(t.transferId);
-          }}
-        >
-          П-{t.displayId}
-        </Tag>
-      ))}
-    </Space>
   );
 }
 

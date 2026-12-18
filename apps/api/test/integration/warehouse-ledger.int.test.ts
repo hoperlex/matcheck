@@ -471,6 +471,50 @@ suite('склады: книга движений (реальный PostgreSQL)',
     );
   });
 
+  it('список держателей: перемещение в пути с маршрутом, второй стороной и позициями; последняя операция', async () => {
+    type Transit = {
+      displayId: number;
+      fromSite: { code: string };
+      toSite: { code: string };
+      counterHolder: { holder: string } | null;
+      shippedAt: string | null;
+      arrived: boolean;
+      positions: number;
+    };
+    type HolderRow = { holder: string; inTransitOut: Transit[]; inTransitIn: Transit[]; lastMovementKind: string | null };
+    const list = async (date: string) =>
+      (
+        await get<{ items: HolderRow[] }>(
+          `/api/v1/warehouses?kind=mol&date=${date}&siteId=${siteA},${siteB}&q=${encodeURIComponent(RUN)}`,
+        )
+      ).items;
+    // 15.01: отгружено 120 профиля и 5 труб, приёмки ещё нет.
+    const day15 = await list('2026-01-15');
+    const a15 = day15.find((r) => r.holder === `mol:${molA}`)!;
+    const b15 = day15.find((r) => r.holder === `mol:${molB}`)!;
+    const expected = {
+      displayId: t1.displayId,
+      fromSite: expect.objectContaining({ code: `WA${RUN}` }),
+      toSite: expect.objectContaining({ code: `WB${RUN}` }),
+      shippedAt: '2026-01-15T07:20:00.000Z',
+      arrived: false,
+      positions: 2,
+    };
+    expect(a15.inTransitOut).toEqual([
+      expect.objectContaining({ ...expected, counterHolder: expect.objectContaining({ holder: `mol:${molB}` }) }),
+    ]);
+    expect(b15.inTransitIn).toEqual([
+      expect.objectContaining({ ...expected, counterHolder: expect.objectContaining({ holder: `mol:${molA}` }) }),
+    ]);
+    expect(a15.lastMovementKind).toBe('receipt');
+    // 16.01: принято — в пути пусто, последняя операция отправителя — «передано».
+    const day16 = await list('2026-01-16');
+    const a16 = day16.find((r) => r.holder === `mol:${molA}`)!;
+    expect(a16.inTransitOut).toEqual([]);
+    expect(a16.lastMovementKind).toBe('transfer_out');
+    expect(day16.find((r) => r.holder === `mol:${molB}`)!.lastMovementKind).toBe('transfer_in');
+  });
+
   it('наблюдатель: только записи его объектов', async () => {
     const [st] = await sql<{ value: string }[]>`SELECT value #>> '{}' AS value FROM settings WHERE key = ${WAREHOUSE_START_KEY}`;
     const onlyB = await loadPositions(db, {

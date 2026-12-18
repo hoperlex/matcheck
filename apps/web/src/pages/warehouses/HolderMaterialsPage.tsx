@@ -46,6 +46,7 @@ import { MaterialTrailDrawer } from './MaterialTrailDrawer';
 import { HolderUploadModal } from './HolderUploadModal';
 import {
   EntryDescription,
+  HeaderHint,
   HolderTags,
   PeriodControl,
   PositionMarks,
@@ -194,9 +195,14 @@ export default function HolderMaterialsPage() {
         ]
       : []),
     {
-      title: isPeriod ? 'На конец' : 'Числится',
+      title: (
+        <HeaderHint
+          title={isPeriod ? 'На конец' : 'Числится'}
+          hint="Сколько числится на конец дня, в том числе груз в пути: до подтверждения приёмки он остаётся за отправителем."
+        />
+      ),
       key: 'qty',
-      width: 105,
+      width: 130,
       align: 'right' as const,
       render: itemCell((p) => (
         <Typography.Text strong type={Number(p.qty) < 0 ? 'danger' : undefined}>
@@ -212,8 +218,22 @@ export default function HolderMaterialsPage() {
     },
     ...(isCurrent
       ? [
-          { title: 'В заявках', key: 'reserved', width: 95, align: 'right' as const, render: itemCell((p) => (Number(p.reserved) ? num(p.reserved) : '—')) },
-          { title: 'Доступно', key: 'available', width: 95, align: 'right' as const, render: itemCell((p) => num(p.available)) },
+          {
+            title: <HeaderHint title="В заявках" hint="Уже в заявках на перемещение, ещё не отгружено." />,
+            key: 'reserved',
+            width: 120,
+            align: 'right' as const,
+            render: itemCell((p) => (Number(p.reserved) ? num(p.reserved) : '—')),
+          },
+          {
+            title: (
+              <HeaderHint title="Доступно" hint="Можно переместить сейчас: числится − в пути − в заявках." />
+            ),
+            key: 'available',
+            width: 120,
+            align: 'right' as const,
+            render: itemCell((p) => num(p.available)),
+          },
         ]
       : []),
   ];

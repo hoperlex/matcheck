@@ -73,13 +73,16 @@ const holderResponse = (): WarehouseHolderResponse => ({
   anchor: { uploadId: '55555555-5555-4555-8555-555555555555', asOfDate: '2026-01-10' },
 });
 
-const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[] }));
+const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[] }));
 
 vi.mock('../../services/api', () => ({
   api: {
     get: async (path: string) => {
       if (path.startsWith('/warehouses/settings')) return { startDate: state.started ? '2026-01-01' : null };
       if (path.startsWith(`/warehouses/holders/${encodeURIComponent(`mol:${MOL}`)}`)) return holderResponse();
+      if (path.startsWith('/warehouses?')) {
+        return { started: state.started, startDate: '2026-01-01', date: TODAY, items: state.holders, total: state.holders.length };
+      }
       if (path.startsWith('/warehouses')) return { started: state.started, startDate: null, date: TODAY, items: [], total: 0 };
       return { items: [], total: 0 };
     },
@@ -126,6 +129,7 @@ function renderAt(path: string) {
 beforeEach(() => {
   state.started = true;
   state.posts = [];
+  state.holders = [];
   useAuthStore.setState({ user: user('manager') } as never);
 });
 afterEach(() => cleanup());
@@ -177,6 +181,56 @@ describe('«Склады»', () => {
     // Больше доступного — предупреждение, не ошибка.
     fireEvent.change(within(dialog).getByDisplayValue('236'), { target: { value: '300' } });
     expect(await within(dialog).findByText(/Больше доступного на складе \(236\)/)).toBeTruthy();
+  });
+});
+
+describe('список ответственных', () => {
+  it('понятные заголовки; «1 перемещение» раскрывает маршрут, получателя и позиции; последняя операция с видом', async () => {
+    state.holders = [
+      {
+        ...holder,
+        sites: [{ ...siteA, positions: 306 }],
+        positions: 306,
+        inTransitOut: [
+          {
+            transferId: '44444444-4444-4444-8444-444444444444',
+            displayId: 15,
+            fromSite: siteA,
+            toSite: { id: SB, code: 'ПРИМ14', name: 'Прима' },
+            counterHolder: { holder: 'mol:x', kind: 'mol', id: '77777777-7777-4777-8777-777777777777', name: 'Студзинский Виктор Михайлович', flag: null },
+            shippedAt: '2026-12-16T07:20:00.000Z',
+            arrived: false,
+            positions: 3,
+          },
+        ],
+        inTransitIn: [],
+        lastMovementAt: '2026-12-15T21:30:00.000Z',
+        lastMovementKind: 'transfer_out',
+      },
+    ];
+    renderAt('/warehouses');
+    expect(await screen.findByText('Кенгашев Улмас Аллабердиевич')).toBeTruthy();
+    for (const title of ['Ответственный (МОЛ)', 'Позиций на учёте', 'Отправлено (в пути)', 'Ожидается (в пути)', 'Последняя операция']) {
+      expect(screen.getAllByText(title).length).toBeGreaterThan(0);
+    }
+    expect(screen.getByText('Ответственные (МОЛ)')).toBeTruthy();
+    // Дата по Москве: 15.12 21:30 UTC — уже 16.12.
+    expect(screen.getByText('16.12.2026')).toBeTruthy();
+    expect(screen.getByText(/· передано/)).toBeTruthy();
+    fireEvent.click(screen.getByText('1 перемещение'));
+    expect(await screen.findByText('П-15')).toBeTruthy();
+    expect(screen.getByText(/получатель Студзинский Виктор Михайлович/)).toBeTruthy();
+    expect(screen.getByText(/3 позиции/)).toBeTruthy();
+    expect(screen.getByText('в пути')).toBeTruthy();
+  });
+
+  it('склонение: 1 перемещение, 2 перемещения, 5 перемещений', async () => {
+    const { plural } = await import('./shared');
+    const f = (n: number) => plural(n, 'перемещение', 'перемещения', 'перемещений');
+    expect([1, 2, 4, 5, 11, 12, 21, 22, 25, 111].map(f)).toEqual([
+      'перемещение', 'перемещения', 'перемещения', 'перемещений', 'перемещений', 'перемещений',
+      'перемещение', 'перемещения', 'перемещений', 'перемещений',
+    ]);
   });
 });
 
