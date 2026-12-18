@@ -31,6 +31,8 @@ export type DayRange = { from: string | null; to: string | null };
 export type MaterialsFilters<S extends string = string> = {
   siteIds: string[];
   contractorIds: string[];
+  /** МОЛ строки (склады, 0173): получатель поступления, МОЛ откуда/куда у перемещения. */
+  molIds: string[];
   q: string;
   types: MovementType[];
   dateRange: DayRange;
@@ -44,6 +46,7 @@ export type MaterialsFilters<S extends string = string> = {
 export const MATERIALS_FILTER_KEYS = [
   'site',
   'contractor',
+  'mol',
   'q',
   'type',
   'dfrom',
@@ -125,6 +128,7 @@ export function readMaterialsFilters<S extends string>(
   return {
     siteIds: parseCsvIds(params.get('site')),
     contractorIds: parseCsvIds(params.get('contractor')),
+    molIds: parseCsvIds(params.get('mol')),
     q: params.get('q') ?? '',
     types: parseTypes(params.get('type')),
     dateRange: { from: day(params.get('dfrom')), to: day(params.get('dto')) },
@@ -139,11 +143,13 @@ export function readMaterialsFilters<S extends string>(
 export function panelPatch(patch: {
   siteIds?: string[];
   contractorIds?: string[];
+  molIds?: string[];
   q?: string;
 }): SearchParamsPatch {
   return {
     site: 'siteIds' in patch ? toCsvIds(patch.siteIds) : undefined,
     contractor: 'contractorIds' in patch ? toCsvIds(patch.contractorIds) : undefined,
+    mol: 'molIds' in patch ? toCsvIds(patch.molIds) : undefined,
     q: 'q' in patch ? patch.q : undefined,
     page: null,
   };

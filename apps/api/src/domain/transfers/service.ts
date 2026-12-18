@@ -13,6 +13,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import {
   TRANSFER_ACTIVE_STATES,
+  type DeliveryPurpose,
   type Transfer,
   type TransferAllowedActions,
   type TransferApprove,
@@ -102,6 +103,9 @@ type NormalizedItem = {
   unit: string;
   qty: string;
   comment: string | null;
+  /** Склады (0173): ключ складской позиции и признак; null — строка не со склада. */
+  sourceKey: string | null;
+  purpose: DeliveryPurpose | null;
 };
 
 type NormalizedBody = {
@@ -146,6 +150,23 @@ function normalizeBody(input: Omit<TransferCreate, 'id'>): NormalizedBody {
       unit: i.unit,
       qty: canonQty(String(i.qty)),
       comment: i.comment ?? null,
+      sourceKey: i.sourceKey ?? null,
+      purpose: i.purpose ?? null,
+    })),
+  };
+}
+
+/**
+ * Тело для хеша создания. Поля складов (0173) входят только непустыми: повтор создания,
+ * отправленный до их появления, даёт тот же хеш, что и раньше.
+ */
+function hashView(body: NormalizedBody): unknown {
+  return {
+    ...body,
+    items: body.items.map(({ sourceKey, purpose, ...rest }) => ({
+      ...rest,
+      ...(sourceKey !== null && { sourceKey }),
+      ...(purpose !== null && { purpose }),
     })),
   };
 }
@@ -230,11 +251,15 @@ async function validateBody(db: DbOrTx, b: NormalizedBody): Promise<void> {
     );
   }
 
-  const codes = [...new Set(b.items.map((i) => i.unit))];
-  const known = await db
-    .select({ code: units.code })
-    .from(units)
-    .where(and(inArray(units.code, codes), eq(units.isActive, true)));
+  // Строка со склада (sourceKey) несёт единицу источника — приёмки и загрузки хранят её
+  // как есть («пог. м», «пачки»); справочником проверяются только введённые вручную.
+  const codes = [...new Set(b.items.filter((i) => i.sourceKey === null).map((i) => i.unit))];
+  const known = codes.length
+    ? await db
+        .select({ code: units.code })
+        .from(units)
+        .where(and(inArray(units.code, codes), eq(units.isActive, true)))
+    : [];
   const knownSet = new Set(known.map((u) => u.code));
   const unknown = codes.filter((c) => !knownSet.has(c));
   if (unknown.length) {
@@ -402,6 +427,8 @@ async function insertItems(tx: Tx, transferId: string, items: NormalizedItem[]):
       unit: i.unit,
       qty: i.qty,
       comment: i.comment,
+      sourceKey: i.sourceKey,
+      purpose: i.purpose,
     })),
   );
 }
@@ -419,6 +446,8 @@ function contentKey(i: Omit<NormalizedItem, 'id'>): string {
     i.unit,
     canonQty(i.qty),
     i.comment,
+    i.sourceKey,
+    i.purpose,
   ]);
 }
 
@@ -434,6 +463,8 @@ function rowToNormalized(r: ItemRow): NormalizedItem {
     unit: r.unit,
     qty: canonQty(r.qty),
     comment: r.comment,
+    sourceKey: r.sourceKey,
+    purpose: r.purpose as DeliveryPurpose | null,
   };
 }
 
@@ -503,7 +534,7 @@ export async function createTransfer(
   actor: TransferActor,
 ): Promise<CommandResult> {
   const body = normalizeBody(input);
-  const hash = requestHash({ id: input.id, ...body });
+  const hash = requestHash({ id: input.id, ...(hashView(body) as object) });
   await validateBody(db, body);
   try {
     return await db.transaction(async (tx) => {
@@ -953,6 +984,8 @@ export async function loadTransferCard(
     comment: i.comment,
     shippedQty: shipped.byItem.get(i.id) ?? null,
     receivedQty: received.byItem.get(i.id) ?? null,
+    sourceKey: i.sourceKey,
+    purpose: i.purpose as DeliveryPurpose | null,
   }));
   const discrepancy =
     state === 'received' &&

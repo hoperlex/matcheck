@@ -1,0 +1,962 @@
+// Склады: «книга движений» держателей (план temp/warehouse/plan-2026-12-17.md, «Модель
+// расчёта»). Один SQL с CTE на экран — без N+1 и без материализованных остатков: объём
+// книги маленький (только после начала учёта и только приёмки с получателем).
+//
+// Записи книги (момент — граница учёта, см. entriesSql):
+//   upload       — строка загрузки остатков держателю, момент as_of;
+//   receipt      — строка приёмки, получатель строки по правилу «Разных получателей»
+//                  (effectiveDocumentRecipient): получатель и признак — независимо;
+//   transfer_in  — принятое по заявке, момент подтверждения приёмки;
+//   transfer_out — то же количество у отправителя (в пути груз числится на нём).
+// Остаток держателя на момент B = записи с моментом ≥ его опорной точки и < B, где
+// опорная точка — последняя неотменённая загрузка с as_of < B (её строки входят), иначе
+// начало учёта. Загрузка заменяет держателя целиком.
+
+import { sql, type SQL } from 'drizzle-orm';
+import type {
+  DeliveryPurpose,
+  WarehouseEntry,
+  WarehouseHolder,
+  WarehouseHolderRow,
+  WarehousePosition,
+  WarehouseTransit,
+} from '@matcheck/contracts';
+import type { DbOrTx } from '../transfers/service.js';
+import { holderRef, parseHolder, positionKeyOf, type HolderRef } from './key.js';
+
+type Exec = Pick<DbOrTx, 'execute'>;
+
+async function rows<T>(ex: Exec, q: SQL): Promise<T[]> {
+  return (await ex.execute(q)) as unknown as T[];
+}
+
+const uuidArr = (ids: string[]) => sql`${sql.param(ids)}::uuid[]`;
+/** Дата параметром «сырого» sql — строкой: drizzle подменяет сериализатор Date у клиента. */
+const ts = (d: Date) => sql`${d.toISOString()}::timestamptz`;
+
+export type LedgerFilter = {
+  /** Начало учёта (момент). */
+  start: Date;
+  /** Верхняя граница записей (исключая). */
+  end: Date;
+  /** Только этот держатель (фильтр внутри CTE, а не после агрегации). */
+  holder?: HolderRef;
+  /** Для держателя-подрядчика: его операционные контрагенты (по ИНН). */
+  holderOpIds?: string[];
+  /** Ограничение объектов (наблюдатель и/или фильтр). null — все. */
+  siteIds?: string[] | null;
+  /** Только эти ключи позиций (путь материала). */
+  keys?: string[];
+  /** Только эти держатели (путь материала). */
+  holders?: string[];
+};
+
+/** «Чей получатель» строки приёмки и пушдаун фильтра держателя в приёмки. */
+function receiptHolderFilter(f: LedgerFilter): SQL {
+  const h = f.holder;
+  if (!h) {
+    return sql`(d.recipient_mol_id IS NOT NULL OR d.contractor_id IS NOT NULL OR d.recipients_per_document)`;
+  }
+  if (h.kind === 'mol') return sql`(d.recipient_mol_id = ${h.id} OR d.recipients_per_document)`;
+  if (h.kind === 'contractor_op') return sql`(d.contractor_id = ${h.id} OR d.recipients_per_document)`;
+  const ops = f.holderOpIds ?? [];
+  if (!ops.length) return sql`d.recipients_per_document`;
+  return sql`(d.contractor_id = ANY(${uuidArr(ops)}) OR d.recipients_per_document)`;
+}
+
+/** Объекты для пометок по заявкам (в пути, недовезено, в заявках): объект отправителя. */
+function fromSiteFilter(f: LedgerFilter): SQL {
+  return f.siteIds ? sql`t.from_site_id = ANY(${uuidArr(f.siteIds)})` : sql`true`;
+}
+
+function transferHolderFilter(f: LedgerFilter): SQL {
+  const h = f.holder;
+  if (!h) return sql`true`;
+  if (h.kind === 'mol') return sql`(t.owner_kind = 'mol' AND (t.from_mol_id = ${h.id} OR t.to_mol_id = ${h.id}))`;
+  if (h.kind === 'contractor') return sql`(t.owner_kind = 'contractor' AND t.contractor_customer_id = ${h.id})`;
+  return sql`false`;
+}
+
+function uploadHolderFilter(f: LedgerFilter): SQL {
+  const h = f.holder;
+  if (!h) return sql`true`;
+  if (h.kind === 'mol') return sql`u.mol_id = ${h.id}`;
+  if (h.kind === 'contractor') return sql`u.contractor_customer_id = ${h.id}`;
+  return sql`false`;
+}
+
+/** Итоговые фильтры по записи книги: держатель, объекты, ключи. */
+function entryFilter(f: LedgerFilter, alias = 'e'): SQL {
+  const parts: SQL[] = [sql`true`];
+  const col = (c: string) => sql.raw(`${alias}.${c}`);
+  if (f.holder) parts.push(sql`${col('holder')} = ${holderRef(f.holder)}`);
+  if (f.holders) parts.push(sql`${col('holder')} = ANY(${sql.param(f.holders)}::text[])`);
+  if (f.siteIds) parts.push(sql`${col('site_id')} = ANY(${uuidArr(f.siteIds)})`);
+  if (f.keys) parts.push(sql`${col('key')} = ANY(${sql.param(f.keys)}::text[])`);
+  return sql.join(parts, sql` AND `);
+}
+
+const TRANSFER_KEY = sql`COALESCE(ti.source_key, ${positionKeyOf('ti')})`;
+
+/**
+ * CTE книги: uploads_h (заголовки загрузок — для опорных точек) и entries (записи).
+ * Возвращает фрагмент «uploads_h AS (…), entries AS (…)» без WITH.
+ */
+export function ledgerCtes(f: LedgerFilter): SQL {
+  const purposeExpr = sql`(CASE WHEN ds.own_purpose THEN ds.purpose ELSE d.purpose END)`;
+  return sql`
+    uploads_h AS (
+      SELECT u.id AS upload_id,
+             CASE WHEN u.mol_id IS NOT NULL THEN 'mol:' || u.mol_id
+                  ELSE 'contractor:' || u.contractor_customer_id END AS holder,
+             u.as_of AS at, u.created_at
+        FROM warehouse_uploads u
+       WHERE u.cancelled_at IS NULL AND u.as_of >= ${ts(f.start)} AND u.as_of < ${ts(f.end)}
+         AND ${uploadHolderFilter(f)}
+    ),
+    rec_lines AS (
+      SELECT di.id AS line_id, d.id AS delivery_id, d.display_id AS delivery_display_id,
+             d.site_id, d.arrived_at AS at,
+             CASE WHEN ds.own_recipient THEN ds.recipient_mol_id ELSE d.recipient_mol_id END AS mol_id,
+             CASE WHEN ds.own_recipient THEN ds.contractor_id ELSE d.contractor_id END AS con_id,
+             ${purposeExpr} AS purpose,
+             di.item_kind::text AS item_kind, di.inventory_number, di.name_raw, di.unit,
+             COALESCE(di.qty_actual, di.qty_planned) AS qty,
+             ${positionKeyOf('di', { purpose: purposeExpr })} AS key
+        FROM deliveries d
+        JOIN statuses st ON st.id = d.status_id
+        JOIN delivery_items di ON di.delivery_id = d.id
+        LEFT JOIN delivery_sources ds
+          ON ds.delivery_id = d.id AND ds.source_document_id = di.source_document_id
+       WHERE st.entity_type = 'delivery' AND st.code IN ('filled', 'confirmed_mol')
+         AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
+         AND d.transfer_id IS NULL AND d.source_shipment_id IS NULL
+         AND d.arrived_at >= ${ts(f.start)} AND d.arrived_at < ${ts(f.end)}
+         AND ${receiptHolderFilter(f)}
+         AND COALESCE(di.qty_actual, di.qty_planned) IS NOT NULL
+    ),
+    con_map AS (
+      -- Операционный подрядчик → справочник по нормализованному ИНН. Совпадение должно
+      -- быть единственным: иначе держатель — сам операционный контрагент (приход по
+      -- строке не задваивается при одинаковых ИНН в справочнике).
+      SELECT c.id AS op_id, min(cc.id::text) AS cc_id, count(cc.id) AS n
+        FROM (SELECT DISTINCT con_id FROM rec_lines WHERE con_id IS NOT NULL) x
+        JOIN counterparties c ON c.id = x.con_id
+        LEFT JOIN customer_counterparties cc
+          ON regexp_replace(coalesce(c.inn, ''), '[^0-9]', '', 'g') !~ '^0*$'
+         AND regexp_replace(coalesce(cc.inn, ''), '[^0-9]', '', 'g')
+           = regexp_replace(coalesce(c.inn, ''), '[^0-9]', '', 'g')
+       GROUP BY c.id
+    ),
+    tr_lines AS (
+      SELECT t.id AS transfer_id, t.display_id AS transfer_display_id, t.owner_kind,
+             t.from_site_id, t.to_site_id, t.from_mol_id, t.to_mol_id, t.contractor_customer_id,
+             d.id AS delivery_id, d.display_id AS delivery_display_id,
+             COALESCE(d.confirmed_by_mol_at, d.arrived_at) AS at,
+             ti.item_kind::text AS item_kind, ti.inventory_number, ti.name_raw, ti.unit, ti.purpose,
+             ${TRANSFER_KEY} AS key,
+             di.qty_actual AS qty
+        FROM deliveries d
+        JOIN statuses st ON st.id = d.status_id
+        JOIN transfers t ON t.id = d.transfer_id
+        JOIN delivery_items di ON di.delivery_id = d.id
+        JOIN transfer_items ti ON ti.id = di.transfer_item_id AND ti.transfer_id = t.id
+       WHERE st.entity_type = 'delivery' AND st.code = 'confirmed_mol'
+         AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
+         AND di.qty_actual IS NOT NULL
+         AND COALESCE(d.confirmed_by_mol_at, d.arrived_at) >= ${ts(f.start)}
+         AND COALESCE(d.confirmed_by_mol_at, d.arrived_at) < ${ts(f.end)}
+         AND ${transferHolderFilter(f)}
+    ),
+    entries_all AS (
+      SELECT h.holder, ui.site_id, ${positionKeyOf('ui')} AS key, ui.name_raw AS name, ui.unit,
+             ui.item_kind::text AS item_kind, ui.inventory_number, ui.purpose,
+             ui.qty, h.at, 'upload'::text AS kind, h.upload_id,
+             NULL::uuid AS delivery_id, NULL::bigint AS delivery_display_id,
+             NULL::uuid AS transfer_id, NULL::bigint AS transfer_display_id,
+             NULL::text AS counter_holder, NULL::uuid AS counter_site_id
+        FROM uploads_h h JOIN warehouse_upload_items ui ON ui.upload_id = h.upload_id
+      UNION ALL
+      SELECT CASE WHEN r.mol_id IS NOT NULL THEN 'mol:' || r.mol_id
+                  WHEN m.n = 1 THEN 'contractor:' || m.cc_id
+                  ELSE 'contractor_op:' || r.con_id END,
+             r.site_id, r.key, r.name_raw, r.unit, r.item_kind, r.inventory_number, r.purpose,
+             r.qty, r.at, 'receipt', NULL, r.delivery_id, r.delivery_display_id, NULL, NULL, NULL, NULL
+        FROM rec_lines r LEFT JOIN con_map m ON m.op_id = r.con_id
+       WHERE r.mol_id IS NOT NULL OR r.con_id IS NOT NULL
+      UNION ALL
+      SELECT CASE WHEN x.owner_kind = 'mol' THEN 'mol:' || x.to_mol_id
+                  ELSE 'contractor:' || x.contractor_customer_id END,
+             x.to_site_id, x.key, x.name_raw, x.unit, x.item_kind, x.inventory_number, x.purpose,
+             x.qty, x.at, 'transfer_in', NULL, x.delivery_id, x.delivery_display_id,
+             x.transfer_id, x.transfer_display_id,
+             CASE WHEN x.owner_kind = 'mol' THEN 'mol:' || x.from_mol_id
+                  ELSE 'contractor:' || x.contractor_customer_id END,
+             x.from_site_id
+        FROM tr_lines x
+       WHERE (x.owner_kind = 'mol' AND x.to_mol_id IS NOT NULL)
+          OR (x.owner_kind = 'contractor' AND x.contractor_customer_id IS NOT NULL)
+      UNION ALL
+      SELECT CASE WHEN x.owner_kind = 'mol' THEN 'mol:' || x.from_mol_id
+                  ELSE 'contractor:' || x.contractor_customer_id END,
+             x.from_site_id, x.key, x.name_raw, x.unit, x.item_kind, x.inventory_number, x.purpose,
+             -x.qty, x.at, 'transfer_out', NULL, x.delivery_id, x.delivery_display_id,
+             x.transfer_id, x.transfer_display_id,
+             CASE WHEN x.owner_kind = 'mol' THEN 'mol:' || x.to_mol_id
+                  ELSE 'contractor:' || x.contractor_customer_id END,
+             x.to_site_id
+        FROM tr_lines x
+       WHERE (x.owner_kind = 'mol' AND x.from_mol_id IS NOT NULL)
+          OR (x.owner_kind = 'contractor' AND x.contractor_customer_id IS NOT NULL)
+    ),
+    entries AS (SELECT * FROM entries_all e WHERE ${entryFilter(f)})`;
+}
+
+/** Опорные точки держателей на момент B (исключая): последняя загрузка с as_of < B. */
+function anchorsCte(name: string, boundary: Date): SQL {
+  return sql`${sql.raw(name)} AS (
+    SELECT DISTINCT ON (holder) holder, upload_id, at
+      FROM uploads_h WHERE at < ${ts(boundary)}
+     ORDER BY holder, at DESC, created_at DESC
+  )`;
+}
+
+/** Остаток на момент B по (держатель, объект, ключ). */
+function balanceCte(name: string, anchors: string, start: Date, boundary: Date): SQL {
+  const a = sql.raw(anchors);
+  return sql`${sql.raw(name)} AS (
+    SELECT e.holder, e.site_id, e.key, sum(e.qty) AS qty
+      FROM entries e LEFT JOIN ${a} a ON a.holder = e.holder
+     WHERE e.at < ${ts(boundary)}
+       AND CASE WHEN e.kind = 'upload' THEN e.upload_id = a.upload_id
+                ELSE e.at >= COALESCE(a.at, ${ts(start)}) END
+     GROUP BY e.holder, e.site_id, e.key
+  )`;
+}
+
+// ─── Держатели: имена ───────────────────────────────────────────────────────
+
+type HolderNameRow = { holder: string; name: string | null; flag: string | null };
+
+/** Имена держателей: МОЛ, подрядчик справочника, операционный подрядчик. */
+export async function loadHolderNames(ex: Exec, holders: string[]): Promise<Map<string, WarehouseHolder>> {
+  const out = new Map<string, WarehouseHolder>();
+  const parsed = holders.map(parseHolder).filter((h): h is HolderRef => h !== null);
+  const ids = (k: HolderRef['kind']) => parsed.filter((h) => h.kind === k).map((h) => h.id);
+  const mol = ids('mol');
+  const con = ids('contractor');
+  const op = ids('contractor_op');
+  const parts: SQL[] = [];
+  if (mol.length) {
+    parts.push(sql`SELECT 'mol:' || id AS holder, full_name AS name, NULL::text AS flag
+      FROM responsible_persons WHERE id = ANY(${uuidArr(mol)})`);
+  }
+  if (con.length) {
+    parts.push(sql`SELECT 'contractor:' || id AS holder, name, NULL::text AS flag
+      FROM customer_counterparties WHERE id = ANY(${uuidArr(con)})`);
+  }
+  if (op.length) {
+    // Подрядчик без однозначного сопоставления: «неоднозначный ИНН», если в справочнике
+    // несколько совпадений, иначе «нет в справочнике».
+    parts.push(sql`SELECT 'contractor_op:' || c.id AS holder, c.name AS name,
+        CASE WHEN (SELECT count(*) FROM customer_counterparties cc
+                    WHERE regexp_replace(coalesce(c.inn, ''), '[^0-9]', '', 'g') !~ '^0*$'
+                      AND regexp_replace(coalesce(cc.inn, ''), '[^0-9]', '', 'g')
+                        = regexp_replace(coalesce(c.inn, ''), '[^0-9]', '', 'g')) > 1
+             THEN 'ambiguous_inn' ELSE 'not_in_directory' END AS flag
+      FROM counterparties c WHERE c.id = ANY(${uuidArr(op)})`);
+  }
+  if (parts.length) {
+    const found = await rows<HolderNameRow>(ex, sql.join(parts, sql` UNION ALL `));
+    for (const r of found) {
+      const h = parseHolder(r.holder)!;
+      out.set(r.holder, {
+        holder: r.holder,
+        kind: h.kind,
+        id: h.id,
+        name: r.name ?? '—',
+        flag: (r.flag as WarehouseHolder['flag']) ?? null,
+      });
+    }
+  }
+  for (const h of parsed) {
+    const ref = holderRef(h);
+    if (!out.has(ref)) out.set(ref, { holder: ref, kind: h.kind, id: h.id, name: '—', flag: null });
+  }
+  return out;
+}
+
+// ─── Позиции ────────────────────────────────────────────────────────────────
+
+export type PositionsParams = LedgerFilter & {
+  /** Начало периода; не задано — режим «на дату» (end). */
+  from?: Date;
+  /** Сегодняшний срез: считать «В заявках» и «Доступно». */
+  current: boolean;
+  holderKind?: 'mol' | 'contractor';
+  q?: string;
+  purpose?: DeliveryPurpose;
+  assetsOnly?: boolean;
+  includeZero?: boolean;
+  limit: number;
+  offset: number;
+};
+
+type PositionRow = {
+  holder: string;
+  site_id: string;
+  site_code: string;
+  site_name: string;
+  key: string;
+  name: string;
+  unit: string;
+  item_kind: 'material' | 'asset';
+  inventory_number: string | null;
+  purpose: DeliveryPurpose | null;
+  qty: string;
+  opening: string | null;
+  received: string | null;
+  transfer_in: string | null;
+  transfer_out: string | null;
+  transit: WarehouseTransitRaw[] | null;
+  shortages: { transferId: string; displayId: number; qty: string }[] | null;
+  reserved: string | null;
+  total: number;
+};
+
+type WarehouseTransitRaw = Omit<WarehouseTransit, 'counterSite' | 'qty'> & {
+  qty: number | string;
+  counterSiteId: string;
+  counterSiteCode: string;
+  counterSiteName: string;
+};
+
+/** «0.5000» → «0.5», «-0» → «0». */
+export function qtyText(v: unknown): string {
+  if (v === null || v === undefined) return '0';
+  const s = String(v);
+  if (!s.includes('.')) return s === '-0' ? '0' : s;
+  const t = s.replace(/0+$/, '').replace(/\.$/, '');
+  return t === '-0' || t === '' ? '0' : t;
+}
+
+/** Ведущий знак на ведомость: в пути на момент end (отгружено, не принято, не отменено). */
+function transitCte(f: LedgerFilter, name = 'transit'): SQL {
+  return sql`${sql.raw(name)} AS (
+    SELECT CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.from_mol_id
+                ELSE 'contractor:' || t.contractor_customer_id END AS holder,
+           t.from_site_id AS site_id, ${TRANSFER_KEY} AS key,
+           t.id AS transfer_id, t.display_id, t.to_site_id,
+           sum(si.qty_actual) AS qty, min(s.shipped_at) AS shipped_at,
+           bool_or(d.arrived_at IS NOT NULL AND d.arrived_at < ${ts(f.end)}) AS arrived
+      FROM transfers t
+      JOIN shipments s ON s.transfer_id = t.id AND NOT s.transfer_duplicate AND s.pending_deletion_at IS NULL
+      JOIN statuses ss ON ss.id = s.status_id AND ss.entity_type = 'shipment' AND ss.code IN ('shipped', 'confirmed_mol')
+      JOIN shipment_items si ON si.shipment_id = s.id AND si.qty_actual IS NOT NULL
+      JOIN transfer_items ti ON ti.id = si.transfer_item_id AND ti.transfer_id = t.id
+      LEFT JOIN deliveries d ON d.transfer_id = t.id AND NOT d.transfer_duplicate AND d.pending_deletion_at IS NULL
+      LEFT JOIN statuses ds ON ds.id = d.status_id
+     WHERE s.shipped_at < ${ts(f.end)}
+       AND NOT (ds.code IS NOT DISTINCT FROM 'confirmed_mol'
+                AND COALESCE(d.confirmed_by_mol_at, d.arrived_at) < ${ts(f.end)})
+       AND (t.cancelled_at IS NULL OR t.cancelled_at >= ${ts(f.end)})
+       AND (t.rejected_at IS NULL OR t.rejected_at >= ${ts(f.end)})
+       AND ${transferHolderFilter(f)} AND ${fromSiteFilter(f)}
+     GROUP BY 1, 2, 3, t.id, t.display_id, t.to_site_id
+  )`;
+}
+
+/** Недовезено к моменту end: отгружено по строке больше, чем принято. */
+function shortageCte(f: LedgerFilter): SQL {
+  return sql`shortage AS (
+    SELECT CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.from_mol_id
+                ELSE 'contractor:' || t.contractor_customer_id END AS holder,
+           t.from_site_id AS site_id, ${TRANSFER_KEY} AS key, t.id AS transfer_id, t.display_id,
+           sum(sh.q) - sum(COALESCE(rc.q, 0)) AS qty
+      FROM transfers t
+      JOIN transfer_items ti ON ti.transfer_id = t.id
+      JOIN deliveries d ON d.transfer_id = t.id AND NOT d.transfer_duplicate AND d.pending_deletion_at IS NULL
+      JOIN statuses ds ON ds.id = d.status_id AND ds.code = 'confirmed_mol'
+      JOIN LATERAL (
+        SELECT sum(si.qty_actual) AS q FROM shipments s
+          JOIN shipment_items si ON si.shipment_id = s.id
+         WHERE s.transfer_id = t.id AND NOT s.transfer_duplicate AND s.pending_deletion_at IS NULL
+           AND si.transfer_item_id = ti.id
+      ) sh ON sh.q IS NOT NULL
+      LEFT JOIN LATERAL (
+        SELECT sum(di.qty_actual) AS q FROM delivery_items di
+         WHERE di.delivery_id = d.id AND di.transfer_item_id = ti.id
+      ) rc ON true
+     WHERE COALESCE(d.confirmed_by_mol_at, d.arrived_at) >= ${ts(f.start)}
+       AND COALESCE(d.confirmed_by_mol_at, d.arrived_at) < ${ts(f.end)}
+       AND ${transferHolderFilter(f)} AND ${fromSiteFilter(f)}
+     GROUP BY 1, 2, 3, t.id, t.display_id
+    HAVING sum(sh.q) - sum(COALESCE(rc.q, 0)) > 0
+  )`;
+}
+
+/** Только на сегодня: позиции заявок без отгрузки и приёмки (согласуются или согласованы). */
+function reservedCte(f: LedgerFilter): SQL {
+  return sql`reserved AS (
+    SELECT CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.from_mol_id
+                ELSE 'contractor:' || t.contractor_customer_id END AS holder,
+           t.from_site_id AS site_id, ${TRANSFER_KEY} AS key, sum(ti.qty) AS qty
+      FROM transfers t
+      JOIN transfer_items ti ON ti.transfer_id = t.id
+     WHERE t.state IN ('requested', 'approved')
+       AND ${transferHolderFilter(f)} AND ${fromSiteFilter(f)}
+     GROUP BY 1, 2, 3
+  )`;
+}
+
+export async function loadPositions(
+  ex: Exec,
+  p: PositionsParams,
+): Promise<{ items: WarehousePosition[]; total: number; sites: SitePositions[] }> {
+  const period = p.from !== undefined;
+  const ctes: SQL[] = [
+    ledgerCtes(p),
+    anchorsCte('anchors_end', p.end),
+    balanceCte('bal_end', 'anchors_end', p.start, p.end),
+  ];
+  if (period) {
+    ctes.push(anchorsCte('anchors_from', p.from!));
+    ctes.push(balanceCte('bal_from', 'anchors_from', p.start, p.from!));
+    ctes.push(sql`turnover AS (
+      SELECT holder, site_id, key,
+             sum(qty) FILTER (WHERE kind = 'receipt') AS received,
+             sum(qty) FILTER (WHERE kind = 'transfer_in') AS transfer_in,
+             -sum(qty) FILTER (WHERE kind = 'transfer_out') AS transfer_out
+        FROM entries
+       WHERE kind <> 'upload' AND at >= ${ts(p.from!)} AND at < ${ts(p.end)}
+       GROUP BY holder, site_id, key
+    )`);
+  }
+  ctes.push(sql`meta AS (
+    SELECT holder, site_id, key,
+           (array_agg(name ORDER BY at DESC))[1] AS name,
+           (array_agg(unit ORDER BY at DESC))[1] AS unit,
+           (array_agg(item_kind ORDER BY at DESC))[1] AS item_kind,
+           (array_agg(inventory_number ORDER BY at DESC))[1] AS inventory_number,
+           (array_agg(purpose ORDER BY at DESC))[1] AS purpose
+      FROM entries WHERE at < ${ts(p.end)}
+     GROUP BY holder, site_id, key
+  )`);
+  ctes.push(transitCte(p));
+  ctes.push(shortageCte(p));
+  if (p.current) ctes.push(reservedCte(p));
+
+  const keysSql = period
+    ? sql`SELECT holder, site_id, key FROM bal_end
+          UNION SELECT holder, site_id, key FROM bal_from
+          UNION SELECT holder, site_id, key FROM turnover`
+    : sql`SELECT holder, site_id, key FROM bal_end`;
+
+  const where: SQL[] = [sql`true`];
+  if (p.holderKind === 'mol') where.push(sql`k.holder LIKE 'mol:%'`);
+  if (p.holderKind === 'contractor') where.push(sql`k.holder LIKE 'contractor%'`);
+  if (p.q) where.push(sql`m.name ILIKE ${'%' + p.q.replace(/[\\%_]/g, (c) => '\\' + c) + '%'}`);
+  if (p.purpose) where.push(sql`m.purpose = ${p.purpose}`);
+  if (p.assetsOnly) where.push(sql`m.item_kind = 'asset'`);
+  if (!p.includeZero) {
+    where.push(
+      period
+        ? sql`(COALESCE(be.qty, 0) <> 0 OR COALESCE(bf.qty, 0) <> 0 OR tv.holder IS NOT NULL)`
+        : sql`(COALESCE(be.qty, 0) <> 0 OR EXISTS (SELECT 1 FROM transit x
+                WHERE x.holder = k.holder AND x.site_id = k.site_id AND x.key = k.key))`,
+    );
+  }
+
+  const q = sql`
+    WITH ${sql.join(ctes, sql`, `)},
+    keys AS (${keysSql})
+    SELECT k.holder, k.site_id, s.code AS site_code, s.name AS site_name, k.key,
+           m.name, m.unit, m.item_kind, m.inventory_number, m.purpose,
+           COALESCE(be.qty, 0)::text AS qty,
+           ${period ? sql`COALESCE(bf.qty, 0)::text` : sql`NULL::text`} AS opening,
+           ${period ? sql`COALESCE(tv.received, 0)::text` : sql`NULL::text`} AS received,
+           ${period ? sql`COALESCE(tv.transfer_in, 0)::text` : sql`NULL::text`} AS transfer_in,
+           ${period ? sql`COALESCE(tv.transfer_out, 0)::text` : sql`NULL::text`} AS transfer_out,
+           (SELECT json_agg(json_build_object(
+                     'transferId', x.transfer_id, 'displayId', x.display_id, 'qty', x.qty,
+                     'arrived', COALESCE(x.arrived, false), 'shippedAt', x.shipped_at,
+                     'counterSiteId', cs.id, 'counterSiteCode', cs.code, 'counterSiteName', cs.name)
+                   ORDER BY x.display_id)
+              FROM transit x JOIN sites cs ON cs.id = x.to_site_id
+             WHERE x.holder = k.holder AND x.site_id = k.site_id AND x.key = k.key) AS transit,
+           (SELECT json_agg(json_build_object('transferId', x.transfer_id, 'displayId', x.display_id,
+                     'qty', x.qty) ORDER BY x.display_id)
+              FROM shortage x
+             WHERE x.holder = k.holder AND x.site_id = k.site_id AND x.key = k.key) AS shortages,
+           ${
+             p.current
+               ? sql`(SELECT sum(x.qty) FROM reserved x
+                       WHERE x.holder = k.holder AND x.site_id = k.site_id AND x.key = k.key)::text`
+               : sql`NULL::text`
+           } AS reserved,
+           count(*) OVER () AS total
+      FROM keys k
+      JOIN meta m ON m.holder = k.holder AND m.site_id = k.site_id AND m.key = k.key
+      JOIN sites s ON s.id = k.site_id
+      LEFT JOIN bal_end be ON be.holder = k.holder AND be.site_id = k.site_id AND be.key = k.key
+      ${period ? sql`LEFT JOIN bal_from bf ON bf.holder = k.holder AND bf.site_id = k.site_id AND bf.key = k.key
+      LEFT JOIN turnover tv ON tv.holder = k.holder AND tv.site_id = k.site_id AND tv.key = k.key` : sql``}
+     WHERE ${sql.join(where, sql` AND `)}
+     ORDER BY s.code, lower(m.name), k.key, k.holder
+     LIMIT ${p.limit} OFFSET ${p.offset}`;
+
+  const sitesQ = sql`
+    WITH ${ledgerCtes(p)}, ${anchorsCte('anchors_end', p.end)},
+         ${balanceCte('bal_end', 'anchors_end', p.start, p.end)}
+    SELECT s.id, s.code, s.name, count(*)::int AS positions
+      FROM bal_end b JOIN sites s ON s.id = b.site_id
+     WHERE b.qty <> 0
+       ${p.holderKind === 'mol' ? sql`AND b.holder LIKE 'mol:%'` : p.holderKind === 'contractor' ? sql`AND b.holder LIKE 'contractor%'` : sql``}
+     GROUP BY s.id, s.code, s.name
+     ORDER BY s.code`;
+
+  const [list, siteRows] = await Promise.all([
+    rows<PositionRow>(ex, q),
+    rows<SitePositions>(ex, sitesQ),
+  ]);
+  const names = await loadHolderNames(ex, [...new Set(list.map((r) => r.holder))]);
+  const items = list.map((r) => toPosition(r, names, period, p.current));
+  return { items, total: Number(list[0]?.total ?? 0), sites: siteRows.map((s) => ({ ...s, positions: Number(s.positions) })) };
+}
+
+export type SitePositions = { id: string; code: string; name: string; positions: number };
+
+function toPosition(
+  r: PositionRow,
+  names: Map<string, WarehouseHolder>,
+  period: boolean,
+  current: boolean,
+): WarehousePosition {
+  const transit = (r.transit ?? []).map((t) => ({
+    transferId: t.transferId,
+    displayId: Number(t.displayId),
+    counterSite: { id: t.counterSiteId, code: t.counterSiteCode, name: t.counterSiteName },
+    qty: qtyText(t.qty),
+    arrived: Boolean(t.arrived),
+    shippedAt: t.shippedAt ? new Date(t.shippedAt).toISOString() : null,
+  }));
+  const qty = Number(r.qty);
+  const inTransit = transit.reduce((s, t) => s + Number(t.qty), 0);
+  const reserved = current ? Number(r.reserved ?? 0) : null;
+  const opening = period ? Number(r.opening ?? 0) : null;
+  const moves = period
+    ? Number(r.received ?? 0) + Number(r.transfer_in ?? 0) - Number(r.transfer_out ?? 0)
+    : null;
+  return {
+    key: r.key,
+    holder: names.get(r.holder)!,
+    site: { id: r.site_id, code: r.site_code, name: r.site_name },
+    name: r.name,
+    unit: r.unit,
+    itemKind: r.item_kind,
+    inventoryNumber: r.inventory_number,
+    purpose: r.purpose,
+    qty: qtyText(r.qty),
+    opening: period ? qtyText(r.opening) : null,
+    received: period ? qtyText(r.received) : null,
+    transferIn: period ? qtyText(r.transfer_in) : null,
+    transferOut: period ? qtyText(r.transfer_out) : null,
+    correction: period ? qtyText(round4(qty - opening! - moves!)) : null,
+    inTransit: transit,
+    shortages: (r.shortages ?? []).map((s) => ({
+      transferId: s.transferId,
+      displayId: Number(s.displayId),
+      qty: qtyText(s.qty),
+    })),
+    reserved: current ? qtyText(round4(reserved!)) : null,
+    available: current ? qtyText(round4(qty - inTransit - reserved!)) : null,
+  };
+}
+
+/** Количества — numeric(18,4); арифметика в JS — с округлением до 4 знаков. */
+function round4(n: number): string {
+  const v = Math.round(n * 10_000) / 10_000;
+  return (Object.is(v, -0) ? 0 : v).toString();
+}
+
+// ─── Держатели («Склады») ───────────────────────────────────────────────────
+
+export type HoldersParams = LedgerFilter & {
+  kind: 'mol' | 'contractor';
+  q?: string;
+  includeEmpty?: boolean;
+  limit: number;
+  offset: number;
+};
+
+type HolderAggRow = {
+  holder: string;
+  positions: number;
+  sites: { id: string; code: string; name: string; positions: number }[] | null;
+  out_transit: { transferId: string; displayId: number }[] | null;
+  in_transit: { transferId: string; displayId: number }[] | null;
+  last_at: Date | string | null;
+};
+
+export async function loadHolders(
+  ex: Exec,
+  p: HoldersParams,
+): Promise<{ items: WarehouseHolderRow[]; total: number }> {
+  const kindLike = p.kind === 'mol' ? 'mol:%' : 'contractor%';
+  // Входящие в пути: заявки, где держатель — получатель, отгружено, не принято к end.
+  const q = sql`
+    WITH ${ledgerCtes(p)}, ${anchorsCte('anchors_end', p.end)},
+         ${balanceCte('bal_end', 'anchors_end', p.start, p.end)},
+         ${transitCte({ ...p, siteIds: null }, 'transit_all')},
+    -- Исходящие в пути — по объекту отправителя, входящие — по объекту получателя.
+    transit AS (
+      SELECT * FROM transit_all x
+       ${p.siteIds ? sql`WHERE x.site_id = ANY(${uuidArr(p.siteIds)})` : sql``}
+    ),
+    transit_in AS (
+      SELECT DISTINCT CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.to_mol_id
+                           ELSE 'contractor:' || t.contractor_customer_id END AS holder,
+             x.transfer_id, x.display_id
+        FROM transit_all x JOIN transfers t ON t.id = x.transfer_id
+       ${p.siteIds ? sql`WHERE t.to_site_id = ANY(${uuidArr(p.siteIds)})` : sql``}
+    ),
+    last_move AS (
+      SELECT e.holder, max(e.at) AS at
+        FROM entries e LEFT JOIN anchors_end a ON a.holder = e.holder
+       WHERE e.at < ${ts(p.end)}
+         AND CASE WHEN e.kind = 'upload' THEN e.upload_id = a.upload_id
+                  ELSE e.at >= COALESCE(a.at, ${ts(p.start)}) END
+       GROUP BY e.holder
+    ),
+    per_site AS (
+      SELECT b.holder, s.id, s.code, s.name, count(*)::int AS positions
+        FROM bal_end b JOIN sites s ON s.id = b.site_id
+       WHERE b.qty <> 0
+       GROUP BY b.holder, s.id, s.code, s.name
+    ),
+    holders AS (
+      SELECT holder FROM per_site
+      UNION SELECT holder FROM transit
+      UNION SELECT holder FROM transit_in
+      ${p.includeEmpty ? sql`UNION SELECT holder FROM last_move` : sql``}
+    )
+    SELECT h.holder,
+           COALESCE((SELECT sum(ps.positions) FROM per_site ps WHERE ps.holder = h.holder), 0)::int AS positions,
+           (SELECT json_agg(json_build_object('id', ps.id, 'code', ps.code, 'name', ps.name,
+                     'positions', ps.positions) ORDER BY ps.code)
+              FROM per_site ps WHERE ps.holder = h.holder) AS sites,
+           (SELECT json_agg(DISTINCT jsonb_build_object('transferId', x.transfer_id, 'displayId', x.display_id))
+              FROM transit x WHERE x.holder = h.holder) AS out_transit,
+           (SELECT json_agg(DISTINCT jsonb_build_object('transferId', x.transfer_id, 'displayId', x.display_id))
+              FROM transit_in x WHERE x.holder = h.holder) AS in_transit,
+           (SELECT lm.at FROM last_move lm WHERE lm.holder = h.holder) AS last_at
+      FROM holders h
+     WHERE h.holder LIKE ${kindLike}`;
+  const all = await rows<HolderAggRow>(ex, q);
+  const names = await loadHolderNames(ex, all.map((r) => r.holder));
+  const needle = p.q?.trim().toLowerCase().replace(/ё/g, 'е');
+  const filtered = all
+    .map((r) => ({ r, h: names.get(r.holder)! }))
+    .filter(({ h }) => !needle || h.name.toLowerCase().replace(/ё/g, 'е').includes(needle))
+    .sort((a, b) => a.h.name.localeCompare(b.h.name, 'ru'));
+  const page = filtered.slice(p.offset, p.offset + p.limit);
+  return {
+    total: filtered.length,
+    items: page.map(({ r, h }) => ({
+      ...h,
+      sites: (r.sites ?? []).map((s) => ({ ...s, positions: Number(s.positions) })),
+      positions: Number(r.positions),
+      inTransitOut: sortTransfers(r.out_transit),
+      inTransitIn: sortTransfers(r.in_transit),
+      lastMovementAt: r.last_at ? new Date(r.last_at).toISOString() : null,
+    })),
+  };
+}
+
+function sortTransfers(v: { transferId: string; displayId: number }[] | null) {
+  return (v ?? [])
+    .map((x) => ({ transferId: x.transferId, displayId: Number(x.displayId) }))
+    .sort((a, b) => a.displayId - b.displayId);
+}
+
+// ─── Записи книги: история держателя и путь материала ──────────────────────
+
+type EntryRow = {
+  holder: string;
+  site_id: string;
+  site_code: string;
+  site_name: string;
+  key: string;
+  name: string;
+  unit: string;
+  purpose: DeliveryPurpose | null;
+  qty: string;
+  at: Date | string;
+  kind: WarehouseEntry['kind'];
+  upload_id: string | null;
+  upload_created_at: Date | string | null;
+  delivery_id: string | null;
+  delivery_display_id: number | string | null;
+  transfer_id: string | null;
+  transfer_display_id: number | string | null;
+  shipment_id: string | null;
+  shipment_display_id: number | string | null;
+  counter_holder: string | null;
+  counter_site_id: string | null;
+  counter_site_code: string | null;
+  counter_site_name: string | null;
+  vehicle_plate: string | null;
+  total: number;
+};
+
+/** Отгрузки по заявкам (груз ушёл в путь) — пометка в истории, не движение. */
+function shippedCte(f: LedgerFilter): SQL {
+  return sql`shipped AS (
+    SELECT CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.from_mol_id
+                ELSE 'contractor:' || t.contractor_customer_id END AS holder,
+           t.from_site_id AS site_id, ${TRANSFER_KEY} AS key,
+           (array_agg(ti.name_raw))[1] AS name, (array_agg(ti.unit))[1] AS unit,
+           (array_agg(ti.purpose))[1] AS purpose,
+           sum(si.qty_actual) AS qty, s.shipped_at AS at,
+           t.id AS transfer_id, t.display_id AS transfer_display_id,
+           s.id AS shipment_id, s.display_id AS shipment_display_id, s.vehicle_plate,
+           CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.to_mol_id
+                ELSE 'contractor:' || t.contractor_customer_id END AS counter_holder,
+           t.to_site_id AS counter_site_id
+      FROM transfers t
+      JOIN shipments s ON s.transfer_id = t.id AND NOT s.transfer_duplicate AND s.pending_deletion_at IS NULL
+      JOIN statuses ss ON ss.id = s.status_id AND ss.entity_type = 'shipment' AND ss.code IN ('shipped', 'confirmed_mol')
+      JOIN shipment_items si ON si.shipment_id = s.id AND si.qty_actual IS NOT NULL
+      JOIN transfer_items ti ON ti.id = si.transfer_item_id AND ti.transfer_id = t.id
+     WHERE s.shipped_at >= ${ts(f.start)} AND s.shipped_at < ${ts(f.end)}
+       AND ${transferHolderFilter(f)} AND ${fromSiteFilter(f)}
+     GROUP BY 1, 2, 3, s.shipped_at, t.id, t.display_id, s.id, s.display_id, s.vehicle_plate, 14, 15
+  )`;
+}
+
+function entriesUnionSql(f: LedgerFilter, opts: { from?: Date; q?: string }): SQL {
+  const conds: SQL[] = [sql`true`];
+  if (opts.from) conds.push(sql`u.at >= ${ts(opts.from)}`);
+  if (opts.q) conds.push(sql`u.name ILIKE ${'%' + opts.q.replace(/[\\%_]/g, (c) => '\\' + c) + '%'}`);
+  return sql`
+    WITH ${ledgerCtes(f)}, ${shippedCte(f)},
+    u AS (
+      SELECT e.holder, e.site_id, e.key, e.name, e.unit, e.purpose, e.qty, e.at, e.kind,
+             e.upload_id, h.created_at AS upload_created_at,
+             e.delivery_id, e.delivery_display_id, e.transfer_id, e.transfer_display_id,
+             NULL::uuid AS shipment_id, NULL::bigint AS shipment_display_id,
+             e.counter_holder, e.counter_site_id, NULL::text AS vehicle_plate
+        FROM entries e LEFT JOIN uploads_h h ON h.upload_id = e.upload_id
+      UNION ALL
+      SELECT x.holder, x.site_id, x.key, x.name, x.unit, x.purpose, x.qty, x.at, 'shipped',
+             NULL, NULL, NULL, NULL, x.transfer_id, x.transfer_display_id,
+             x.shipment_id, x.shipment_display_id, x.counter_holder, x.counter_site_id, x.vehicle_plate
+        FROM shipped x WHERE ${entryFilter(f, 'x')}
+    )
+    SELECT u.*, s.code AS site_code, s.name AS site_name,
+           cs.code AS counter_site_code, cs.name AS counter_site_name,
+           count(*) OVER () AS total
+      FROM u JOIN sites s ON s.id = u.site_id
+      LEFT JOIN sites cs ON cs.id = u.counter_site_id
+     WHERE ${sql.join(conds, sql` AND `)}`;
+}
+
+async function toEntries(ex: Exec, list: EntryRow[]): Promise<WarehouseEntry[]> {
+  const refs = new Set<string>();
+  for (const r of list) {
+    refs.add(r.holder);
+    if (r.counter_holder) refs.add(r.counter_holder);
+  }
+  const names = await loadHolderNames(ex, [...refs]);
+  const num = (v: number | string | null) => (v === null ? null : Number(v));
+  return list.map((r) => ({
+    at: new Date(r.at).toISOString(),
+    kind: r.kind,
+    holder: names.get(r.holder)!,
+    site: { id: r.site_id, code: r.site_code, name: r.site_name },
+    key: r.key,
+    name: r.name,
+    unit: r.unit,
+    purpose: r.purpose,
+    qty: qtyText(r.qty),
+    deliveryId: r.delivery_id,
+    deliveryDisplayId: num(r.delivery_display_id),
+    shipmentId: r.shipment_id,
+    shipmentDisplayId: num(r.shipment_display_id),
+    transferId: r.transfer_id,
+    transferDisplayId: num(r.transfer_display_id),
+    uploadId: r.upload_id,
+    counterHolder: r.counter_holder ? (names.get(r.counter_holder) ?? null) : null,
+    counterSite:
+      r.counter_site_id && r.counter_site_code
+        ? { id: r.counter_site_id, code: r.counter_site_code, name: r.counter_site_name ?? '' }
+        : null,
+    vehiclePlate: r.vehicle_plate,
+  }));
+}
+
+export async function loadHistory(
+  ex: Exec,
+  f: LedgerFilter & { from?: Date; q?: string; limit: number; offset: number },
+): Promise<{ items: WarehouseEntry[]; total: number }> {
+  const q = sql`${entriesUnionSql(f, { from: f.from, q: f.q })}
+     ORDER BY u.at DESC, u.kind, u.name
+     LIMIT ${f.limit} OFFSET ${f.offset}`;
+  const list = await rows<EntryRow>(ex, q);
+  return { items: await toEntries(ex, list), total: Number(list[0]?.total ?? 0) };
+}
+
+/**
+ * Путь материала: держатели, связанные перемещениями этой позиции с исходным (в обе
+ * стороны), их записи по ключу по времени и остаток после каждой записи; загрузка
+ * держателя заменяет его остаток целиком (позиции нет в загрузке — ноль).
+ */
+export async function loadTrail(
+  ex: Exec,
+  f: LedgerFilter & { origin: string; key: string },
+): Promise<{
+  name: string;
+  unit: string;
+  purpose: DeliveryPurpose | null;
+  now: { holder: WarehouseHolder; site: { id: string; code: string; name: string }; qty: string }[];
+  entries: (WarehouseEntry & { balanceAfter: string | null })[];
+}> {
+  // 1) Рёбра перемещений этой позиции (без ограничения держателя).
+  const edgeFilter: LedgerFilter = { start: f.start, end: f.end, keys: [f.key], siteIds: f.siteIds };
+  const edges = await rows<{ holder: string; counter_holder: string }>(
+    ex,
+    sql`WITH ${ledgerCtes(edgeFilter)}
+        SELECT DISTINCT holder, counter_holder FROM entries
+         WHERE kind IN ('transfer_in', 'transfer_out') AND counter_holder IS NOT NULL`,
+  );
+  const adj = new Map<string, Set<string>>();
+  for (const e of edges) {
+    for (const [a, b] of [
+      [e.holder, e.counter_holder],
+      [e.counter_holder, e.holder],
+    ] as const) {
+      if (!adj.has(a)) adj.set(a, new Set());
+      adj.get(a)!.add(b);
+    }
+  }
+  const set = new Set<string>([f.origin]);
+  const queue = [f.origin];
+  while (queue.length && set.size < 200) {
+    const cur = queue.shift()!;
+    for (const n of adj.get(cur) ?? []) {
+      if (!set.has(n)) {
+        set.add(n);
+        queue.push(n);
+      }
+    }
+  }
+  const holders = [...set];
+
+  // 2) Записи этих держателей по ключу + загрузки этих держателей (даже без позиции).
+  const sub: LedgerFilter = { start: f.start, end: f.end, keys: [f.key], holders, siteIds: f.siteIds };
+  const list = await rows<EntryRow>(ex, sql`${entriesUnionSql(sub, {})} ORDER BY u.at, u.kind DESC`);
+  const uploads = await rows<{ upload_id: string; holder: string; at: Date | string; created_at: Date | string }>(
+    ex,
+    sql`SELECT u.id AS upload_id,
+               CASE WHEN u.mol_id IS NOT NULL THEN 'mol:' || u.mol_id
+                    ELSE 'contractor:' || u.contractor_customer_id END AS holder,
+               u.as_of AS at, u.created_at
+          FROM warehouse_uploads u
+         WHERE u.cancelled_at IS NULL AND u.as_of >= ${ts(f.start)} AND u.as_of < ${ts(f.end)}
+           AND (CASE WHEN u.mol_id IS NOT NULL THEN 'mol:' || u.mol_id
+                     ELSE 'contractor:' || u.contractor_customer_id END) = ANY(${sql.param(holders)}::text[])`,
+  );
+  const entries = await toEntries(ex, list);
+
+  // 3) Прогон: загрузка обнуляет держателя (по всем объектам), затем её строки.
+  type Ev =
+    | { t: number; order: number; kind: 'reset'; holder: string; uploadId: string }
+    | { t: number; order: number; kind: 'entry'; idx: number };
+  const evs: Ev[] = [];
+  for (const u of uploads) {
+    evs.push({
+      t: new Date(u.at).getTime(),
+      order: new Date(u.created_at).getTime(),
+      kind: 'reset',
+      holder: u.holder,
+      uploadId: u.upload_id,
+    });
+  }
+  entries.forEach((e, idx) => {
+    evs.push({ t: new Date(e.at).getTime(), order: e.kind === 'upload' ? 1 : 2, kind: 'entry', idx });
+  });
+  // В одну секунду: сброс загрузки, затем её строки, затем движения.
+  evs.sort((a, b) => a.t - b.t || rank(a) - rank(b));
+  const bal = new Map<string, number>(); // holder|site → qty
+  const latestUpload = new Map<string, string>(); // holder → действующая загрузка
+  const out: (WarehouseEntry & { balanceAfter: string | null })[] = [];
+  for (const ev of evs) {
+    if (ev.kind === 'reset') {
+      for (const k of [...bal.keys()]) if (k.startsWith(ev.holder + '|')) bal.set(k, 0);
+      latestUpload.set(ev.holder, ev.uploadId);
+      continue;
+    }
+    const e = entries[ev.idx]!;
+    // Строки отменённой/заменённой загрузки на ту же дату не считаются.
+    if (e.kind === 'upload' && latestUpload.get(e.holder.holder) !== e.uploadId) continue;
+    const k = `${e.holder.holder}|${e.site.id}`;
+    if (e.kind !== 'shipped') bal.set(k, round(Number(bal.get(k) ?? 0) + Number(e.qty)));
+    out.push({ ...e, balanceAfter: e.kind === 'shipped' ? null : qtyText(bal.get(k)) });
+  }
+  function rank(e: Ev): number {
+    if (e.kind === 'reset') return e.order / 1e15; // < 1
+    return e.order;
+  }
+
+  const holderInfo = new Map(entries.map((e) => [e.holder.holder, e.holder] as const));
+  const siteInfo = new Map(entries.map((e) => [e.site.id, e.site] as const));
+  const now = [...bal.entries()]
+    .filter(([, v]) => v !== 0)
+    .map(([k, v]) => {
+      const [holder, siteId] = k.split('|') as [string, string];
+      return { holder: holderInfo.get(holder)!, site: siteInfo.get(siteId)!, qty: qtyText(v) };
+    })
+    .sort((a, b) => a.holder.name.localeCompare(b.holder.name, 'ru') || a.site.code.localeCompare(b.site.code));
+  const last = [...entries].reverse().find((e) => e.kind !== 'shipped') ?? entries[entries.length - 1];
+  return {
+    name: last?.name ?? '',
+    unit: last?.unit ?? '',
+    purpose: last?.purpose ?? null,
+    now,
+    entries: out,
+  };
+}
+
+function round(n: number): number {
+  const v = Math.round(n * 10_000) / 10_000;
+  return Object.is(v, -0) ? 0 : v;
+}
+
+// ─── Несопоставленные строки приёмок перемещений ───────────────────────────
+
+/**
+ * Подтверждённые приёмки по заявкам, где есть строки без связи со строкой заявки: такие
+ * строки ни с одной стороны не переносятся, пока их не сопоставят в карточке приёмки.
+ */
+export async function loadUnmatched(
+  ex: Exec,
+  f: LedgerFilter,
+): Promise<{ transferId: string; displayId: number; lines: number }[]> {
+  const siteCond = f.siteIds
+    ? sql`(t.from_site_id = ANY(${uuidArr(f.siteIds)}) OR t.to_site_id = ANY(${uuidArr(f.siteIds)}))`
+    : sql`true`;
+  const list = await rows<{ transfer_id: string; display_id: number | string; lines: number | string }>(
+    ex,
+    sql`SELECT t.id AS transfer_id, t.display_id, count(*) AS lines
+          FROM transfers t
+          JOIN deliveries d ON d.transfer_id = t.id AND NOT d.transfer_duplicate AND d.pending_deletion_at IS NULL
+          JOIN statuses st ON st.id = d.status_id AND st.code = 'confirmed_mol'
+          JOIN delivery_items di ON di.delivery_id = d.id AND di.transfer_item_id IS NULL
+         WHERE COALESCE(d.confirmed_by_mol_at, d.arrived_at) >= ${ts(f.start)}
+           AND COALESCE(d.confirmed_by_mol_at, d.arrived_at) < ${ts(f.end)}
+           AND ${transferHolderFilter(f)} AND ${siteCond}
+         GROUP BY t.id, t.display_id
+         ORDER BY t.display_id`,
+  );
+  return list.map((r) => ({ transferId: r.transfer_id, displayId: Number(r.display_id), lines: Number(r.lines) }));
+}

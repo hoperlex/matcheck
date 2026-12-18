@@ -277,7 +277,7 @@ describe('дефолтная матрица == сегодняшние права
       }
     }
     expect(bad).toEqual([]);
-    expect(PAGE_CATALOG).toHaveLength(29);
-    expect(new Set(PAGE_CATALOG.map((p) => p.id)).size).toBe(29);
+    expect(PAGE_CATALOG).toHaveLength(30);
+    expect(new Set(PAGE_CATALOG.map((p) => p.id)).size).toBe(30);
   });
 });

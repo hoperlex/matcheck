@@ -3123,12 +3123,22 @@ export const transferItems = pgTable(
     unit: varchar('unit', { length: 16 }).notNull().default('шт'),
     qty: numeric('qty', { precision: 18, scale: 4 }).notNull(),
     comment: text('comment'),
+    // Склады (0173): ключ складской позиции, из которой строка выбрана («Переместить
+    // выбранное»). Обе стороны перемещения считаются по нему; NULL — строка введена
+    // вручную или из Excel, тогда ключ строится по самой строке (domain/warehouse/key.ts).
+    sourceKey: text('source_key'),
+    // Признак позиции (давальческий, реализация…) — переносится на сторону получателя.
+    purpose: varchar('purpose', { length: 24 }),
   },
   (t) => [
     uniqueIndex('transfer_items_line_unique').on(t.transferId, t.lineNo),
     check('transfer_items_qty_chk', sql`${t.qty} > 0`),
     check('transfer_items_asset_qty_chk', sql`${t.itemKind} <> 'asset' OR ${t.qty} = 1`),
     check('transfer_items_name_chk', sql`btrim(${t.nameRaw}) <> ''`),
+    check(
+      'transfer_items_purpose_chk',
+      sql`${t.purpose} IS NULL OR ${t.purpose} IN ('own_forces', 'realization', 'tolling_act', 'contractor_materials', 'realization_tolling')`,
+    ),
   ],
 );
 
@@ -3165,6 +3175,85 @@ export const transferEvents = pgTable(
     uniqueIndex('transfer_events_key_unique').on(t.transferId, t.eventKey),
     index('transfer_events_transfer_idx').on(t.transferId, t.id),
     check('transfer_events_source_chk', sql`${t.source} IN ('portal', 'tablet', 'system')`),
+  ],
+);
+
+// ─── Склады: загрузки остатков держателям (0173) ───────────────────────────
+// Загрузка задаёт остаток одного держателя (МОЛ или подрядчика) «на начало дня» as_of и
+// заменяет его целиком; пустая загрузка — явный ноль. На одну дату действует последняя
+// по created_at; отменённая не учитывается. Расчёт — domain/warehouse/ledger.ts.
+export const warehouseUploads = pgTable(
+  'warehouse_uploads',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    molId: uuid('mol_id').references(() => responsiblePersons.id, { onDelete: 'restrict' }),
+    contractorCustomerId: uuid('contractor_customer_id').references(
+      () => customerCounterparties.id,
+      { onDelete: 'restrict' },
+    ),
+    asOf: timestamp('as_of', { withTimezone: true }).notNull(),
+    fileName: text('file_name'),
+    sha256: varchar('sha256', { length: 64 }),
+    // Хеш тела запроса сохранения: повтор с тем же id и телом — та же загрузка.
+    requestHash: varchar('request_hash', { length: 64 }).notNull(),
+    rowsCount: integer('rows_count').notNull().default(0),
+    comment: text('comment'),
+    uploadedByUserId: uuid('uploaded_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+    cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
+    cancelledByUserId: uuid('cancelled_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+  },
+  (t) => [
+    index('warehouse_uploads_mol_idx')
+      .on(t.molId, t.asOf, t.createdAt)
+      .where(sql`${t.molId} is not null`),
+    index('warehouse_uploads_contractor_idx')
+      .on(t.contractorCustomerId, t.asOf, t.createdAt)
+      .where(sql`${t.contractorCustomerId} is not null`),
+    check(
+      'warehouse_uploads_holder_chk',
+      sql`(${t.molId} IS NOT NULL) <> (${t.contractorCustomerId} IS NOT NULL)`,
+    ),
+    check(
+      'warehouse_uploads_cancel_chk',
+      sql`${t.cancelledAt} IS NOT NULL OR ${t.cancelledByUserId} IS NULL`,
+    ),
+  ],
+);
+
+export const warehouseUploadItems = pgTable(
+  'warehouse_upload_items',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    uploadId: uuid('upload_id')
+      .notNull()
+      .references(() => warehouseUploads.id, { onDelete: 'cascade' }),
+    rowNo: integer('row_no').notNull(),
+    siteId: uuid('site_id')
+      .notNull()
+      .references(() => sites.id, { onDelete: 'restrict' }),
+    itemKind: itemKindEnum('item_kind').notNull().default('material'),
+    nameRaw: text('name_raw').notNull(),
+    unit: varchar('unit', { length: 16 }).notNull(),
+    qty: numeric('qty', { precision: 18, scale: 4 }).notNull(),
+    inventoryNumber: text('inventory_number'),
+    serialNumber: text('serial_number'),
+    purpose: varchar('purpose', { length: 24 }),
+  },
+  (t) => [
+    index('warehouse_upload_items_upload_idx').on(t.uploadId),
+    check('warehouse_upload_items_qty_chk', sql`${t.qty} > 0`),
+    check('warehouse_upload_items_name_chk', sql`btrim(${t.nameRaw}) <> ''`),
+    check(
+      'warehouse_upload_items_purpose_chk',
+      sql`${t.purpose} IS NULL OR ${t.purpose} IN ('own_forces', 'realization', 'tolling_act', 'contractor_materials', 'realization_tolling')`,
+    ),
   ],
 );
 

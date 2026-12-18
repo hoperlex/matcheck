@@ -33,6 +33,8 @@ const SupplierContracts = lazy(() => import('../pages/references/SupplierContrac
 const Units = lazy(() => import('../pages/references/Units'));
 const Assets = lazy(() => import('../pages/references/Assets'));
 const MaterialsJournal = lazy(() => import('../pages/materials/MaterialsPage'));
+const WarehousesPage = lazy(() => import('../pages/warehouses/WarehousesPage'));
+const HolderMaterialsPage = lazy(() => import('../pages/warehouses/HolderMaterialsPage'));
 const StatsPage = lazy(() => import('../pages/stats/StatsPage'));
 const AdminUsers = lazy(() => import('../pages/admin/Users'));
 const AdminRoles = lazy(() => import('../pages/admin/roles/RolesPage'));
@@ -267,6 +269,22 @@ export const router = sentryCreateBrowserRouter([
         element: (
           <ProtectedRoute page="materials_journal">
             {suspense(<MaterialsJournal />)}
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: 'warehouses',
+        element: (
+          <ProtectedRoute page="warehouses">
+            {suspense(<WarehousesPage />)}
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: 'warehouses/:holder',
+        element: (
+          <ProtectedRoute page="warehouses">
+            {suspense(<HolderMaterialsPage />)}
           </ProtectedRoute>
         ),
       },

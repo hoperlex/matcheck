@@ -17990,6 +17990,25 @@
                           "string",
                           "null"
                         ]
+                      },
+                      "sourceKey": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "purpose": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "own_forces",
+                          "realization",
+                          "tolling_act",
+                          "contractor_materials",
+                          "realization_tolling"
+                        ]
                       }
                     },
                     "required": [
@@ -18005,7 +18024,9 @@
                       "qty",
                       "comment",
                       "shippedQty",
-                      "receivedQty"
+                      "receivedQty",
+                      "sourceKey",
+                      "purpose"
                     ]
                   }
                 },

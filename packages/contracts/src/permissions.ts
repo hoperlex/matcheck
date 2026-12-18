@@ -77,6 +77,7 @@ export const PAGE_IDS = [
   'documents.mail',
   'documents.extra_only',
   'materials_journal',
+  'warehouses',
   'stats',
   'references.sites',
   'references.customer_counterparties',
@@ -114,6 +115,7 @@ export const PAGE_GROUPS = [
   'operations',
   'documents',
   'materials',
+  'warehouses',
   'stats',
   'references',
   'admin',
@@ -124,6 +126,7 @@ export const PAGE_GROUP_LABELS: Record<PageGroup, string> = {
   operations: 'Операции',
   documents: 'Документы',
   materials: 'История поступлений',
+  warehouses: 'Склады',
   stats: 'Статистика',
   references: 'Справочники',
   admin: 'Администрирование',
@@ -284,6 +287,17 @@ export const PAGE_CATALOG: PageCatalogEntry[] = [
     // API отдаёт журнал ещё и monitor'у, но пункта меню у него нет
     // (navItems.ts) — в дефолте берём пересечение, см. заголовок файла.
     base: { view: ['manager', 'inspector_kpp'] },
+  },
+  {
+    id: 'warehouses',
+    group: 'warehouses',
+    label: 'Склады',
+    actions: ['view'],
+    // Остатки МОЛ и подрядчиков на дату, путь материала (план temp/warehouse). Начало
+    // учёта и загрузки остатков — только admin (authorize в маршрутах), галочкой не
+    // выдаются. Инспектору КПП склады не открываются (решение владельца 17.12.2026);
+    // наблюдателю — галочкой, данные только его объектов.
+    base: { view: ['manager', 'monitor'] },
   },
   {
     id: 'stats',
@@ -608,6 +622,7 @@ export const OBSERVER_PAGES: ReadonlySet<PageId> = new Set<PageId>([
   'documents.list',
   'documents.extra_only',
   'materials_journal',
+  'warehouses',
   'references.sites',
   'references.customer_counterparties',
   'references.suppliers',

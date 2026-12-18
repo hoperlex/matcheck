@@ -1,0 +1,469 @@
+// «Склады»: у кого и что числится на дату (или за период). Вкладки: люди (МОЛ),
+// подрядчики, все позиции. Клик по держателю — его материалы; по позиции — путь.
+
+import { useMemo, useState } from 'react';
+import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Typography } from 'antd';
+import dayjs from 'dayjs';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import type {
+  CustomerCounterparty,
+  Site,
+  WarehouseHolderRow,
+  WarehousePosition,
+} from '@matcheck/contracts';
+import { api } from '../../services/api';
+import {
+  mskToday,
+  qtyRu,
+  ruDay,
+  warehousesApi,
+  warehousesKeys,
+} from '../../services/warehouses';
+import { useAuthStore } from '../../stores/auth';
+import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
+import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
+import { FilterSelect } from '../../shared/ui/FilterSelect';
+import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
+import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelect';
+import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
+import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
+import { MaterialTrailDrawer } from './MaterialTrailDrawer';
+import { HolderTags, PeriodControl, PositionMarks, mskDate, periodPatch, purposeLabel, readPeriod } from './shared';
+
+type Tab = 'mol' | 'contractor' | 'items';
+const PAGE = 100;
+
+export default function WarehousesPage() {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
+  const [params, setParams] = useSearchParams();
+  const update = (patch: SearchParamsPatch) => setParams(patchSearchParams(params, patch), { replace: true });
+  const tab: Tab = params.get('tab') === 'contractor' ? 'contractor' : params.get('tab') === 'items' ? 'items' : 'mol';
+  const period = readPeriod(params);
+  const siteIds = parseCsvIds(params.get('site'));
+  const q = params.get('q') ?? '';
+  const page = Math.max(1, Number(params.get('page') ?? '1') || 1);
+  const [trail, setTrail] = useState<{ holder: string; key: string; name: string } | null>(null);
+  const [startOpen, setStartOpen] = useState(false);
+
+  const settings = useQuery({ queryKey: warehousesKeys.settings, queryFn: warehousesApi.settings });
+  const startDate = settings.data?.startDate ?? null;
+  const sites = useQuery({
+    queryKey: ['sites', { limit: 500 }],
+    queryFn: () => api.get<{ items: Site[]; total: number }>('/sites?limit=500'),
+  });
+  const contractors = useQuery({
+    queryKey: ['customer-counterparties', 'all'],
+    queryFn: () => api.get<{ items: CustomerCounterparty[]; total: number }>('/customer-counterparties?limit=5000'),
+    enabled: tab === 'contractor',
+  });
+
+  // Держателям — только «на дату»: период для списка людей не нужен.
+  const holderDate = period.mode === 'date' ? period.date! : period.to!;
+  const holders = useQuery({
+    queryKey: warehousesKeys.holders({ tab, holderDate, siteIds, q, page }),
+    queryFn: () =>
+      warehousesApi.holders({
+        kind: tab === 'contractor' ? 'contractor' : 'mol',
+        date: holderDate,
+        siteId: siteIds,
+        q: q || undefined,
+        limit: PAGE,
+        offset: (page - 1) * PAGE,
+      }),
+    enabled: tab !== 'items' && !!startDate,
+    placeholderData: keepPreviousData,
+  });
+  const items = useQuery({
+    queryKey: warehousesKeys.items({ period, siteIds, q, page }),
+    queryFn: () =>
+      warehousesApi.items({
+        ...(period.mode === 'date' ? { date: period.date } : { from: period.from, to: period.to }),
+        siteId: siteIds,
+        q: q || undefined,
+        limit: PAGE,
+        offset: (page - 1) * PAGE,
+      }),
+    enabled: tab === 'items' && !!startDate,
+    placeholderData: keepPreviousData,
+  });
+
+  const siteOptions = useMemo(
+    () => (sites.data?.items ?? []).map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` })),
+    [sites.data],
+  );
+  const openHolder = (holder: string) => {
+    const qs = new URLSearchParams();
+    if (period.mode === 'date' && period.date !== mskToday()) qs.set('date', period.date!);
+    if (period.mode === 'period') {
+      qs.set('from', period.from!);
+      qs.set('to', period.to!);
+    }
+    navigate(`/warehouses/${holder}${qs.size ? `?${qs}` : ''}`);
+  };
+  const openTransfer = (id: string) => navigate(`/operations?type=transfer&transfer=${id}`);
+
+  const setStart = async (day: string) => {
+    await warehousesApi.setStart(day);
+    await qc.invalidateQueries({ queryKey: warehousesKeys.all });
+    setStartOpen(false);
+  };
+
+  const holderColumns = [
+    {
+      title: tab === 'contractor' ? 'Подрядчик' : 'Человек (МОЛ)',
+      key: 'name',
+      render: (_: unknown, r: WarehouseHolderRow) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text strong>{r.name}</Typography.Text>
+          {r.flag ? <HolderTags holder={r} /> : null}
+        </Space>
+      ),
+    },
+    {
+      title: 'Объекты',
+      key: 'sites',
+      width: 260,
+      render: (_: unknown, r: WarehouseHolderRow) =>
+        r.sites.length ? (
+          <Space size={4} wrap>
+            {r.sites.map((s) => (
+              <Tag key={s.id} title={s.name}>
+                {s.code} · {s.positions}
+              </Tag>
+            ))}
+          </Space>
+        ) : (
+          '—'
+        ),
+    },
+    { title: 'Позиций', key: 'positions', width: 100, align: 'right' as const, render: (_: unknown, r: WarehouseHolderRow) => r.positions },
+    {
+      title: 'От него в пути',
+      key: 'out',
+      width: 150,
+      render: (_: unknown, r: WarehouseHolderRow) => transfersTags(r.inTransitOut, openTransfer),
+    },
+    {
+      title: 'К нему едет',
+      key: 'in',
+      width: 150,
+      render: (_: unknown, r: WarehouseHolderRow) => transfersTags(r.inTransitIn, openTransfer),
+    },
+    {
+      title: 'Последнее движение',
+      key: 'last',
+      width: 160,
+      render: (_: unknown, r: WarehouseHolderRow) => (r.lastMovementAt ? mskDate(r.lastMovementAt) : '—'),
+    },
+  ];
+
+  const isPeriod = period.mode === 'period';
+  const itemColumns = [
+    {
+      title: 'Кто',
+      key: 'holder',
+      width: 220,
+      render: (_: unknown, r: WarehousePosition) => (
+        <a
+          onClick={(e) => {
+            e.stopPropagation();
+            openHolder(r.holder.holder);
+          }}
+        >
+          {r.holder.name}
+        </a>
+      ),
+    },
+    { title: 'Объект', key: 'site', width: 110, render: (_: unknown, r: WarehousePosition) => <span title={r.site.name}>{r.site.code}</span> },
+    {
+      title: 'Позиция',
+      key: 'name',
+      render: (_: unknown, r: WarehousePosition) => (
+        <div>
+          <a onClick={() => setTrail({ holder: r.holder.holder, key: r.key, name: r.name })}>{r.name}</a>
+          {r.inventoryNumber ? <Typography.Text type="secondary"> · инв. {r.inventoryNumber}</Typography.Text> : null}
+          {r.purpose ? <Tag style={{ marginLeft: 6 }}>{purposeLabel(r.purpose)}</Tag> : null}
+          <PositionMarks p={r} onOpenTransfer={openTransfer} />
+        </div>
+      ),
+    },
+    { title: 'Ед.', key: 'unit', width: 80, render: (_: unknown, r: WarehousePosition) => r.unit },
+    ...(isPeriod
+      ? [
+          { title: 'На начало', key: 'opening', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.opening) },
+          { title: 'Поступило', key: 'received', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.received) },
+          { title: 'Получено', key: 'in', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.transferIn) },
+          { title: 'Передано', key: 'out', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.transferOut) },
+          {
+            title: 'Корр. загрузкой',
+            key: 'corr',
+            width: 110,
+            align: 'right' as const,
+            render: (_: unknown, r: WarehousePosition) => (Number(r.correction) ? qtyRu(r.correction) : '—'),
+          },
+        ]
+      : []),
+    {
+      title: isPeriod ? 'На конец' : 'Числится',
+      key: 'qty',
+      width: 110,
+      align: 'right' as const,
+      render: (_: unknown, r: WarehousePosition) => (
+        <Typography.Text strong type={Number(r.qty) < 0 ? 'danger' : undefined}>
+          {qtyRu(r.qty)}
+        </Typography.Text>
+      ),
+    },
+  ];
+
+  const holdersData = holders.data;
+  const itemsData = items.data;
+  const unmatched = itemsData?.unmatched ?? [];
+
+  return (
+    <StickyPageHeader
+      header={
+        <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
+          <Typography.Title level={3} style={{ margin: 0 }}>
+            Склады
+          </Typography.Title>
+          {startDate ? (
+            <Space>
+              <Typography.Text type="secondary">Учёт ведётся с {ruDay(startDate)}</Typography.Text>
+              {isAdmin ? (
+                <Button size="small" type="link" onClick={() => setStartOpen(true)}>
+                  изменить
+                </Button>
+              ) : null}
+            </Space>
+          ) : null}
+        </Space>
+      }
+    >
+      {settings.isSuccess && !startDate ? (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="Учёт ещё не начат"
+          description={
+            isAdmin
+              ? 'Задайте дату начала учёта: с неё у всех ноль, затем загружаются остатки людям и подрядчикам, а приёмки и перемещения меняют их сами.'
+              : 'Дату начала учёта задаёт администратор.'
+          }
+          action={
+            isAdmin ? (
+              <Button type="primary" onClick={() => setStartOpen(true)}>
+                Начать учёт с даты
+              </Button>
+            ) : null
+          }
+        />
+      ) : null}
+      <Tabs
+        activeKey={tab}
+        onChange={(k) => update({ tab: k === 'mol' ? null : k, page: null })}
+        items={[
+          { key: 'mol', label: 'Люди (МОЛ)' },
+          { key: 'contractor', label: 'Подрядчики' },
+          { key: 'items', label: 'Все позиции' },
+        ]}
+      />
+      <Space wrap style={{ marginBottom: 12 }}>
+        <PeriodControl
+          value={period}
+          allowPeriod={tab === 'items'}
+          minDate={startDate}
+          onChange={(v) => update({ ...periodPatch(v), page: null })}
+        />
+        <FilterSelect
+          mode="multiple"
+          width={240}
+          placeholder="Все объекты"
+          value={siteIds}
+          onChange={(ids) => update({ site: toCsvIds(ids), page: null })}
+          loading={sites.isLoading}
+          options={siteOptions}
+        />
+        <DebouncedSearch
+          placeholder={tab === 'items' ? 'Позиция' : tab === 'contractor' ? 'Подрядчик' : 'ФИО'}
+          value={q}
+          onChange={(v) => update({ q: v || null, page: null })}
+          style={{ width: 260 }}
+        />
+        {tab === 'mol' ? (
+          <div style={{ width: 280 }}>
+            <ResponsiblePersonSelect
+              value={null}
+              onChange={(id) => id && openHolder(`mol:${id}`)}
+              placeholder="Открыть материалы МОЛ…"
+            />
+          </div>
+        ) : tab === 'contractor' ? (
+          <Select
+            showSearch
+            style={{ width: 280 }}
+            placeholder="Открыть материалы подрядчика…"
+            optionFilterProp="label"
+            value={null}
+            loading={contractors.isLoading}
+            onChange={(id: string) => id && openHolder(`contractor:${id}`)}
+            options={(contractors.data?.items ?? []).map((c) => ({ value: c.id, label: c.name }))}
+          />
+        ) : null}
+      </Space>
+      {unmatched.length ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={
+            <span>
+              В приёмках перемещений есть строки, не сопоставленные с заявкой — по ним остатки не перенесены:{' '}
+              {unmatched.map((u) => (
+                <a key={u.transferId} style={{ marginRight: 8 }} onClick={() => openTransfer(u.transferId)}>
+                  П-{u.displayId} ({u.lines})
+                </a>
+              ))}
+            </span>
+          }
+        />
+      ) : null}
+      {tab === 'items' ? (
+        <ResponsiveTable<WarehousePosition>
+          items={itemsData?.items ?? []}
+          loading={items.isLoading}
+          rowKey={(r) => `${r.holder.holder}|${r.site.id}|${r.key}`}
+          columns={itemColumns}
+          emptyText={startDate ? 'Нет позиций' : 'Учёт ещё не начат'}
+          pagination={{
+            current: page,
+            pageSize: PAGE,
+            total: itemsData?.total ?? 0,
+            showSizeChanger: false,
+            showTotal: (t) => `Позиций: ${t}`,
+          }}
+          onChange={(p) => update({ page: p.current && p.current > 1 ? String(p.current) : null })}
+          cardRender={(r) => (
+            <div>
+              <Typography.Text strong>{r.name}</Typography.Text> — {qtyRu(r.qty)} {r.unit}
+              <div>
+                {r.holder.name} · {r.site.code}
+              </div>
+            </div>
+          )}
+        />
+      ) : (
+        <ResponsiveTable<WarehouseHolderRow>
+          items={holdersData?.items ?? []}
+          loading={holders.isLoading}
+          rowKey="holder"
+          columns={holderColumns}
+          onRowClick={(r) => openHolder(r.holder)}
+          emptyText={startDate ? 'Ни у кого ничего не числится' : 'Учёт ещё не начат'}
+          pagination={{
+            current: page,
+            pageSize: PAGE,
+            total: holdersData?.total ?? 0,
+            showSizeChanger: false,
+            showTotal: (t) => `Всего: ${t}`,
+          }}
+          onChange={(p) => update({ page: p.current && p.current > 1 ? String(p.current) : null })}
+          cardRender={(r) => (
+            <div>
+              <Typography.Text strong>{r.name}</Typography.Text>
+              <div>
+                {r.positions} поз. · {r.sites.map((s) => s.code).join(', ') || '—'}
+              </div>
+            </div>
+          )}
+        />
+      )}
+      <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 12 }}>
+        Числится = остаток на начало (ноль или загрузка) + приёмки на человека или подрядчика + получено − передано
+        перемещениями. Вывоз с объекта и расход на работы остаток не уменьшают. Пока груз в пути, он числится на
+        отправителе.
+      </Typography.Text>
+      <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
+      {startOpen ? (
+        <StartDateModal current={startDate} onCancel={() => setStartOpen(false)} onOk={(d) => setStart(d)} />
+      ) : null}
+    </StickyPageHeader>
+  );
+}
+
+function transfersTags(list: { transferId: string; displayId: number }[], open: (id: string) => void) {
+  if (!list.length) return '—';
+  return (
+    <Space size={4} wrap>
+      {list.map((t) => (
+        <Tag
+          key={t.transferId}
+          color="gold"
+          style={{ cursor: 'pointer' }}
+          onClick={(e) => {
+            e.stopPropagation();
+            open(t.transferId);
+          }}
+        >
+          П-{t.displayId}
+        </Tag>
+      ))}
+    </Space>
+  );
+}
+
+function StartDateModal({
+  current,
+  onCancel,
+  onOk,
+}: {
+  current: string | null;
+  onCancel: () => void;
+  onOk: (day: string) => Promise<void>;
+}) {
+  const [day, setDay] = useState(current ?? mskToday());
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal
+      open
+      title={current ? 'Изменить дату начала учёта' : 'Начать учёт'}
+      okText="Сохранить"
+      cancelText="Отмена"
+      confirmLoading={busy}
+      onCancel={onCancel}
+      onOk={async () => {
+        setBusy(true);
+        try {
+          await onOk(day);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <Space direction="vertical" style={{ width: '100%' }}>
+        <Typography.Text>
+          С этой даты у всех ноль; приёмки на МОЛ и подрядчиков, перемещения и загрузки остатков после неё меняют
+          остатки. Данные до неё в остатки не входят.
+        </Typography.Text>
+        <DatePicker
+          allowClear={false}
+          format="DD.MM.YYYY"
+          value={dayjs(day)}
+          disabledDate={(d) => d.isAfter(dayjs(mskToday()), 'day')}
+          onChange={(d) => d && setDay(d.format('YYYY-MM-DD'))}
+        />
+        {current ? (
+          <Alert
+            type="warning"
+            showIcon
+            message="Остатки пересчитаются от новой даты; загрузки раньше неё перестанут учитываться."
+          />
+        ) : null}
+      </Space>
+    </Modal>
+  );
+}

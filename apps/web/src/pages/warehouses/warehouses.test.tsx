@@ -1,0 +1,223 @@
+// @vitest-environment jsdom
+/**
+ * «Склады» (этап Э3):
+ *   - учёт не начат: админ видит «Начать учёт с даты», остальные — кто его начинает;
+ *   - материалы держателя: карточки объектов, группы по объектам, «Переместить
+ *     выбранное» только для позиций одного объекта; форма открывается заполненной
+ *     строками со склада, и заявка уходит с ключом позиции и признаком;
+ *   - форма: «больше доступного» — предупреждение, ручная строка при загруженном
+ *     складе — пометка «нет в материалах отправителя»;
+ *   - меню: «Склады» у админа, менеджера и мониторинга, у инспектора — нет.
+ */
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { UserDto, WarehouseHolderResponse, WarehousePosition } from '@matcheck/contracts';
+import { useAuthStore } from '../../stores/auth';
+
+const MOL = '11111111-1111-4111-8111-111111111111';
+const SA = '22222222-2222-4222-8222-222222222222';
+const SB = '33333333-3333-4333-8333-333333333333';
+const TODAY = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Moscow' });
+
+const holder = { holder: `mol:${MOL}`, kind: 'mol' as const, id: MOL, name: 'Кенгашев Улмас Аллабердиевич', flag: null };
+const pos = (site: { id: string; code: string; name: string }, name: string, patch: Partial<WarehousePosition> = {}): WarehousePosition => ({
+  key: `n:${name.toLowerCase()}|шт|`,
+  holder,
+  site,
+  name,
+  unit: 'шт',
+  itemKind: 'material',
+  inventoryNumber: null,
+  purpose: null,
+  qty: '10',
+  opening: null,
+  received: null,
+  transferIn: null,
+  transferOut: null,
+  correction: null,
+  inTransit: [],
+  shortages: [],
+  reserved: '0',
+  available: '10',
+  ...patch,
+});
+const siteA = { id: SA, code: 'Д56', name: 'ЖК ДОМ 56' };
+const siteB = { id: SB, code: 'ЗИЛ18', name: 'ЖК ЗИЛАРТ' };
+const profile = pos(siteA, 'Профиль Т-образный', {
+  key: 'n:профиль т-образный|погм|tolling_act',
+  unit: 'пог. м',
+  qty: '276',
+  reserved: '40',
+  available: '236',
+  purpose: 'tolling_act',
+  inTransit: [
+    { transferId: '44444444-4444-4444-8444-444444444444', displayId: 15, counterSite: { id: SB, code: 'ПРИМ14', name: 'Прима' }, qty: '40', arrived: false, shippedAt: null },
+  ],
+});
+const holderResponse = (): WarehouseHolderResponse => ({
+  started: true,
+  startDate: '2026-01-01',
+  date: TODAY,
+  from: null,
+  to: null,
+  holder,
+  sites: [
+    { ...siteA, positions: 2 },
+    { ...siteB, positions: 1 },
+  ],
+  items: [profile, pos(siteA, 'Держатель кассет'), pos(siteB, 'Уплотнитель')],
+  total: 3,
+  unmatched: [],
+  anchor: { uploadId: '55555555-5555-4555-8555-555555555555', asOfDate: '2026-01-10' },
+});
+
+const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[] }));
+
+vi.mock('../../services/api', () => ({
+  api: {
+    get: async (path: string) => {
+      if (path.startsWith('/warehouses/settings')) return { startDate: state.started ? '2026-01-01' : null };
+      if (path.startsWith(`/warehouses/holders/${encodeURIComponent(`mol:${MOL}`)}`)) return holderResponse();
+      if (path.startsWith('/warehouses')) return { started: state.started, startDate: null, date: TODAY, items: [], total: 0 };
+      return { items: [], total: 0 };
+    },
+    post: async (path: string, body: unknown) => {
+      state.posts.push({ path, body });
+      return { id: (body as { id: string }).id, displayId: 77, items: [] };
+    },
+    put: async () => ({ startDate: '2026-01-01' }),
+    patch: async () => ({}),
+    delete: async () => ({}),
+  },
+  apiDownload: async () => ({ blob: new Blob(), filename: '' }),
+  apiUploadFile: async () => ({}),
+  saveBlobAsFile: () => undefined,
+  ApiError: class extends Error {},
+}));
+vi.mock('../../shared/hooks/usePermissions', () => ({
+  usePermissions: () => ({ can: () => true, canView: () => true }),
+}));
+vi.mock('../../components/ResponsiblePersonSelect', () => ({
+  ResponsiblePersonSelect: ({ placeholder }: { placeholder?: string }) => <span>{placeholder}</span>,
+}));
+
+const { default: WarehousesPage } = await import('./WarehousesPage');
+const { default: HolderMaterialsPage } = await import('./HolderMaterialsPage');
+const { filterByRole } = await import('../../app/layout/navItems');
+
+const user = (role: UserDto['role']) =>
+  ({ id: '99999999-9999-4999-8999-999999999999', email: 'u@test', role, fullName: 'Тест', siteId: null, siteIds: [] }) as unknown as UserDto;
+
+function renderAt(path: string) {
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/warehouses" element={<WarehousesPage />} />
+          <Route path="/warehouses/:holder" element={<HolderMaterialsPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  state.started = true;
+  state.posts = [];
+  useAuthStore.setState({ user: user('manager') } as never);
+});
+afterEach(() => cleanup());
+
+describe('«Склады»', () => {
+  it('учёт не начат: админ видит «Начать учёт с даты», менеджер — кто начинает', async () => {
+    state.started = false;
+    useAuthStore.setState({ user: user('admin') } as never);
+    renderAt('/warehouses');
+    expect(await screen.findByText('Начать учёт с даты')).toBeTruthy();
+    cleanup();
+    useAuthStore.setState({ user: user('manager') } as never);
+    renderAt('/warehouses');
+    expect(await screen.findByText('Дату начала учёта задаёт администратор.')).toBeTruthy();
+    expect(screen.queryByText('Начать учёт с даты')).toBeNull();
+  });
+
+  it('материалы держателя: карточки объектов, группы, пометки в пути', async () => {
+    renderAt(`/warehouses/mol:${MOL}`);
+    expect(await screen.findByText('Кенгашев Улмас Аллабердиевич')).toBeTruthy();
+    expect(screen.getByText('Остатки загружены на начало 10.01.2026; дальше — приёмки и перемещения.')).toBeTruthy();
+    // Карточки объектов и группы таблицы.
+    expect(screen.getAllByText('Д56').length).toBeGreaterThan(0);
+    expect(await screen.findByText('Профиль Т-образный')).toBeTruthy();
+    expect(screen.getByText('П-15')).toBeTruthy();
+    expect(screen.getByText(/в пути 40/)).toBeTruthy();
+  });
+
+  it('«Переместить выбранное»: только позиции одного объекта; заявка уходит с ключом и признаком', async () => {
+    renderAt(`/warehouses/mol:${MOL}`);
+    await screen.findByText('Профиль Т-образный');
+    const button = screen.getByRole('button', { name: /Переместить выбранное/ });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    const rowOf = (text: string) => screen.getByText(text).closest('tr')!;
+    fireEvent.click(within(rowOf('Профиль Т-образный')).getByRole('checkbox'));
+    fireEvent.click(within(rowOf('Уплотнитель')).getByRole('checkbox'));
+    // Два объекта — нельзя.
+    expect((screen.getByRole('button', { name: /Переместить выбранное/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(rowOf('Уплотнитель')).getByRole('checkbox'));
+    const ready = screen.getByRole('button', { name: /Переместить выбранное \(1\)/ });
+    expect((ready as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(ready);
+
+    // Форма: строка со склада, количество — доступное, «Откуда» зафиксировано.
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('со склада')).toBeTruthy();
+    expect(within(dialog).getByText('МОЛ-отправитель зафиксирован: позиции выбраны с его склада')).toBeTruthy();
+    expect((within(dialog).getByDisplayValue('236') as HTMLInputElement).value).toBe('236');
+    // Больше доступного — предупреждение, не ошибка.
+    fireEvent.change(within(dialog).getByDisplayValue('236'), { target: { value: '300' } });
+    expect(await within(dialog).findByText(/Больше доступного на складе \(236\)/)).toBeTruthy();
+  });
+});
+
+describe('меню', () => {
+  it('«Склады» — у админа, менеджера и мониторинга, у инспектора нет', () => {
+    const has = (role: UserDto['role']) => filterByRole(role).some((n) => n.key === 'warehouses');
+    expect(has('admin')).toBe(true);
+    expect(has('manager')).toBe(true);
+    expect(has('monitor')).toBe(true);
+    expect(has('inspector_kpp')).toBe(false);
+    expect(has('contractor')).toBe(false);
+  });
+});
+
+describe('строка со склада → тело заявки', () => {
+  it('ключ позиции и признак уходят на сервер', async () => {
+    const { TransferFormModal } = await import('../transfers/TransferFormModal');
+    const { draftFromPosition } = await import('../transfers/StockPickerModal');
+    const saved = vi.fn();
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <TransferFormModal
+            editing={null}
+            lockFrom
+            initial={{ fromSiteId: SA, toSiteId: SB, fromMolId: MOL, toMolId: '66666666-6666-4666-8666-666666666666', items: [draftFromPosition(profile)] }}
+            onClose={() => undefined}
+            onSaved={saved}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Отправить на согласование' }));
+    await waitFor(() => expect(state.posts.some((p) => p.path === '/transfers')).toBe(true));
+    const body = state.posts.find((p) => p.path === '/transfers')!.body as { items: Record<string, unknown>[] };
+    expect(body.items[0]).toMatchObject({
+      nameRaw: 'Профиль Т-образный',
+      unit: 'пог. м',
+      qty: '236',
+      sourceKey: 'n:профиль т-образный|погм|tolling_act',
+      purpose: 'tolling_act',
+    });
+  });
+});

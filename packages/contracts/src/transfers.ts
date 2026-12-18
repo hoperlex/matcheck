@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { decimalString } from './decimal-string.js';
-import { ItemKindSchema } from './deliveries.js';
+import { DeliveryPurposeSchema, ItemKindSchema } from './deliveries.js';
 
 // Перемещения между объектами (0172): заявка → согласование → отгрузка → приёмка.
 // Заявка — отдельный документ; отгрузка и приёмка — обычные операции со ссылкой на
@@ -72,6 +72,14 @@ export const TransferItemInputSchema = z.object({
   /** ОС — строка на экземпляр, количество 1. */
   qty: positiveQty,
   comment: optionalText(1000),
+  /**
+   * Ключ складской позиции отправителя, из которой строка выбрана («Переместить
+   * выбранное», склады 0173). Обе стороны перемещения считаются по нему. Не передан —
+   * строка введена вручную или из Excel.
+   */
+  sourceKey: z.string().trim().min(1).max(2000).nullable().optional(),
+  /** Признак позиции (давальческий, реализация…), переносится получателю. */
+  purpose: DeliveryPurposeSchema.nullable().optional(),
 });
 export type TransferItemInput = z.infer<typeof TransferItemInputSchema>;
 
@@ -137,6 +145,9 @@ export const TransferItemSchema = z.object({
   shippedQty: z.string().nullable(),
   /** Принято по основной действующей приёмке; null — приёмки нет или не сверено. */
   receivedQty: z.string().nullable(),
+  /** Строка выбрана со склада отправителя (ключ позиции); null — введена вручную. */
+  sourceKey: z.string().nullable(),
+  purpose: DeliveryPurposeSchema.nullable(),
 });
 export type TransferItem = z.infer<typeof TransferItemSchema>;
 

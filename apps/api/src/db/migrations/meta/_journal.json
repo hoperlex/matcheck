@@ -1205,6 +1205,13 @@
       "when": 1800000000000,
       "tag": "0172_transfers",
       "breakpoints": true
+    },
+    {
+      "idx": 173,
+      "version": "7",
+      "when": 1800100000000,
+      "tag": "0173_warehouse",
+      "breakpoints": true
     }
   ]
 }

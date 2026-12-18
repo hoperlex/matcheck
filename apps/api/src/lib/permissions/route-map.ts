@@ -172,6 +172,18 @@ const UPD_CATEGORIZATION_RETRY_ADMIN_ONLY =
  */
 const UPD_CATEGORIZATION_STATS_ADMIN_ONLY =
   'Сводка автокатегоризации УПД (тестовый запуск) — только admin (authorize в маршруте), выдать галочкой нельзя.';
+/**
+ * Склады: начало учёта и загрузки остатков — только admin (authorize в маршруте), галочкой
+ * «Склады» не открываются (решение владельца 17.12.2026, план temp/warehouse).
+ */
+/**
+ * Просмотр «Складов»: base — manager и monitor; сверх дефолта галочкой — только
+ * наблюдателю (данные его объектов, site-scope-map). Инспектору и подрядчику склады не
+ * открываются и расширением: объектного скоупа для них маршруты не применяют.
+ */
+const WAREHOUSE_VIEW: RouteRule = st('warehouses', 'view', { expandableBy: ['observer'] });
+const WAREHOUSE_ADMIN_ONLY =
+  'Склады: начало учёта и загрузки остатков — только admin (authorize в маршруте), выдать галочкой нельзя.';
 /** Открывается любой из перечисленных галочек. */
 const openedBy = (...openedByCells: { page: PageId; action: PageAction }[]): MatrixOnlyPolicy => ({
   mode: 'cells',
@@ -922,6 +934,29 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   // выше, поэтому и право то же.
   ['GET /api/v1/reports/movements', st('materials_journal', 'view')],
   ['GET /api/v1/reports/stock', st('materials_journal', 'view')],
+
+  // ─────────────────────────── Склады (0173) ───────────────────────────────
+  // Остатки держателей на дату, история и путь материала: admin, manager, monitor
+  // (authorize в маршруте = base страницы); наблюдателю — галочкой, только свои объекты
+  // (site-scope-map). Начало учёта меняет только admin.
+  ['GET /api/v1/warehouses/settings', WAREHOUSE_VIEW],
+  ['PUT /api/v1/warehouses/settings', always(WAREHOUSE_ADMIN_ONLY, { matrixOnly: NO })],
+  ['GET /api/v1/warehouses', WAREHOUSE_VIEW],
+  ['GET /api/v1/warehouses/items', WAREHOUSE_VIEW],
+  ['GET /api/v1/warehouses/holders/:holder', WAREHOUSE_VIEW],
+  ['GET /api/v1/warehouses/holders/:holder/history', WAREHOUSE_VIEW],
+  ['GET /api/v1/warehouses/trail', WAREHOUSE_VIEW],
+  // Загрузки остатков (Э2): история загрузок — admin, manager, monitor (объектного
+  // скоупа у неё нет — наблюдателю и расширением не выдаётся); шаблон, разбор,
+  // сохранение и отмена — только admin.
+  [
+    'GET /api/v1/warehouses/holders/:holder/uploads',
+    { ...st('warehouses', 'view', { expandableBy: [] }), matrixOnly: NO },
+  ],
+  ['GET /api/v1/warehouses/uploads/template.xlsx', always(WAREHOUSE_ADMIN_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/warehouses/holders/:holder/uploads/parse', always(WAREHOUSE_ADMIN_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/warehouses/holders/:holder/uploads', always(WAREHOUSE_ADMIN_ONLY, { matrixOnly: NO })],
+  ['POST /api/v1/warehouses/uploads/:id/cancel', always(WAREHOUSE_ADMIN_ONLY, { matrixOnly: NO })],
   ['GET /api/v1/reports/inspector-stats', st('stats', 'view')],
   // Справочник инспекторов для селекта «Статистики»: отдаёт только id, ФИО и
   // email — то же право, что у самого отчёта.

@@ -3,6 +3,7 @@ import {
   AppstoreOutlined,
   BarChartOutlined,
   ControlOutlined,
+  DatabaseOutlined,
   FileTextOutlined,
   InboxOutlined,
   SafetyOutlined,
@@ -56,6 +57,15 @@ export const navItems: NavItem[] = [
     roles: ['admin', 'manager', 'inspector_kpp'],
     group: 'materials',
     icon: InboxOutlined,
+  },
+  {
+    // Остатки МОЛ и подрядчиков на дату, путь материала (план temp/warehouse).
+    key: 'warehouses',
+    label: 'Склады',
+    path: '/warehouses',
+    roles: ['admin', 'manager', 'monitor'],
+    group: 'warehouses',
+    icon: DatabaseOutlined,
   },
   {
     key: 'stats',

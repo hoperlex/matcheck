@@ -1,7 +1,9 @@
 // «Новое перемещение» и правка заявки. id заявки создаётся при открытии формы —
 // повтор сохранения (двойное нажатие, обрыв связи) не заводит вторую заявку.
-// Позиции — вручную или из Excel по шаблону: строки с ошибками подсвечены, пока
-// они есть, сохранить нельзя. Документы к новой заявке загружаются сразу после
+// Позиции — вручную, из Excel по шаблону или со склада отправителя («Из материалов
+// отправителя», «Переместить выбранное» в «Складах»): строка со склада несёт ключ
+// позиции и признак, и у отправителя убывает ровно она. Строки с ошибками подсвечены,
+// пока они есть, сохранить нельзя. Документы к новой заявке загружаются сразу после
 // её создания; у существующей — в карточке.
 
 import { useMemo, useState } from 'react';
@@ -16,6 +18,7 @@ import {
   Select,
   Space,
   Table,
+  Tag,
   Tooltip,
   Typography,
   Upload,
@@ -26,6 +29,7 @@ import { useQuery } from '@tanstack/react-query';
 import {
   TRANSFER_ATTACHMENT_EXTENSIONS,
   TRANSFER_ATTACHMENT_MAX_BYTES,
+  type DeliveryPurpose,
   type Site,
   type Transfer,
   type TransferItemInput,
@@ -34,6 +38,10 @@ import { api } from '../../services/api';
 import { downloadItemsTemplate, transfersApi } from '../../services/transfers';
 import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelect';
 import { UnitSelect } from '../../shared/ui/UnitSelect';
+import { usePermissions } from '../../shared/hooks/usePermissions';
+import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
+import { warehousesApi, warehousesKeys } from '../../services/warehouses';
+import { StockPickerModal } from './StockPickerModal';
 import { transferErrorText } from './TransferFactModals';
 
 export type DraftItem = {
@@ -49,6 +57,11 @@ export type DraftItem = {
   materialId?: string | null;
   assetId?: string | null;
   importErrors?: string[];
+  /** Ключ позиции склада отправителя, из которой строка выбрана; нет — строка вручную. */
+  sourceKey?: string | null;
+  purpose?: DeliveryPurpose | null;
+  /** Доступно на складе в момент выбора — для предупреждения «больше доступного». */
+  available?: string | null;
 };
 
 export type TransferFormInitial = {
@@ -108,6 +121,8 @@ export function itemsFromCard(card: Transfer): DraftItem[] {
     comment: i.comment,
     materialId: i.materialId,
     assetId: i.assetId,
+    sourceKey: i.sourceKey,
+    purpose: i.purpose,
   }));
 }
 
@@ -144,6 +159,7 @@ function toInput(i: DraftItem): TransferItemInput {
     comment: i.comment?.trim() || null,
     materialId: i.materialId ?? null,
     assetId: i.assetId ?? null,
+    ...(i.sourceKey ? { sourceKey: i.sourceKey, purpose: i.purpose ?? null } : {}),
   };
 }
 
@@ -152,11 +168,14 @@ const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 export function TransferFormModal({
   editing,
   initial,
+  lockFrom = false,
   onClose,
   onSaved,
 }: {
   editing: Transfer | null;
   initial?: TransferFormInitial;
+  /** «Откуда» зафиксировано: форма открыта со склада держателя. */
+  lockFrom?: boolean;
   onClose: () => void;
   onSaved: (card: Transfer) => void;
 }) {
@@ -173,6 +192,17 @@ export function TransferFormModal({
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const perms = usePermissions();
+  const stockAllowed = perms.canView('warehouses');
+  // Склад отправителя на сегодня: есть ли что выбирать и что помечать «не со склада».
+  const senderStock = useQuery({
+    queryKey: warehousesKeys.holder(`mol:${fromMolId}`, { site: fromSiteId, form: true }),
+    queryFn: () => warehousesApi.holder(`mol:${fromMolId}`, { siteId: [fromSiteId!], limit: 500 }),
+    enabled: stockAllowed && !!fromMolId && !!fromSiteId,
+    staleTime: 30_000,
+  });
+  const stockReady = !!senderStock.data?.started && (senderStock.data?.items.length ?? 0) > 0;
 
   const sites = useQuery({
     queryKey: ['sites', { activeOnly: true, limit: 200 }],
@@ -317,8 +347,13 @@ export function TransferFormModal({
             options={siteOptions}
             optionFilterProp="label"
             loading={sites.isLoading}
+            disabled={lockFrom}
           />
-          <ResponsiblePersonSelect value={fromMolId} onChange={setFromMolId} placeholder="МОЛ-отправитель" />
+          {lockFrom ? (
+            <Typography.Text type="secondary">МОЛ-отправитель зафиксирован: позиции выбраны с его склада</Typography.Text>
+          ) : (
+            <ResponsiblePersonSelect value={fromMolId} onChange={setFromMolId} placeholder="МОЛ-отправитель" />
+          )}
         </Col>
         <Col span={12}>
           <Typography.Text strong>Куда</Typography.Text>
@@ -349,6 +384,13 @@ export function TransferFormModal({
         <Button size="small" icon={<PlusOutlined />} onClick={() => setItems((p) => [...p, blankItem()])}>
           Строка
         </Button>
+        {stockAllowed ? (
+          <Tooltip title={!fromMolId || !fromSiteId ? 'Сначала выберите объект и МОЛ-отправителя' : null}>
+            <Button size="small" icon={<PlusOutlined />} disabled={!fromMolId || !fromSiteId} onClick={() => setPickerOpen(true)}>
+              Из материалов отправителя
+            </Button>
+          </Tooltip>
+        ) : null}
         <Upload accept=".xlsx" showUploadList={false} beforeUpload={(f) => importExcel(f)} disabled={importing}>
           <Button size="small" icon={<UploadOutlined />} loading={importing}>
             Загрузить из Excel
@@ -372,10 +414,28 @@ export function TransferFormModal({
             key: 'name',
             render: (_, i, idx) => (
               <div>
-                <Input value={i.nameRaw} onChange={(e) => patch(i.key, { nameRaw: e.target.value })} maxLength={500} />
+                {i.sourceKey ? (
+                  <div>
+                    <Typography.Text>{i.nameRaw}</Typography.Text>{' '}
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                      со склада
+                    </Tag>
+                    {i.purpose ? <Tag style={{ marginLeft: 4 }}>{DELIVERY_PURPOSE_LABELS[i.purpose]}</Tag> : null}
+                  </div>
+                ) : (
+                  <Input value={i.nameRaw} onChange={(e) => patch(i.key, { nameRaw: e.target.value })} maxLength={500} />
+                )}
                 {rowErrors[idx]?.length ? (
                   <Typography.Text type="danger" style={{ fontSize: 12 }}>
                     {rowErrors[idx]!.join('; ')}
+                  </Typography.Text>
+                ) : i.sourceKey && i.available != null && Number(i.qty) > Number(i.available) ? (
+                  <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                    Больше доступного на складе ({i.available}) — сохранить можно, но остаток уйдёт в минус
+                  </Typography.Text>
+                ) : !i.sourceKey && stockReady && !isBlankDraft(i) ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    Нет в материалах отправителя — остаток по этой строке не уменьшится
                   </Typography.Text>
                 ) : null}
               </div>
@@ -385,9 +445,12 @@ export function TransferFormModal({
             title: 'Ед.',
             key: 'unit',
             width: 110,
-            render: (_, i) => (
-              <UnitSelect value={i.unit} onChange={(v) => patch(i.key, { unit: v })} style={{ width: '100%' }} />
-            ),
+            render: (_, i) =>
+              i.sourceKey ? (
+                <Typography.Text>{i.unit}</Typography.Text>
+              ) : (
+                <UnitSelect value={i.unit} onChange={(v) => patch(i.key, { unit: v })} style={{ width: '100%' }} />
+              ),
           },
           {
             title: 'Кол-во',
@@ -487,6 +550,18 @@ export function TransferFormModal({
             </div>
           ))}
         </div>
+      ) : null}
+      {pickerOpen && fromMolId && fromSiteId ? (
+        <StockPickerModal
+          holder={`mol:${fromMolId}`}
+          siteId={fromSiteId}
+          taken={new Set(items.map((i) => i.sourceKey).filter((k): k is string => !!k))}
+          onClose={() => setPickerOpen(false)}
+          onPick={(picked) => {
+            setItems((prev) => [...prev.filter((i) => !isBlankDraft(i)), ...picked]);
+            setPickerOpen(false);
+          }}
+        />
       ) : null}
     </Modal>
   );
