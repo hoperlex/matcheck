@@ -236,6 +236,11 @@ async function assertSourcesAvailableForShipment(
     .from(sourceDocuments)
     .where(inArray(sourceDocuments.id, sourceDocumentIds))
     .for('update');
+  // Удалённый документ — 404, как в assertSourcesAvailableForDelivery: иначе
+  // внешний ключ при вставке связи даёт 500 и вечный повтор на планшете.
+  const foundIds = new Set(rows.map((r: { id: string }) => r.id));
+  const missingIds = [...new Set(sourceDocumentIds)].filter((id) => !foundIds.has(id));
+  if (missingIds.length > 0) throw new TechnicalSourceDocumentError(missingIds);
   if (rows.some((r: { isTechnical: boolean }) => r.isTechnical)) {
     throw new TechnicalSourceDocumentError();
   }
@@ -247,9 +252,12 @@ async function assertSourcesAvailableForShipment(
   }
 }
 
-/** Попытка привязать служебную запись пакета — отвечаем 404, её «нет». */
+/**
+ * Документа для клиента «нет» — 404 source_document_not_found: служебная
+ * запись пакета или удалённый документ (missingIds — для журнала).
+ */
 class TechnicalSourceDocumentError extends Error {
-  constructor() {
+  constructor(readonly missingIds: string[] = []) {
     super('technical_source_document');
   }
 }
@@ -1499,6 +1507,12 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
           });
         }
         if (err instanceof TechnicalSourceDocumentError) {
+          if (err.missingIds.length > 0) {
+            req.log.warn(
+              { shipmentId: input.id ?? null, missingSourceDocumentIds: err.missingIds },
+              'shipment upsert: source documents not found (deleted)',
+            );
+          }
           return reply.code(404).send({
             error: 'source_document_not_found',
             message: 'УПД не найдена',
@@ -2430,6 +2444,12 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
           });
         }
         if (err instanceof TechnicalSourceDocumentError) {
+          if (err.missingIds.length > 0) {
+            req.log.warn(
+              { shipmentId: s.id, missingSourceDocumentIds: err.missingIds },
+              'shipment link-source: source document not found (deleted)',
+            );
+          }
           return reply.code(404).send({
             error: 'source_document_not_found',
             message: 'УПД не найдена',
