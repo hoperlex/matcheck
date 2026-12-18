@@ -7,6 +7,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { UserRoleSchema } from '@matcheck/contracts';
 import type * as ApiModule from '../../services/api';
 
 const apiGet = vi.fn(async () => ({
@@ -82,6 +83,13 @@ describe('UserScopeFields', () => {
 
   it('роль «Пользователь» есть в списке ролей', () => {
     expect(USER_ROLES).toContain('member');
+  });
+
+  it('список ролей — ровно роли контракта: новая роль не потеряется в выборе', () => {
+    // Этим списком пользуются окно «Редактирование», одобрение заявки и таблица
+    // «Пользователи». Таблица раньше держала свою копию, и «Пользователь» в неё
+    // не попал.
+    expect([...USER_ROLES].sort()).toEqual([...UserRoleSchema.options].sort());
   });
 
   it('у Пользователя-МОЛ «Это подрядчик» сбрасывает запись МОЛ', () => {

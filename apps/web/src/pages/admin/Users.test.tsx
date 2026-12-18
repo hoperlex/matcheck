@@ -50,6 +50,7 @@ const ssoManager = {
 const users = vi.hoisted(() => ({ list: [] as unknown[] }));
 const apiPost = vi.fn(async (..._args: unknown[]) => ({}) as unknown);
 const apiDelete = vi.fn(async (..._args: unknown[]) => ({ ok: true }));
+const apiPatch = vi.fn(async (..._args: unknown[]) => ({}) as unknown);
 
 vi.mock('../../services/api', () => ({
   ApiError: class extends Error {},
@@ -59,7 +60,7 @@ vi.mock('../../services/api', () => ({
       if (url.startsWith('/admin/password-resets')) return { items: [] };
       return { items: [], total: 0 };
     },
-    patch: async () => ({}),
+    patch: (...args: unknown[]) => apiPatch(...args),
     post: (...args: unknown[]) => apiPost(...args),
     delete: (...args: unknown[]) => apiDelete(...args),
   },
@@ -91,8 +92,24 @@ beforeEach(() => {
   users.list = [user];
   apiPost.mockClear();
   apiDelete.mockClear();
+  apiPatch.mockClear();
 });
 afterEach(() => cleanup());
+
+describe('AdminUsersPage: роль в таблице', () => {
+  it('в выборе роли есть «Пользователь», выбор шлёт PATCH с role=member', async () => {
+    can.mockReturnValue(true);
+    await renderPage();
+    // Селект роли строки — тот, что показывает текущую роль учётки.
+    const current = screen.getByTitle('Инспектор КПП');
+    const box = within(current.closest('.ant-select') as HTMLElement).getByRole('combobox');
+    fireEvent.mouseDown(box);
+    fireEvent.click(await screen.findByTitle('Пользователь'));
+    await waitFor(() =>
+      expect(apiPatch).toHaveBeenCalledWith(`/admin/users/${user.id}`, { role: 'member' }),
+    );
+  });
+});
 
 describe('AdminUsersPage: правка по матрице', () => {
   it('право есть — контролы активны, кнопки действий на месте', async () => {

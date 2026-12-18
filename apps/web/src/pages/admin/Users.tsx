@@ -40,23 +40,12 @@ import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { roleLabel } from '../../shared/constants/roleLabels';
 import { UserEditModal } from './UserEditModal';
+import { USER_ROLES } from './UserScopeFields';
 import { ObserverSitesSelect } from './ObserverSitesSelect';
 import { PasswordResetLinkModal } from './PasswordResetLinkModal';
 import { formatDateRu, formatDateTimeRu } from '../../shared/utils/formatRu';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { useUrlParam } from '../../shared/hooks/useUrlParam';
-
-// Список ролей выбора. Дубль UserRoleSchema: компилятор его не сверяет, а
-// typecheck веба сейчас не проверяет файлы вовсе (корневой tsconfig с
-// files: []), поэтому полноту стережёт roleLabels.test.ts.
-const roles: UserRole[] = [
-  'admin',
-  'manager',
-  'inspector_kpp',
-  'contractor',
-  'monitor',
-  'observer',
-];
 
 // ИНН считаем валидным, если после удаления нецифр остаётся непустая
 // не-нулевая строка. Подрядчик без валидного ИНН → скоуп по ИНН вернёт пусто,
@@ -408,7 +397,9 @@ export default function AdminUsersPage() {
                 style={{ width: '100%' }}
                 disabled={!canEditUsers}
                 onChange={(v) => patch.mutate({ id: row.id, body: { role: v } })}
-                options={roles.map((rl) => ({ value: rl, label: roleLabel(rl) }))}
+                // Тот же список, что в окне «Редактирование» и в одобрении заявки:
+                // свой список здесь однажды уже отстал — без «Пользователя».
+                options={USER_ROLES.map((rl) => ({ value: rl, label: roleLabel(rl) }))}
               />
             ),
             tools: { text: (row) => roleLabel(row.role) },
