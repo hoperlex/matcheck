@@ -15,11 +15,13 @@ import {
   WarehouseHoldersQuerySchema,
   WarehouseHoldersResponseSchema,
   WarehouseItemsQuerySchema,
+  WarehouseMeTrailQuerySchema,
   WarehousePositionsResponseSchema,
   WarehouseSettingsSchema,
   WarehouseSettingsUpdateSchema,
   WarehouseTrailQuerySchema,
   WarehouseTrailResponseSchema,
+  WarehouseTransferOptionsSchema,
   WarehouseUploadCreateSchema,
   WarehouseUploadParseQuerySchema,
   WarehouseUploadParseResponseSchema,
@@ -27,10 +29,11 @@ import {
   WarehouseUploadsResponseSchema,
 } from '@matcheck/contracts';
 import { asZod } from '../lib/fastify.js';
+import type { AuthUser } from '../plugins/auth.js';
 import { parseUuidCsv } from '../lib/uuid-csv.js';
 import { siteScopeOf } from '../lib/site-scope.js';
 import { expandCustomerCounterpartyToOpIds } from '../lib/contractor-scope.js';
-import { getSetting, setSetting } from '../domain/settings/app-settings.js';
+import { setSetting } from '../domain/settings/app-settings.js';
 import {
   holderRef,
   mskDayEnd,
@@ -57,6 +60,11 @@ import {
   saveUpload,
   uploadTemplate,
 } from '../domain/warehouse/upload.js';
+import {
+  WAREHOUSE_START_KEY,
+  loadTransferOptions,
+  readWarehouseStart,
+} from '../domain/warehouse/member-options.js';
 
 type MultipartFile = { filename: string; toBuffer: () => Promise<Buffer> };
 type MultipartRequest = {
@@ -84,23 +92,23 @@ function sendError(reply: FastifyReply, err: unknown) {
   throw err;
 }
 
-export const WAREHOUSE_START_KEY = 'warehouse.start_at';
+export { WAREHOUSE_START_KEY };
 const VIEW_ROLES = ['admin', 'manager', 'monitor'] as const;
-const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const HolderParams = z.object({ holder: z.string() });
 const IdParams = z.object({ id: z.string().uuid() });
 const errors = { 400: ErrorResponseSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema };
 
 type StartInfo = { started: boolean; startDate: string | null; start: Date | null };
+/** Кто смотрит: для скоупа наблюдателя по объектам. */
+type Viewer = Parameters<typeof siteScopeOf>[0];
 
 export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
   const app = asZod(rawApp);
 
   async function startInfo(): Promise<StartInfo> {
-    const raw = await getSetting<unknown>(WAREHOUSE_START_KEY, null, app.db);
-    const day = typeof raw === 'string' && DAY_RE.test(raw) ? raw : null;
-    return { started: day !== null, startDate: day, start: day ? mskDayStart(day) : null };
+    const { startDate, start } = await readWarehouseStart(app.db);
+    return { started: startDate !== null, startDate, start };
   }
 
   /** Объекты: скоуп наблюдателя ∩ фильтр запроса. null — без ограничения. */
@@ -256,48 +264,60 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       if (!h || !(await holderExists(h))) {
         return reply.code(404).send({ error: 'not_found', message: 'Держатель не найден' });
       }
-      const b = bounds(req.query);
-      if ('error' in b) return bad(reply, b.error);
-      const st = await startInfo();
-      const holder = (await loadHolderNames(app.db, [holderRef(h)])).get(holderRef(h))!;
-      const base = {
-        started: st.started,
-        startDate: st.startDate,
-        date: b.mode === 'date' ? b.date : null,
-        from: b.mode === 'period' ? b.from : null,
-        to: b.mode === 'period' ? b.to : null,
-        holder,
-        sites: [],
-        items: [],
-        total: 0,
-        unmatched: [],
-        anchor: null,
-      };
-      if (!st.start) return base;
-      const f: LedgerFilter = {
-        start: st.start,
-        end: b.end,
-        siteIds: sitesFor(req.user, req.query.siteId),
-        ...(await holderFilter(h)),
-      };
-      const [pos, unmatched, anchor] = await Promise.all([
-        loadPositions(app.db, {
-          ...f,
-          from: b.mode === 'period' ? b.fromAt : undefined,
-          current: b.current,
-          q: req.query.q,
-          purpose: req.query.purpose,
-          assetsOnly: req.query.assetsOnly,
-          includeZero: req.query.includeZero,
-          limit: req.query.limit,
-          offset: req.query.offset,
-        }),
-        loadUnmatched(app.db, f),
-        loadAnchor(h, st.start, b.end),
-      ]);
-      return { ...base, sites: pos.sites, items: pos.items, total: pos.total, unmatched, anchor };
+      return sendHolder(reply, h, req.query, req.user);
     },
   );
+
+  /** Материалы держателя — общее для «Складов» и «Моих материалов». */
+  async function sendHolder(
+    reply: FastifyReply,
+    h: HolderRef,
+    query: z.infer<typeof WarehouseHolderQuerySchema>,
+    user: Viewer,
+  ) {
+    // Тело перенесено из обработчика без изменений: req — запрос и кто смотрит.
+    const req = { query, user };
+    const b = bounds(req.query);
+    if ('error' in b) return bad(reply, b.error);
+    const st = await startInfo();
+    const holder = (await loadHolderNames(app.db, [holderRef(h)])).get(holderRef(h))!;
+    const base = {
+      started: st.started,
+      startDate: st.startDate,
+      date: b.mode === 'date' ? b.date : null,
+      from: b.mode === 'period' ? b.from : null,
+      to: b.mode === 'period' ? b.to : null,
+      holder,
+      sites: [],
+      items: [],
+      total: 0,
+      unmatched: [],
+      anchor: null,
+    };
+    if (!st.start) return base;
+    const f: LedgerFilter = {
+      start: st.start,
+      end: b.end,
+      siteIds: sitesFor(req.user, req.query.siteId),
+      ...(await holderFilter(h)),
+    };
+    const [pos, unmatched, anchor] = await Promise.all([
+      loadPositions(app.db, {
+        ...f,
+        from: b.mode === 'period' ? b.fromAt : undefined,
+        current: b.current,
+        q: req.query.q,
+        purpose: req.query.purpose,
+        assetsOnly: req.query.assetsOnly,
+        includeZero: req.query.includeZero,
+        limit: req.query.limit,
+        offset: req.query.offset,
+      }),
+      loadUnmatched(app.db, f),
+      loadAnchor(h, st.start, b.end),
+    ]);
+    return { ...base, sites: pos.sites, items: pos.items, total: pos.total, unmatched, anchor };
+  }
 
   /** Действующая загрузка держателя на момент end. */
   async function loadAnchor(h: HolderRef, start: Date, end: Date) {
@@ -328,24 +348,36 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       if (!h || !(await holderExists(h))) {
         return reply.code(404).send({ error: 'not_found', message: 'Держатель не найден' });
       }
-      const { from, to } = req.query;
-      if (from && to && from > to) return bad(reply, 'Начало периода позже конца');
-      const st = await startInfo();
-      const holder = (await loadHolderNames(app.db, [holderRef(h)])).get(holderRef(h))!;
-      if (!st.start) return { started: false, startDate: null, holder, items: [], total: 0 };
-      const { items, total } = await loadHistory(app.db, {
-        start: st.start,
-        end: mskDayEnd(to ?? mskToday()),
-        siteIds: sitesFor(req.user, req.query.siteId),
-        ...(await holderFilter(h)),
-        from: from ? mskDayStart(from) : undefined,
-        q: req.query.q,
-        limit: req.query.limit,
-        offset: req.query.offset,
-      });
-      return { started: true, startDate: st.startDate, holder, items, total };
+      return sendHistory(reply, h, req.query, req.user);
     },
   );
+
+  /** История держателя — общее для «Складов» и «Моих материалов». */
+  async function sendHistory(
+    reply: FastifyReply,
+    h: HolderRef,
+    query: z.infer<typeof WarehouseHistoryQuerySchema>,
+    user: Viewer,
+  ) {
+    // Тело перенесено из обработчика без изменений: req — запрос и кто смотрит.
+    const req = { query, user };
+    const { from, to } = req.query;
+    if (from && to && from > to) return bad(reply, 'Начало периода позже конца');
+    const st = await startInfo();
+    const holder = (await loadHolderNames(app.db, [holderRef(h)])).get(holderRef(h))!;
+    if (!st.start) return { started: false, startDate: null, holder, items: [], total: 0 };
+    const { items, total } = await loadHistory(app.db, {
+      start: st.start,
+      end: mskDayEnd(to ?? mskToday()),
+      siteIds: sitesFor(req.user, req.query.siteId),
+      ...(await holderFilter(h)),
+      from: from ? mskDayStart(from) : undefined,
+      q: req.query.q,
+      limit: req.query.limit,
+      offset: req.query.offset,
+    });
+    return { started: true, startDate: st.startDate, holder, items, total };
+  }
 
   // ─── Путь материала ───────────────────────────────────────────────────────
   app.get(
@@ -362,26 +394,150 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       if (!h || !(await holderExists(h))) {
         return reply.code(404).send({ error: 'not_found', message: 'Держатель не найден' });
       }
-      const st = await startInfo();
-      const empty = {
-        started: st.started,
-        startDate: st.startDate,
-        key: req.query.key,
-        name: '',
-        unit: '',
-        purpose: null,
-        now: [],
-        entries: [],
+      return loadTrailOf(h, req.query.key, req.user);
+    },
+  );
+
+  /** Путь материала от держателя — общее для «Складов» и «Моих материалов». */
+  async function loadTrailOf(h: HolderRef, key: string, user: Viewer) {
+    // Тело перенесено из обработчика без изменений: req — запрос и кто смотрит.
+    const req = { query: { key }, user };
+    const st = await startInfo();
+    const empty = {
+      started: st.started,
+      startDate: st.startDate,
+      key: req.query.key,
+      name: '',
+      unit: '',
+      purpose: null,
+      now: [],
+      entries: [],
+    };
+    if (!st.start) return empty;
+    const trail = await loadTrail(app.db, {
+      start: st.start,
+      end: mskDayEnd(mskToday()),
+      siteIds: sitesFor(req.user, undefined),
+      origin: holderRef(h),
+      key: req.query.key,
+    });
+    return { ...empty, ...trail };
+  }
+
+  // ─── «Мои материалы» (этап Э4b) ───────────────────────────────────────────
+  // Держатель — из привязки учётки, а не из адреса: Пользователь не может подставить
+  // чужого. Менеджеру с привязанной записью МОЛ — те же маршруты.
+
+  const ME_ROLES = ['member', 'manager'] as const;
+
+  /** Держатель учётки: запись МОЛ, иначе подрядчик (только у роли member). */
+  function meHolder(user: AuthUser | undefined): HolderRef | null {
+    if (!user) return null;
+    if (user.responsiblePersonId) return { kind: 'mol', id: user.responsiblePersonId };
+    if (user.role === 'member' && user.contractorCustomerId) {
+      return { kind: 'contractor', id: user.contractorCustomerId };
+    }
+    return null;
+  }
+
+  const notBound = (reply: FastifyReply) =>
+    reply.code(404).send({
+      error: 'not_bound',
+      message: 'Учётка не привязана к МОЛ или подрядчику — обратитесь к администратору',
+    });
+
+  /**
+   * Пользователю — без ссылок на операции: приёмки и отгрузки ему не открыты, номер
+   * остаётся подписью, id — null.
+   */
+  function hideOps<T extends { deliveryId: string | null; shipmentId: string | null }>(
+    items: T[],
+    user: AuthUser | undefined,
+  ): T[] {
+    if (user?.role !== 'member') return items;
+    return items.map((e) => ({ ...e, deliveryId: null, shipmentId: null }));
+  }
+
+  app.get(
+    '/api/v1/warehouses/me',
+    {
+      preHandler: [app.authenticate, app.authorize(...ME_ROLES)],
+      schema: {
+        querystring: WarehouseHolderQuerySchema,
+        response: { 200: WarehouseHolderResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const h = meHolder(req.user);
+      if (!h) return notBound(reply);
+      return sendHolder(reply, h, req.query, req.user);
+    },
+  );
+
+  app.get(
+    '/api/v1/warehouses/me/history',
+    {
+      preHandler: [app.authenticate, app.authorize(...ME_ROLES)],
+      schema: {
+        querystring: WarehouseHistoryQuerySchema,
+        response: { 200: WarehouseHistoryResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const h = meHolder(req.user);
+      if (!h) return notBound(reply);
+      const out = await sendHistory(reply, h, req.query, req.user);
+      if (!('items' in out)) return out;
+      return { ...out, items: hideOps(out.items, req.user) };
+    },
+  );
+
+  app.get(
+    '/api/v1/warehouses/me/trail',
+    {
+      preHandler: [app.authenticate, app.authorize(...ME_ROLES)],
+      schema: {
+        querystring: WarehouseMeTrailQuerySchema,
+        response: { 200: WarehouseTrailResponseSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const h = meHolder(req.user);
+      if (!h) return notBound(reply);
+      const trail = await loadTrailOf(h, req.query.key, req.user);
+      if (req.user?.role !== 'member') return trail;
+      // Пользователь видит путь только своих позиций: куда и кому ушло — да (вторая
+      // сторона перемещения), но не что потом стало у получателя и сколько у него числится.
+      const own = holderRef(h);
+      return {
+        ...trail,
+        now: trail.now.filter((n) => n.holder.holder === own),
+        entries: hideOps(
+          trail.entries.filter((e) => e.holder.holder === own),
+          req.user,
+        ),
       };
-      if (!st.start) return empty;
-      const trail = await loadTrail(app.db, {
-        start: st.start,
-        end: mskDayEnd(mskToday()),
-        siteIds: sitesFor(req.user, undefined),
-        origin: holderRef(h),
-        key: req.query.key,
-      });
-      return { ...empty, ...trail };
+    },
+  );
+
+  app.get(
+    '/api/v1/warehouses/me/transfer-options',
+    {
+      preHandler: [app.authenticate, app.authorize(...ME_ROLES)],
+      schema: { response: { 200: WarehouseTransferOptionsSchema, 404: ErrorResponseSchema } },
+    },
+    async (req, reply) => {
+      const h = meHolder(req.user);
+      if (!h) return notBound(reply);
+      const holder = (await loadHolderNames(app.db, [holderRef(h)])).get(holderRef(h))!;
+      const st = await startInfo();
+      const opts = await loadTransferOptions(
+        app.db,
+        h,
+        st.start,
+        (await holderFilter(h)).holderOpIds,
+      );
+      return { holder, ...opts };
     },
   );
 

@@ -29,6 +29,7 @@ import {
   TransferUpdateSchema,
 } from '@matcheck/contracts';
 import { assertPermission } from '../lib/permissions/assert.js';
+import type { AuthUser } from '../plugins/auth.js';
 import { publishEvent } from './events.js';
 import {
   TransferError,
@@ -58,6 +59,7 @@ import {
   removeAttachment,
 } from '../domain/transfers/attachments.js';
 import { itemsTemplate, parseItemsXlsx } from '../domain/transfers/items-import.js';
+import { assertMemberTransferBody } from '../domain/transfers/member.js';
 
 type MultipartFile = { filename: string; toBuffer: () => Promise<Buffer> };
 type MultipartRequest = {
@@ -221,8 +223,9 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [
         app.authenticate,
         // Наблюдателю — только если администратор включит ему «Перемещения» в матрице
-        // (тогда плагин прав снимает этот список); скоуп — его объекты.
-        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor'),
+        // (тогда плагин прав снимает этот список); скоуп — его объекты. Пользователю
+        // (member) — только заявки его держателя (скоуп в domain/transfers/service.ts).
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor', 'member'),
       ],
       schema: { querystring: TransferListQuerySchema, response: { 200: TransferListResponseSchema } },
     },
@@ -238,8 +241,9 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [
         app.authenticate,
         // Наблюдателю — только если администратор включит ему «Перемещения» в матрице
-        // (тогда плагин прав снимает этот список); скоуп — его объекты.
-        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor'),
+        // (тогда плагин прав снимает этот список); скоуп — его объекты. Пользователю
+        // (member) — только заявки его держателя (скоуп в domain/transfers/service.ts).
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor', 'member'),
       ],
       schema: { params: IdParams, response: { 200: TransferSchema, 404: ErrorResponseSchema } },
     },
@@ -252,13 +256,15 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.post(
     '/api/v1/transfers',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')],
       schema: { body: TransferCreateSchema, response: { 200: TransferSchema, ...errorResponses } },
     },
     async (req, reply) => {
       await assertPermission(req, 'operations.transfers', 'create');
       const actor = actorOf(req);
       try {
+        // Пользователь — только свои материалы: держатель, «откуда» и «куда» сверяет сервер.
+        await assertMemberTransferBody(app, req.body, req.user!);
         const result = await createTransfer(app.db, req.body, actor);
         await notify(result);
         return cardOrNotFound(reply, result.id, actor);
@@ -271,7 +277,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.patch(
     '/api/v1/transfers/:id',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')],
       schema: {
         params: IdParams,
         body: TransferUpdateSchema,
@@ -282,6 +288,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       await assertPermission(req, 'operations.transfers', 'edit');
       const actor = actorOf(req);
       try {
+        await assertMemberTransferBody(app, req.body, req.user!);
         const result = await updateTransfer(app.db, req.params.id, req.body, actor);
         await notify(result);
         return cardOrNotFound(reply, result.id, actor);
@@ -296,11 +303,12 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
     body: T,
     action: 'review' | 'delete',
     run: (id: string, input: z.infer<T>, actor: TransferActor) => Promise<CommandResult>,
+    roles: AuthUser['role'][] = ['admin', 'manager'],
   ) =>
     r.post(
       path,
       {
-        preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+        preHandler: [app.authenticate, app.authorize(...roles)],
         schema: { params: IdParams, body, response: { 200: TransferSchema, ...errorResponses } },
       },
       async (req, reply) => {
@@ -323,8 +331,13 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   decision('/api/v1/transfers/:id/reject', TransferRejectSchema, 'review', (id, input, actor) =>
     rejectTransfer(app.db, id, input, actor),
   );
-  decision('/api/v1/transfers/:id/cancel', TransferCancelSchema, 'delete', (id, input, actor) =>
-    cancelTransfer(app.db, id, input, actor),
+  // Отмена — и Пользователю: своя заявка, пока не согласована (service.ts).
+  decision(
+    '/api/v1/transfers/:id/cancel',
+    TransferCancelSchema,
+    'delete',
+    (id, input, actor) => cancelTransfer(app.db, id, input, actor),
+    ['admin', 'manager', 'member'],
   );
 
   // ─── Факты с портала (1a-II) ─────────────────────────────────────────────
@@ -395,7 +408,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.post(
     '/api/v1/transfers/:id/attachments',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')],
       schema: { params: IdParams, response: { 200: TransferSchema, ...errorResponses } },
     },
     async (req, reply) => {
@@ -420,7 +433,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.delete(
     '/api/v1/transfers/:id/attachments/:attachmentId',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')],
       schema: {
         params: z.object({ id: z.string().uuid(), attachmentId: z.string().uuid() }),
         response: { 200: TransferSchema, ...errorResponses },
@@ -442,7 +455,10 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.get(
     '/api/v1/transfers/:id/attachments/:attachmentId/file',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'inspector_kpp', 'monitor')],
+      preHandler: [
+        app.authenticate,
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor', 'member'),
+      ],
       schema: { params: z.object({ id: z.string().uuid(), attachmentId: z.string().uuid() }) },
     },
     async (req, reply) => {
@@ -464,7 +480,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
 
   r.get(
     '/api/v1/transfers/items-template.xlsx',
-    { preHandler: [app.authenticate, app.authorize('admin', 'manager')] },
+    { preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')] },
     async (req, reply) => {
       await assertPermission(req, 'operations.transfers', 'create');
       return reply
@@ -477,7 +493,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.post(
     '/api/v1/transfers/items-import',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager')],
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')],
       schema: { response: { 200: TransferItemsImportResponseSchema, ...errorResponses } },
     },
     async (req, reply) => {

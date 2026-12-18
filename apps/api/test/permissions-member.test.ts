@@ -182,6 +182,17 @@ describe.each(['0', '1'] as const)('PERMISSIONS_ENFORCE=%s', (enforce) => {
     expect(open).toEqual([]);
   });
 
+  it('каждый маршрут списка открыт (и проходит allow-list маршрута)', async () => {
+    app = await buildApp(enforce);
+    const closed: string[] = [];
+    for (const r of inventory.filter(isMemberRoute)) {
+      const res = await call(app, r.method, r.url);
+      if (res.statusCode === 403) closed.push(`${r.method} ${r.url}`);
+    }
+    expect(closed).toEqual([]);
+    expect(inventory.filter(isMemberRoute).length).toBe(MEMBER_ROUTES.size);
+  });
+
   it('самообслуживание открыто: вход, выход, профиль, смена пароля, свои права', async () => {
     app = await buildApp(enforce);
     const closed: string[] = [];

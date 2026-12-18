@@ -260,6 +260,36 @@ export const WarehouseTrailResponseSchema = z.object({
 });
 export type WarehouseTrailResponse = z.infer<typeof WarehouseTrailResponseSchema>;
 
+// ─── «Мои материалы» (этап Э4b): держатель — из учётки, а не из адреса ──────────
+//
+// GET /warehouses/me, /me/history, /me/trail отвечают теми же схемами, что материалы,
+// история и путь держателя: портал рисует их одной страницей. Держатель берётся из
+// привязки учётки (запись МОЛ, иначе подрядчик у роли member); привязки нет — 404
+// `not_bound`. Для роли member в ответах нет ссылок на операции (id приёмок и
+// отгрузок — null, номера остаются), а путь материала — только по его держателю.
+
+export const WarehouseMeTrailQuerySchema = z.object({ key: z.string().min(1).max(2000) });
+export type WarehouseMeTrailQuery = z.infer<typeof WarehouseMeTrailQuerySchema>;
+
+/**
+ * GET /warehouses/me/transfer-options — всё, что нужно форме перемещения Пользователя.
+ * Общие справочники (/sites, /responsible-persons, /units) ему закрыты.
+ */
+export const WarehouseTransferOptionsSchema = z.object({
+  holder: WarehouseHolderSchema,
+  /** Откуда: объекты, где у держателя сегодня что-то числится. */
+  fromSites: z.array(SiteRef),
+  /**
+   * Куда: у МОЛ — активные объекты; у подрядчика — его объекты из «Контрагенты →
+   * Объекты и вид» (действующий вид не «нет»), только активные.
+   */
+  toSites: z.array(SiteRef),
+  /** МОЛ-получатели (только у держателя-МОЛ; у подрядчика пусто). */
+  recipients: z.array(z.object({ id: z.string().uuid(), name: z.string() })),
+  units: z.array(z.object({ code: z.string(), name: z.string() })),
+});
+export type WarehouseTransferOptions = z.infer<typeof WarehouseTransferOptionsSchema>;
+
 // ─── Загрузки остатков держателю (этап Э2) ──────────────────────────────────
 
 export const WAREHOUSE_UPLOAD_MAX_ROWS = 5000;

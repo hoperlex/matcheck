@@ -182,6 +182,13 @@ const UPD_CATEGORIZATION_STATS_ADMIN_ONLY =
  * открываются и расширением: объектного скоупа для них маршруты не применяют.
  */
 const WAREHOUSE_VIEW: RouteRule = st('warehouses', 'view', { expandableBy: ['observer'] });
+/**
+ * «Мои материалы»: свои остатки, история и путь, варианты формы перемещения. Держатель
+ * берётся из привязки учётки (запись МОЛ или подрядчик), а не из адреса, — authorize
+ * ('member', 'manager') в маршруте; страницы в матрице нет, выдать галочкой нельзя.
+ */
+const WAREHOUSE_ME =
+  '«Мои материалы» — Пользователь и менеджер с привязкой (authorize в маршруте), данные только своего держателя; страницы в матрице нет.';
 const WAREHOUSE_ADMIN_ONLY =
   'Склады: начало учёта и загрузки остатков — только admin (authorize в маршруте), выдать галочкой нельзя.';
 /** Открывается любой из перечисленных галочек. */
@@ -946,6 +953,11 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/warehouses/holders/:holder', WAREHOUSE_VIEW],
   ['GET /api/v1/warehouses/holders/:holder/history', WAREHOUSE_VIEW],
   ['GET /api/v1/warehouses/trail', WAREHOUSE_VIEW],
+  // «Мои материалы» (Э4b): держатель — из привязки учётки, authorize('member', 'manager').
+  ['GET /api/v1/warehouses/me', always(WAREHOUSE_ME, { matrixOnly: NO })],
+  ['GET /api/v1/warehouses/me/history', always(WAREHOUSE_ME, { matrixOnly: NO })],
+  ['GET /api/v1/warehouses/me/trail', always(WAREHOUSE_ME, { matrixOnly: NO })],
+  ['GET /api/v1/warehouses/me/transfer-options', always(WAREHOUSE_ME, { matrixOnly: NO })],
   // Загрузки остатков (Э2): история загрузок — admin, manager, monitor (объектного
   // скоупа у неё нет — наблюдателю и расширением не выдаётся); шаблон, разбор,
   // сохранение и отмена — только admin.

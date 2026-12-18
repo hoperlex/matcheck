@@ -59,6 +59,9 @@ export type TransferRow = typeof transfers.$inferSelect;
 
 export type TransferActor = Pick<AuthUser, 'id' | 'role' | 'siteId'> & {
   siteIds?: readonly string[];
+  /** Привязка учётки (склады): у роли member ограничивает заявки её держателем. */
+  responsiblePersonId?: string | null;
+  contractorCustomerId?: string | null;
 };
 
 export class TransferError extends Error {
@@ -86,6 +89,41 @@ export function transferSiteScope(actor: TransferActor): string[] | null {
 function inScope(scope: string[] | null, t: { fromSiteId: string; toSiteId: string }): boolean {
   if (scope === null) return true;
   return scope.includes(t.fromSiteId) || scope.includes(t.toSiteId);
+}
+
+/**
+ * Держатель «Пользователя» (member, склады): ему видны только заявки этого держателя —
+ * МОЛ откуда или куда, либо его подрядчик. null — роль без такого ограничения;
+ * 'none' — Пользователь без привязки (не видит ничего).
+ */
+export type TransferHolderScope = { kind: 'mol' | 'contractor'; id: string } | 'none' | null;
+
+export function transferHolderScope(actor: TransferActor): TransferHolderScope {
+  if (actor.role !== 'member') return null;
+  if (actor.responsiblePersonId) return { kind: 'mol', id: actor.responsiblePersonId };
+  if (actor.contractorCustomerId) return { kind: 'contractor', id: actor.contractorCustomerId };
+  return 'none';
+}
+
+type HolderFields = {
+  ownerKind: 'mol' | 'contractor';
+  fromMolId: string | null;
+  toMolId: string | null;
+  contractorCustomerId: string | null;
+};
+
+function inHolderScope(scope: TransferHolderScope, t: HolderFields): boolean {
+  if (scope === null) return true;
+  if (scope === 'none') return false;
+  if (scope.kind === 'mol') {
+    return t.ownerKind === 'mol' && (t.fromMolId === scope.id || t.toMolId === scope.id);
+  }
+  return t.ownerKind === 'contractor' && t.contractorCustomerId === scope.id;
+}
+
+/** Заявка в скоупе пользователя: объекты (инспектор, наблюдатель) и держатель (member). */
+function visibleTo(actor: TransferActor, t: { fromSiteId: string; toSiteId: string } & HolderFields): boolean {
+  return inScope(transferSiteScope(actor), t) && inHolderScope(transferHolderScope(actor), t);
 }
 
 export const DECIDERS: ReadonlySet<AuthUser['role']> = new Set(['admin', 'manager']);
@@ -396,17 +434,50 @@ export async function storeState(tx: Tx, t: TransferRow, next: TransferState): P
 /** Заявка есть и видна пользователю (объект откуда или куда — в его скоупе). */
 export async function transferVisible(db: DbOrTx, id: string, actor: TransferActor): Promise<boolean> {
   const [t] = await db
-    .select({ fromSiteId: transfers.fromSiteId, toSiteId: transfers.toSiteId })
+    .select({
+      fromSiteId: transfers.fromSiteId,
+      toSiteId: transfers.toSiteId,
+      ownerKind: transfers.ownerKind,
+      fromMolId: transfers.fromMolId,
+      toMolId: transfers.toMolId,
+      contractorCustomerId: transfers.contractorCustomerId,
+    })
     .from(transfers)
     .where(eq(transfers.id, id))
     .limit(1);
-  return !!t && inScope(transferSiteScope(actor), t);
+  return !!t && visibleTo(actor, t);
 }
 
 export async function lockTransfer(tx: Tx, id: string, actor: TransferActor): Promise<TransferRow> {
   const [t] = await tx.select().from(transfers).where(eq(transfers.id, id)).for('update');
-  if (!t || !inScope(transferSiteScope(actor), t)) throw notFound();
+  if (!t || !visibleTo(actor, t)) throw notFound();
   return t;
+}
+
+/**
+ * Пользователь правит и отменяет только свою заявку и только пока она ждёт
+ * согласования: без согласования и без фактов. Проверка — под блокировкой строки
+ * (lockTransfer), поэтому согласование, пришедшее одновременно, либо уже видно,
+ * либо дождётся конца этой транзакции.
+ */
+function assertMemberMayChange(t: TransferRow, actor: TransferActor, what: 'edit' | 'cancel'): void {
+  if (actor.role !== 'member') return;
+  if (t.createdByUserId !== actor.id) {
+    throw new TransferError(
+      403,
+      'not_author',
+      what === 'edit' ? 'Править заявку может только её автор' : 'Отменить заявку может только её автор',
+    );
+  }
+  if (t.approvedAt !== null) {
+    throw new TransferError(
+      409,
+      'transfer_approved',
+      what === 'edit'
+        ? 'Заявку уже согласовали — править её нельзя'
+        : 'Заявку уже согласовали — отменить её может менеджер',
+    );
+  }
 }
 
 // ─── Позиции ────────────────────────────────────────────────────────────────
@@ -602,6 +673,7 @@ export async function updateTransfer(
       if (t.createdByUserId !== actor.id && actor.role !== 'admin') {
         throw new TransferError(403, 'not_author', 'Править заявку может только её автор');
       }
+      assertMemberMayChange(t, actor, 'edit');
       if (t.rejectedAt || t.cancelledAt) {
         throw new TransferError(409, 'transfer_closed', 'Заявка отклонена или отменена');
       }
@@ -785,6 +857,7 @@ export async function cancelTransfer(
     if (t.createdByUserId !== actor.id && !DECIDERS.has(actor.role)) {
       throw new TransferError(403, 'not_author', 'Отменить заявку может автор или менеджер');
     }
+    assertMemberMayChange(t, actor, 'cancel');
     const facts = await loadFacts(tx, id);
     if (factsPresent(facts)) {
       throw new TransferError(
@@ -824,14 +897,21 @@ const iso = (d: Date | string | null | undefined): string | null =>
 
 type NameMap = Map<string, string>;
 
-async function userNames(db: DbOrTx, ids: (string | null)[]): Promise<NameMap> {
+/** Подпись вместо почты для Пользователя: адреса сотрудников ему не показываются. */
+const NO_EMAIL_NAME = 'Сотрудник';
+
+async function userNames(
+  db: DbOrTx,
+  ids: (string | null)[],
+  hideEmail = false,
+): Promise<NameMap> {
   const list = [...new Set(ids.filter((v): v is string => !!v))];
   if (!list.length) return new Map();
   const rows = await db
     .select({ id: users.id, fullName: users.fullName, email: users.email })
     .from(users)
     .where(inArray(users.id, list));
-  return new Map(rows.map((r) => [r.id, r.fullName?.trim() || r.email]));
+  return new Map(rows.map((r) => [r.id, r.fullName?.trim() || (hideEmail ? NO_EMAIL_NAME : r.email)]));
 }
 
 async function molNames(db: DbOrTx, ids: (string | null)[]): Promise<NameMap> {
@@ -890,11 +970,13 @@ function allowedActionsFor(
   const present = factsPresent(facts);
   const author = t.createdByUserId === actor.id;
   const decider = DECIDERS.has(actor.role);
+  // Пользователь — только своя заявка и только до согласования (assertMemberMayChange).
+  const memberOk = actor.role !== 'member' || t.approvedAt === null;
   return {
-    edit: !closed && !present && (author || actor.role === 'admin'),
+    edit: !closed && !present && (author || actor.role === 'admin') && memberOk,
     approve: !closed && t.approvedAt === null && state !== 'received' && decider && !author,
     reject: state === 'requested' && decider && !author,
-    cancel: !closed && !present && (author || decider),
+    cancel: !closed && !present && (author || decider) && memberOk,
   };
 }
 
@@ -904,7 +986,7 @@ export async function loadTransferCard(
   actor: TransferActor,
 ): Promise<Transfer | null> {
   const [t] = await db.select().from(transfers).where(eq(transfers.id, id)).limit(1);
-  if (!t || !inScope(transferSiteScope(actor), t)) return null;
+  if (!t || !visibleTo(actor, t)) return null;
 
   const [siteRows, items, facts, events, attachments] = await Promise.all([
     db
@@ -947,14 +1029,18 @@ export async function loadTransferCard(
   const [shipped, received, uNames, mNames, contractor, dupQty] = await Promise.all([
     qtyByItem(db, 'shipment', facts.shipment?.id ?? null),
     qtyByItem(db, 'delivery', facts.delivery?.id ?? null),
-    userNames(db, [
-      t.createdByUserId,
-      t.approvedByUserId,
-      t.rejectedByUserId,
-      t.cancelledByUserId,
-      ...events.map((e) => e.actorUserId),
-      ...attachments.map((a) => a.uploadedByUserId),
-    ]),
+    userNames(
+      db,
+      [
+        t.createdByUserId,
+        t.approvedByUserId,
+        t.rejectedByUserId,
+        t.cancelledByUserId,
+        ...events.map((e) => e.actorUserId),
+        ...attachments.map((a) => a.uploadedByUserId),
+      ],
+      actor.role === 'member',
+    ),
     molNames(db, [t.fromMolId, t.toMolId, ...events.map((e) => e.molId)]),
     t.contractorCustomerId
       ? db
@@ -1004,7 +1090,7 @@ export async function loadTransferCard(
     occurredAt: iso(e.occurredAt)!,
     recordedAt: iso(e.recordedAt)!,
   }));
-  return {
+  const card: Transfer = {
     id: t.id,
     displayId: t.displayId,
     ownerKind: t.ownerKind,
@@ -1055,6 +1141,50 @@ export async function loadTransferCard(
     events: eventDtos,
     allowedActions: allowedActionsFor(actor, t, state, facts),
   };
+  return actor.role === 'member' ? memberView(card) : card;
+}
+
+/**
+ * Карточка для Пользователя — белым списком: каждое поле перечислено явно, и новое
+ * поле Transfer без решения здесь не соберётся (ошибка типов), а не утечёт молча.
+ * Скрыто: повторы операций (это кухня диспетчера), id операций в событиях и
+ * подробности событий (там бывают служебные данные); почты сотрудников уже заменены
+ * в userNames. Номера отгрузки и приёмки остаются подписью — открыть операцию
+ * Пользователь не может (разрешающий список маршрутов).
+ */
+function memberView(c: Transfer): Transfer {
+  return {
+    id: c.id,
+    displayId: c.displayId,
+    ownerKind: c.ownerKind,
+    state: c.state,
+    flags: { ...c.flags, hasDuplicate: false },
+    fromSite: c.fromSite,
+    toSite: c.toSite,
+    fromMol: c.fromMol,
+    toMol: c.toMol,
+    contractor: c.contractor,
+    comment: c.comment,
+    createdBy: c.createdBy,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    version: c.version,
+    approvedBy: c.approvedBy,
+    approvedAt: c.approvedAt,
+    rejectedBy: c.rejectedBy,
+    rejectedAt: c.rejectedAt,
+    rejectedReason: c.rejectedReason,
+    cancelledBy: c.cancelledBy,
+    cancelledAt: c.cancelledAt,
+    cancelledReason: c.cancelledReason,
+    shipment: c.shipment,
+    delivery: c.delivery,
+    duplicates: [],
+    items: c.items,
+    attachments: c.attachments,
+    events: c.events.map((e) => ({ ...e, shipmentId: null, deliveryId: null, details: {} })),
+    allowedActions: c.allowedActions,
+  };
 }
 
 type ListRow = {
@@ -1103,6 +1233,16 @@ function listWhere(q: TransferListQuery, actor: TransferActor): SQL {
         : sql`false`,
     );
   }
+  // Пользователь (member): только заявки своего держателя.
+  const holder = transferHolderScope(actor);
+  if (holder === 'none') conds.push(sql`false`);
+  else if (holder?.kind === 'mol') {
+    conds.push(
+      sql`(t.owner_kind = 'mol' AND (t.from_mol_id = ${holder.id} OR t.to_mol_id = ${holder.id}))`,
+    );
+  } else if (holder?.kind === 'contractor') {
+    conds.push(sql`(t.owner_kind = 'contractor' AND t.contractor_customer_id = ${holder.id})`);
+  }
   if (q.siteId) {
     if (q.direction === 'incoming') conds.push(sql`t.to_site_id = ${q.siteId}`);
     else if (q.direction === 'outgoing') conds.push(sql`t.from_site_id = ${q.siteId}`);
@@ -1135,6 +1275,8 @@ export async function listTransfers(
   actor: TransferActor,
 ): Promise<TransferListResponse> {
   const where = listWhere(q, actor);
+  // Пользователю — без почт сотрудников: пустое ФИО подписывается «Сотрудник».
+  const emailOr = (col: SQL) => (actor.role === 'member' ? sql`${NO_EMAIL_NAME}` : col);
   const totalRows = await db.execute<{ n: string }>(
     sql`SELECT count(*)::text AS n FROM transfers t WHERE ${where}`,
   );
@@ -1170,7 +1312,7 @@ export async function listTransfers(
       fm.id AS from_mol_id, fm.full_name AS from_mol_name,
       tm.id AS to_mol_id, tm.full_name AS to_mol_name,
       cc.id AS contractor_id, cc.name AS contractor_name,
-      cu.id AS created_by_id, coalesce(nullif(btrim(cu.full_name), ''), cu.email) AS created_by_name,
+      cu.id AS created_by_id, coalesce(nullif(btrim(cu.full_name), ''), ${emailOr(sql`cu.email`)}) AS created_by_name,
       (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id) AS items_count,
       (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id
          AND i.item_kind = 'asset') AS assets_count,
@@ -1185,7 +1327,7 @@ export async function listTransfers(
     LEFT JOIN users cu ON cu.id = t.created_by_user_id
     LEFT JOIN LATERAL (
       SELECT e.event, e.occurred_at, u.id AS actor_id,
-             coalesce(nullif(btrim(u.full_name), ''), u.email) AS actor_name
+             coalesce(nullif(btrim(u.full_name), ''), ${emailOr(sql`u.email`)}) AS actor_name
       FROM transfer_events e LEFT JOIN users u ON u.id = e.actor_user_id
       WHERE e.transfer_id = t.id ORDER BY e.id DESC LIMIT 1
     ) le ON true

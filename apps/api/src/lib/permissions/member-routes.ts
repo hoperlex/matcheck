@@ -15,7 +15,23 @@ import { lookupRule } from './route-map.js';
  * Ключ — «МЕТОД шаблон», как в реестре прав.
  */
 export const MEMBER_ROUTES: ReadonlySet<string> = new Set<string>([
-  // Этап Э4b: «Мои материалы» и свои заявки — добавляются вместе с обработчиками.
+  // «Мои материалы»: держатель — из привязки учётки (routes/warehouses.ts).
+  'GET /api/v1/warehouses/me',
+  'GET /api/v1/warehouses/me/history',
+  'GET /api/v1/warehouses/me/trail',
+  'GET /api/v1/warehouses/me/transfer-options',
+  // Свои заявки на перемещение: скоуп держателя и правила — domain/transfers/service.ts,
+  // проверка тела — domain/transfers/member.ts.
+  'GET /api/v1/transfers',
+  'GET /api/v1/transfers/:id',
+  'POST /api/v1/transfers',
+  'PATCH /api/v1/transfers/:id',
+  'POST /api/v1/transfers/:id/cancel',
+  'POST /api/v1/transfers/:id/attachments',
+  'DELETE /api/v1/transfers/:id/attachments/:attachmentId',
+  'GET /api/v1/transfers/:id/attachments/:attachmentId/file',
+  'GET /api/v1/transfers/items-template.xlsx',
+  'POST /api/v1/transfers/items-import',
 ]);
 
 export function memberRouteAllowed(method: string, routeTemplate: string): boolean {
