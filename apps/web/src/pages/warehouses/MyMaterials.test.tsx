@@ -1,0 +1,141 @@
+// @vitest-environment jsdom
+/**
+ * «Мои материалы» (склады Э5) под «Пользователем»: страница ходит только в свои
+ * маршруты (/warehouses/me*, /transfers), держателя в адресе нет, загрузок остатков и
+ * перехода в «Склады» нет; вкладка «Перемещения» и «Переместить выбранное» есть.
+ */
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { UserDto, WarehouseHolderResponse, WarehouseTransferOptions } from '@matcheck/contracts';
+import { useAuthStore } from '../../stores/auth';
+
+const MOL = '11111111-1111-4111-8111-111111111111';
+const SA = { id: '22222222-2222-4222-8222-222222222222', code: 'Д56', name: 'ЖК ДОМ 56' };
+const SB = { id: '33333333-3333-4333-8333-333333333333', code: 'ПРИМ14', name: 'Приморский' };
+const TODAY = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Moscow' });
+const holder = { holder: `mol:${MOL}`, kind: 'mol' as const, id: MOL, name: 'Кенгашев Улмас', flag: null };
+
+const meResponse = (): WarehouseHolderResponse => ({
+  started: true,
+  startDate: '2026-01-01',
+  date: TODAY,
+  from: null,
+  to: null,
+  holder,
+  sites: [{ ...SA, positions: 1 }],
+  items: [
+    {
+      key: 'n:профиль|шт|',
+      holder,
+      site: SA,
+      name: 'Профиль',
+      unit: 'шт',
+      itemKind: 'material',
+      inventoryNumber: null,
+      purpose: null,
+      qty: '10',
+      opening: null,
+      received: null,
+      transferIn: null,
+      transferOut: null,
+      correction: null,
+      inTransit: [],
+      shortages: [],
+      reserved: '0',
+      available: '10',
+    },
+  ],
+  total: 1,
+  unmatched: [],
+  anchor: null,
+});
+const options: WarehouseTransferOptions = {
+  holder,
+  fromSites: [SA],
+  toSites: [SA, SB],
+  recipients: [],
+  units: [{ code: 'шт', name: 'штука' }],
+};
+
+const gets = vi.hoisted(() => [] as string[]);
+
+vi.mock('../../services/api', () => ({
+  api: {
+    get: async (path: string) => {
+      gets.push(path);
+      if (path.startsWith('/warehouses/me/transfer-options')) return options;
+      if (path.startsWith('/warehouses/me/history')) return { started: true, startDate: '2026-01-01', holder, items: [], total: 0 };
+      if (path.startsWith('/warehouses/me')) return meResponse();
+      if (path.startsWith('/transfers')) return { items: [], total: 0 };
+      return { items: [], total: 0 };
+    },
+    post: async () => ({}),
+    put: async () => ({}),
+    patch: async () => ({}),
+    delete: async () => ({}),
+  },
+  apiDownload: async () => ({ blob: new Blob(), filename: '' }),
+  apiUploadFile: async () => ({}),
+  saveBlobAsFile: () => undefined,
+  ApiError: class extends Error {},
+}));
+vi.mock('../../shared/hooks/usePermissions', () => ({
+  usePermissions: () => ({ can: () => false, canView: () => false }),
+}));
+
+const { default: HolderMaterialsPage } = await import('./HolderMaterialsPage');
+
+const member = {
+  id: '99999999-9999-4999-8999-999999999999',
+  email: 'u@test',
+  role: 'member',
+  fullName: 'Кенгашев',
+  siteId: null,
+  siteIds: [],
+  contractorCustomerId: null,
+  responsiblePersonId: MOL,
+} as unknown as UserDto;
+
+function renderMe() {
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={['/my-materials']}>
+        <Routes>
+          <Route path="/my-materials" element={<HolderMaterialsPage me />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  gets.length = 0;
+  useAuthStore.setState({ user: member } as never);
+});
+afterEach(() => cleanup());
+
+describe('«Мои материалы» под «Пользователем»', () => {
+  it('только свои маршруты; загрузок и перехода в «Склады» нет', async () => {
+    renderMe();
+    await waitFor(() => expect(screen.getByText('Профиль')).toBeTruthy());
+    expect(screen.getByText('Кенгашев Улмас')).toBeTruthy();
+    expect(screen.queryByText('Загрузить остатки')).toBeNull();
+    expect(screen.queryByText('История загрузок')).toBeNull();
+    expect(screen.queryByText('Склады')).toBeNull();
+    const foreign = gets.filter(
+      (p) => !p.startsWith('/warehouses/me') && !p.startsWith('/transfers'),
+    );
+    expect(foreign).toEqual([]);
+    expect(gets.some((p) => p.startsWith('/warehouses/holders'))).toBe(false);
+  });
+
+  it('«Переместить выбранное» доступно; вкладка «Перемещения» грузит свои заявки', async () => {
+    renderMe();
+    await waitFor(() => expect(screen.getByText(/Переместить выбранное/)).toBeTruthy());
+    fireEvent.click(screen.getByRole('tab', { name: 'Перемещения' }));
+    await waitFor(() => expect(gets.some((p) => p.startsWith('/transfers?'))).toBe(true));
+    expect(screen.getByText('Текущих заявок нет')).toBeTruthy();
+  });
+});

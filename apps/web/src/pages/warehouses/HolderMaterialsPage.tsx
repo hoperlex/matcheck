@@ -26,6 +26,7 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import type { Transfer, WarehouseEntry, WarehousePosition } from '@matcheck/contracts';
 import {
+  ME_HOLDER,
   mskToday,
   qtyRu,
   ruDay,
@@ -44,6 +45,8 @@ import { TransferFormModal, type TransferFormInitial } from '../transfers/Transf
 import { draftFromPosition } from '../transfers/StockPickerModal';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
 import { HolderUploadModal } from './HolderUploadModal';
+import { MyTransfersTab } from './MyTransfersTab';
+import { TransferCardModal } from '../transfers/TransferCardModal';
 import {
   EntryDescription,
   HeaderHint,
@@ -56,6 +59,7 @@ import {
   purposeLabel,
   readPeriod,
 } from './shared';
+import { ApiError } from '../../services/api';
 
 const PAGE = 200;
 
@@ -63,16 +67,26 @@ type GroupRow = { kind: 'group'; rowKey: string; siteId: string; code: string; n
 type ItemRow = { kind: 'item'; rowKey: string; p: WarehousePosition };
 type Row = GroupRow | ItemRow;
 
-export default function HolderMaterialsPage() {
-  const { holder = '' } = useParams();
+/**
+ * Материалы держателя. `me` — «Мои материалы» (склады Э5): держатель берёт сервер из
+ * привязки учётки, загрузок и ссылок на операции нет, заявки открываются здесь же
+ * (у «Пользователя» нет «Операций»).
+ */
+export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {}) {
+  const { holder: holderParam = '' } = useParams();
+  const holder = me ? ME_HOLDER : holderParam;
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
+  const role = useAuthStore((s) => s.user?.role);
+  const isAdmin = role === 'admin' && !me;
+  const isMember = role === 'member';
   const perms = usePermissions();
   const [params, setParams] = useSearchParams();
   const update = (patch: SearchParamsPatch) => setParams(patchSearchParams(params, patch), { replace: true });
   const period = readPeriod(params);
-  const tab = params.get('tab') === 'history' ? 'history' : 'materials';
+  const tabParam = params.get('tab');
+  const tab: 'materials' | 'history' | 'transfers' =
+    tabParam === 'history' ? 'history' : tabParam === 'transfers' && me ? 'transfers' : 'materials';
   const siteId = params.get('site');
   const q = params.get('q') ?? '';
   const purpose = params.get('purpose') ?? undefined;
@@ -83,6 +97,9 @@ export default function HolderMaterialsPage() {
   const [form, setForm] = useState<TransferFormInitial | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadsOpen, setUploadsOpen] = useState(false);
+  // «Мои материалы»: карточка заявки и правка — здесь же, без перехода в «Операции».
+  const [cardId, setCardId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Transfer | null>(null);
   // Группы объектов раскрыты, пока их не свернули: defaultExpandAllRows срабатывает только
   // на первой отрисовке, а данные приходят позже.
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -96,24 +113,37 @@ export default function HolderMaterialsPage() {
     limit: PAGE,
     offset: (page - 1) * PAGE,
   };
+  const fetchHolder = (f: Parameters<typeof warehousesApi.me>[0]) =>
+    me ? warehousesApi.me(f) : warehousesApi.holder(holder, f);
   const data = useQuery({
     queryKey: warehousesKeys.holder(holder, filter),
-    queryFn: () => warehousesApi.holder(holder, filter),
+    queryFn: () => fetchHolder(filter),
     placeholderData: keepPreviousData,
     enabled: tab === 'materials',
   });
   // Шапке нужны держатель и карточки объектов и во вкладке «История».
   const head = useQuery({
     queryKey: warehousesKeys.holder(holder, { head: true, date: period.mode === 'date' ? period.date : period.to }),
-    queryFn: () => warehousesApi.holder(holder, { date: period.mode === 'date' ? period.date : period.to, limit: 1 }),
-    enabled: tab === 'history',
+    queryFn: () => fetchHolder({ date: period.mode === 'date' ? period.date : period.to, limit: 1 }),
+    enabled: tab !== 'materials',
   });
   const info = tab === 'materials' ? data.data : head.data;
 
   const today = mskToday();
   const isCurrent = period.mode === 'date' && period.date === today;
+  // Варианты формы «Пользователя»: общие справочники ему закрыты.
+  const memberOptions = useQuery({
+    queryKey: warehousesKeys.transferOptions,
+    queryFn: () => warehousesApi.transferOptions(),
+    enabled: me && isMember,
+    staleTime: 60_000,
+  });
   const canMove =
-    perms.can('operations.transfers', 'create') && info?.holder.kind === 'mol' && isCurrent && !!info?.started;
+    isCurrent &&
+    !!info?.started &&
+    (me && isMember
+      ? (info?.holder.kind === 'mol' || info?.holder.kind === 'contractor') && !!memberOptions.data
+      : perms.can('operations.transfers', 'create') && info?.holder.kind === 'mol');
 
   const rows: Row[] = useMemo(() => {
     const items = data.data?.items ?? [];
@@ -139,14 +169,16 @@ export default function HolderMaterialsPage() {
         ? 'Одна заявка — один объект «откуда»: отметьте позиции одного объекта'
         : null;
 
-  const openTransfer = (id: string) => navigate(`/operations?type=transfer&transfer=${id}`);
+  const openTransfer = (id: string) =>
+    me ? setCardId(id) : navigate(`/operations?type=transfer&transfer=${id}`);
   const openDelivery = (id: string) => navigate(operationCardUrl('delivery', id, 'warehouses'));
 
   const startMove = () => {
     if (moveBlocked || !info) return;
     setForm({
       fromSiteId: selectedPositions[0]!.site.id,
-      fromMolId: info.holder.id,
+      // У подрядчика МОЛ-отправителя нет: заявка подрядчика (форма в режиме «Пользователя»).
+      fromMolId: info.holder.kind === 'mol' ? info.holder.id : null,
       items: selectedPositions.map(draftFromPosition),
     });
   };
@@ -241,7 +273,7 @@ export default function HolderMaterialsPage() {
   const history = useQuery({
     queryKey: warehousesKeys.history(holder, { to: period.mode === 'date' ? period.date : period.to, from: period.mode === 'period' ? period.from : undefined, siteId, q, page }),
     queryFn: () =>
-      warehousesApi.history(holder, {
+      (me ? warehousesApi.meHistory : (q: Parameters<typeof warehousesApi.meHistory>[0]) => warehousesApi.history(holder, q))({
         to: period.mode === 'date' ? period.date : period.to,
         from: period.mode === 'period' ? period.from : undefined,
         siteId: siteId ? [siteId] : undefined,
@@ -258,16 +290,18 @@ export default function HolderMaterialsPage() {
       header={
         <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
           <Space wrap>
-            <Link to="/warehouses">
-              <ArrowLeftOutlined /> Склады
-            </Link>
+            {me ? null : (
+              <Link to="/warehouses">
+                <ArrowLeftOutlined /> Склады
+              </Link>
+            )}
             <Typography.Title level={3} style={{ margin: 0 }}>
               {info?.holder.name ?? '…'}
             </Typography.Title>
             {info ? <HolderTags holder={info.holder} /> : null}
           </Space>
           <Space wrap>
-            {info?.holder.kind !== 'contractor_op' ? (
+            {!me && info?.holder.kind !== 'contractor_op' ? (
               <Button icon={<HistoryOutlined />} onClick={() => setUploadsOpen(true)}>
                 История загрузок
               </Button>
@@ -281,6 +315,14 @@ export default function HolderMaterialsPage() {
         </Space>
       }
     >
+      {me && [data.error, head.error].some((e) => e instanceof ApiError && e.code === 'not_bound') ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="Учётка не привязана к МОЛ или подрядчику — обратитесь к администратору."
+        />
+      ) : null}
       {info && !info.started ? (
         <Alert type="info" showIcon style={{ marginBottom: 12 }} message="Учёт ещё не начат — дату начала задаёт администратор в «Складах»." />
       ) : null}
@@ -339,10 +381,12 @@ export default function HolderMaterialsPage() {
         onChange={(k) => update({ tab: k === 'materials' ? null : k, page: null })}
         items={[
           { key: 'materials', label: 'Материалы' },
+          ...(me ? [{ key: 'transfers', label: 'Перемещения' }] : []),
           { key: 'history', label: 'История' },
         ]}
       />
-      <Space wrap style={{ marginBottom: 12 }}>
+      {tab === 'transfers' ? <MyTransfersTab onOpen={setCardId} /> : null}
+      <Space wrap style={{ marginBottom: 12, display: tab === 'transfers' ? 'none' : undefined }}>
         <PeriodControl value={period} minDate={info?.startDate} onChange={(v) => update({ ...periodPatch(v), page: null })} />
         <DebouncedSearch placeholder="Позиция" value={q} onChange={(v) => update({ q: v || null, page: null })} style={{ width: 240 }} />
         {tab === 'materials' ? (
@@ -370,7 +414,7 @@ export default function HolderMaterialsPage() {
         ) : null}
       </Space>
 
-      {tab === 'materials' ? (
+      {tab === 'transfers' ? null : tab === 'materials' ? (
         <Table<Row>
           size="small"
           rowKey="rowKey"
@@ -469,11 +513,35 @@ export default function HolderMaterialsPage() {
       </Typography.Text>
 
       <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
+      {cardId ? (
+        <TransferCardModal
+          transferId={cardId}
+          onClose={() => setCardId(null)}
+          onEdit={(card) => {
+            setCardId(null);
+            setEditing(card);
+          }}
+          onRepeat={() => undefined}
+        />
+      ) : null}
+      {editing ? (
+        <TransferFormModal
+          editing={editing}
+          member={me && isMember ? memberOptions.data : undefined}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+            void qc.invalidateQueries({ queryKey: transfersKeys.all });
+          }}
+        />
+      ) : null}
       {form ? (
         <TransferFormModal
           editing={null}
           initial={form}
           lockFrom
+          member={me && isMember ? memberOptions.data : undefined}
           onClose={() => setForm(null)}
           onSaved={(card: Transfer) => {
             setForm(null);

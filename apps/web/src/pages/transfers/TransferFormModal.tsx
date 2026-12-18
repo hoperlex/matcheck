@@ -32,6 +32,7 @@ import {
   type DeliveryPurpose,
   type Site,
   type Transfer,
+  type WarehouseTransferOptions,
   type TransferItemInput,
 } from '@matcheck/contracts';
 import { api } from '../../services/api';
@@ -171,18 +172,34 @@ export function TransferFormModal({
   lockFrom = false,
   onClose,
   onSaved,
+  member,
 }: {
   editing: Transfer | null;
   initial?: TransferFormInitial;
   /** «Откуда» зафиксировано: форма открыта со склада держателя. */
   lockFrom?: boolean;
+  /**
+   * Режим «Пользователя» (склады): отправитель — он сам (МОЛ или его подрядчик), списки
+   * объектов, получателей и единиц — из GET /warehouses/me/transfer-options. Общие
+   * справочники (/sites, /responsible-persons, /units) ему закрыты и не запрашиваются.
+   */
+  member?: WarehouseTransferOptions;
   onClose: () => void;
   onSaved: (card: Transfer) => void;
 }) {
   const transferId = useMemo(() => editing?.id ?? crypto.randomUUID(), [editing]);
   const [fromSiteId, setFromSiteId] = useState<string | undefined>(editing?.fromSite.id ?? initial?.fromSiteId);
   const [toSiteId, setToSiteId] = useState<string | undefined>(editing?.toSite.id ?? initial?.toSiteId);
-  const [fromMolId, setFromMolId] = useState<string | null>(editing?.fromMol?.id ?? initial?.fromMolId ?? null);
+  const memberHolder = member?.holder;
+  // Пользователь-подрядчик перемещает материалы подрядчика: заявка подрядчика, без МОЛ.
+  const asContractor = memberHolder?.kind === 'contractor';
+  const [fromMolId, setFromMolId] = useState<string | null>(
+    memberHolder?.kind === 'mol'
+      ? memberHolder.id
+      : asContractor
+        ? null
+        : (editing?.fromMol?.id ?? initial?.fromMolId ?? null),
+  );
   const [toMolId, setToMolId] = useState<string | null>(editing?.toMol?.id ?? initial?.toMolId ?? null);
   const [comment, setComment] = useState<string>(editing?.comment ?? initial?.comment ?? '');
   const [items, setItems] = useState<DraftItem[]>(
@@ -207,8 +224,13 @@ export function TransferFormModal({
   const sites = useQuery({
     queryKey: ['sites', { activeOnly: true, limit: 200 }],
     queryFn: () => api.get<{ items: Site[]; total: number }>('/sites?activeOnly=true&limit=200'),
+    enabled: !member,
   });
-  const siteOptions = (sites.data?.items ?? []).map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` }));
+  const siteLabel = (s: { id: string; code: string; name: string }) => ({ value: s.id, label: `${s.code} · ${s.name}` });
+  const siteOptions = (sites.data?.items ?? []).map(siteLabel);
+  // Пользователю — только допустимые объекты: «откуда» — где у него числится, «куда» — из вариантов.
+  const fromOptions = member ? member.fromSites.map(siteLabel) : siteOptions;
+  const toOptions = member ? member.toSites.map(siteLabel) : siteOptions;
 
   const patch = (key: string, p: Partial<DraftItem>) =>
     setItems((prev) =>
@@ -229,7 +251,7 @@ export function TransferFormModal({
     ? 'Выберите объекты «Откуда» и «Куда»'
     : fromSiteId === toSiteId
       ? 'Объекты «Откуда» и «Куда» совпадают'
-      : !fromMolId || !toMolId
+      : !asContractor && (!fromMolId || !toMolId)
         ? 'Выберите МОЛ отправителя и получателя'
         : null;
 
@@ -268,11 +290,12 @@ export function TransferFormModal({
     setBusy(true);
     setError(null);
     const body = {
-      ownerKind: 'mol' as const,
+      ownerKind: asContractor ? ('contractor' as const) : ('mol' as const),
       fromSiteId: fromSiteId!,
       toSiteId: toSiteId!,
-      fromMolId,
-      toMolId,
+      fromMolId: asContractor ? null : fromMolId,
+      toMolId: asContractor ? null : toMolId,
+      ...(asContractor ? { contractorCustomerId: memberHolder!.id } : {}),
       comment: comment.trim() || null,
       items: filled.map(toInput),
     };
@@ -344,12 +367,16 @@ export function TransferFormModal({
             style={{ width: '100%', margin: '4px 0 8px' }}
             value={fromSiteId}
             onChange={setFromSiteId}
-            options={siteOptions}
+            options={fromOptions}
             optionFilterProp="label"
-            loading={sites.isLoading}
+            loading={!member && sites.isLoading}
             disabled={lockFrom}
           />
-          {lockFrom ? (
+          {memberHolder ? (
+            <Typography.Text type="secondary">
+              {asContractor ? `Подрядчик: ${memberHolder.name}` : `МОЛ-отправитель: ${memberHolder.name} (вы)`}
+            </Typography.Text>
+          ) : lockFrom ? (
             <Typography.Text type="secondary">МОЛ-отправитель зафиксирован: позиции выбраны с его склада</Typography.Text>
           ) : (
             <ResponsiblePersonSelect value={fromMolId} onChange={setFromMolId} placeholder="МОЛ-отправитель" />
@@ -363,11 +390,24 @@ export function TransferFormModal({
             style={{ width: '100%', margin: '4px 0 8px' }}
             value={toSiteId}
             onChange={setToSiteId}
-            options={siteOptions}
+            options={toOptions}
             optionFilterProp="label"
-            loading={sites.isLoading}
+            loading={!member && sites.isLoading}
           />
-          <ResponsiblePersonSelect value={toMolId} onChange={setToMolId} placeholder="МОЛ-получатель" />
+          {asContractor ? null : member ? (
+            <Select
+              showSearch
+              allowClear
+              placeholder="МОЛ-получатель"
+              style={{ width: '100%' }}
+              value={toMolId ?? undefined}
+              onChange={(v) => setToMolId(v ?? null)}
+              optionFilterProp="label"
+              options={member.recipients.map((r) => ({ value: r.id, label: r.name }))}
+            />
+          ) : (
+            <ResponsiblePersonSelect value={toMolId} onChange={setToMolId} placeholder="МОЛ-получатель" />
+          )}
         </Col>
       </Row>
       <Input.TextArea
@@ -449,7 +489,12 @@ export function TransferFormModal({
               i.sourceKey ? (
                 <Typography.Text>{i.unit}</Typography.Text>
               ) : (
-                <UnitSelect value={i.unit} onChange={(v) => patch(i.key, { unit: v })} style={{ width: '100%' }} />
+                <UnitSelect
+                  value={i.unit}
+                  onChange={(v) => patch(i.key, { unit: v })}
+                  style={{ width: '100%' }}
+                  units={member?.units}
+                />
               ),
           },
           {

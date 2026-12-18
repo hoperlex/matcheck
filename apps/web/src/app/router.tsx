@@ -5,7 +5,7 @@ import { Spin } from 'antd';
 import { AppShell } from './layout/AppShell';
 import { ProtectedRoute } from '../shared/ui/ProtectedRoute';
 import { NoAccess } from '../shared/ui/NoAccess';
-import { homePath } from './layout/navItems';
+import { hasMyMaterials, homePath } from './layout/navItems';
 import { sectionUrl } from '../shared/listMemory';
 import type { PageId } from '@matcheck/contracts';
 import { canView } from '../shared/utils/permissions';
@@ -76,6 +76,16 @@ function HomeRedirect() {
   // браузера — возвращаемся туда, где его оставили (shared/listMemory).
   const fallback = home === '/operations' ? '/operations?type=delivery' : home;
   return <Navigate to={sectionUrl(home, fallback)} replace />;
+}
+
+/**
+ * «Мои материалы»: раздел вне матрицы — его открывает привязка учётки (Пользователь,
+ * менеджер с записью МОЛ), а данные ограничивает сервер по держателю учётки.
+ */
+function MyMaterialsRoute({ children }: { children: ReactNode }) {
+  const user = useAuthStore((s) => s.user);
+  if (!hasMyMaterials(user)) return <NoAccess title="«Мои материалы» не открыты для этой учётки" />;
+  return <>{children}</>;
 }
 
 /**
@@ -287,6 +297,10 @@ export const router = sentryCreateBrowserRouter([
             {suspense(<HolderMaterialsPage />)}
           </ProtectedRoute>
         ),
+      },
+      {
+        path: 'my-materials',
+        element: <MyMaterialsRoute>{suspense(<HolderMaterialsPage me />)}</MyMaterialsRoute>,
       },
       {
         path: 'stats',

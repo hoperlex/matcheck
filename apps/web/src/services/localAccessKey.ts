@@ -2,6 +2,7 @@ import { authzRevisionOf, type UserDto } from '@matcheck/contracts';
 import { withDb } from '../lib/db';
 import { useGlobalFiltersStore } from '../stores/globalFilters';
 import { importLegacyCacheIfSameUser } from './legacyQueue';
+import { noLocalCacheRole } from '../lib/localCache';
 
 /**
  * Ключ доступа, под которым наполнена локальная база пользователя.
@@ -28,8 +29,10 @@ export function localAccessKeyOf(user: UserDto): string {
   return `${user.id}|${authzRevisionOf(user)}`;
 }
 
+/** Ключ роли без локальной базы (наблюдатель, «Пользователь»): её база очищается целиком. */
 function isObserverKey(key: string | null): boolean {
-  return !!key && key.split('|')[1]?.startsWith('observer:') === true;
+  const rev = key?.split('|')[1];
+  return !!rev && (rev.startsWith('observer:') || rev.startsWith('member:'));
 }
 
 /** Хранилища с данными операций и объектов. Настройки (кроме курсора) не трогаем. */
@@ -69,12 +72,12 @@ export async function reconcileLocalAccess(user: UserDto): Promise<LocalAccessCh
   if (prev === null) {
     // Первое открытие базы этого пользователя. Кеш из прежней общей базы —
     // только если она наполнялась под этим же ключом; иначе холодный старт.
-    if (user.role !== 'observer') await importLegacyCacheIfSameUser(next, owner);
+    if (!noLocalCacheRole(user.role)) await importLegacyCacheIfSameUser(next, owner);
     await withDb((dbi) => dbi.put('settings', { key: ACCESS_KEY, value: next }), owner);
     return 'initialized';
   }
 
-  if (user.role === 'observer' || isObserverKey(prev)) {
+  if (noLocalCacheRole(user.role) || isObserverKey(prev)) {
     await withDb(async (dbi) => {
       const tx = dbi.transaction([...DATA_STORES, 'settings'], 'readwrite');
       await Promise.all(DATA_STORES.map((name) => tx.objectStore(name).clear()));

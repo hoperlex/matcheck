@@ -39,7 +39,12 @@ import {
   IDENTITY_REQUESTS_KEY,
   identityRequestsQueryKey,
 } from '../../services/identityRequests';
-import { UserScopeFields, type UserScopeValue } from './UserScopeFields';
+import {
+  UserScopeFields,
+  bindingErrorText,
+  holderBindingsFor,
+  type UserScopeValue,
+} from './UserScopeFields';
 
 const FILTERS: { value: IdentityRequestFilter; label: string }[] = [
   { value: 'pending', label: 'Ожидают' },
@@ -476,11 +481,14 @@ function CreateUserModal({
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState(request.fullName ?? '');
   const [phone, setPhone] = useState('');
+  // Новая учётка по заявке — «Пользователь» по умолчанию (решение владельца 17.12.2026):
+  // админ указывает, чьи материалы ему видны, или выбирает другую роль.
   const [scope, setScope] = useState<UserScopeValue>({
-    role: 'manager',
+    role: 'member',
     siteId: null,
     siteIds: [],
     contractorCustomerId: null,
+    responsiblePersonId: null,
   });
   const [existingUserId, setExistingUserId] = useState<string | null>(null);
 
@@ -513,7 +521,10 @@ function CreateUserModal({
         return;
       }
       if (err instanceof ApiError && err.code === 'request_not_pending') onDone();
-      message.error(localizeApiError(err, err.message || 'Не удалось создать пользователя'));
+      message.error(
+        bindingErrorText(err) ??
+          localizeApiError(err, err.message || 'Не удалось создать пользователя'),
+      );
     },
   });
 
@@ -524,7 +535,8 @@ function CreateUserModal({
       role: scope.role,
       siteId: scope.role === 'inspector_kpp' ? scope.siteId : null,
       ...(scope.role === 'observer' ? { siteIds: scope.siteIds } : {}),
-      contractorCustomerId: scope.role === 'contractor' ? scope.contractorCustomerId : null,
+      // Подрядчик и запись МОЛ — по итоговой роли (у Пользователя — одна из двух).
+      ...holderBindingsFor(scope),
       phone: phone.trim() ? phone.trim() : null,
       ...(needEmail ? { email: email.trim().toLowerCase() } : {}),
     };

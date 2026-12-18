@@ -39,6 +39,16 @@ import { SOURCE_LABELS, eventText, flagLabels, opStatusLabel, qtyDiff, stateLabe
 const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 
 function OpLink({ kind, op, auto }: { kind: 'shipment' | 'delivery'; op: { id: string; displayId: number }; auto?: boolean }) {
+  // «Пользователю» операции не открыты: номер — подписью, без ссылки.
+  const isMember = useAuthStore((s) => s.user?.role === 'member');
+  if (isMember) {
+    return (
+      <span>
+        {kind === 'shipment' ? 'отгрузка' : 'приёмка'} №{op.displayId}
+        {auto ? ' (по приёмке)' : ''}
+      </span>
+    );
+  }
   return (
     <a href={operationCardUrl(kind, op.id, 'transfer')} target="_blank" rel="noreferrer">
       {kind === 'shipment' ? 'отгрузка' : 'приёмка'} №{op.displayId}
@@ -115,8 +125,14 @@ export function TransferCardModal({
   const closed = t.state === 'rejected' || t.state === 'cancelled';
   const canShip = can('operations.shipments', 'create') && onFrom;
   const canReceive = can('operations.deliveries', 'create') && onTo;
+  const isMember = user?.role === 'member';
+  // «Пользователь» вне матрицы: файлы прикладывает автор заявки (сервер сверяет сам).
   const canManageFiles =
-    !closed && can('operations.transfers', 'edit') && (t.createdBy?.id === user?.id || ['admin', 'manager'].includes(user?.role ?? ''));
+    !closed &&
+    (isMember
+      ? t.createdBy?.id === user?.id
+      : can('operations.transfers', 'edit') &&
+        (t.createdBy?.id === user?.id || ['admin', 'manager'].includes(user?.role ?? '')));
   const shipmentPending = !t.shipment || t.shipment.auto;
   const canLinkShipment =
     !closed && t.state !== 'received' && can('operations.shipments', 'edit') && onFrom && !t.shipment;

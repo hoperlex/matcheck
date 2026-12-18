@@ -5,7 +5,7 @@ import { Alert, Drawer, Empty, Space, Spin, Table, Tag, Typography } from 'antd'
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import type { WarehouseTrailResponse } from '@matcheck/contracts';
-import { warehousesApi, warehousesKeys, qtyRu } from '../../services/warehouses';
+import { ME_HOLDER, warehousesApi, warehousesKeys, qtyRu } from '../../services/warehouses';
 import { operationCardUrl } from '../../shared/listMemory';
 import { EntryDescription, entryQty, formatDateTime, purposeLabel } from './shared';
 
@@ -21,7 +21,11 @@ export function MaterialTrailDrawer({
   const navigate = useNavigate();
   const trail = useQuery({
     queryKey: target ? warehousesKeys.trail(target.holder, target.key) : ['warehouses', 'trail', 'none'],
-    queryFn: () => warehousesApi.trail(target!.holder, target!.key),
+    // «Мои материалы»: путь своей позиции — держатель берёт сервер из учётки.
+    queryFn: () =>
+      target!.holder === ME_HOLDER
+        ? warehousesApi.meTrail(target!.key)
+        : warehousesApi.trail(target!.holder, target!.key),
     enabled: !!target,
   });
   const data = trail.data;

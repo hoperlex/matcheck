@@ -197,10 +197,13 @@ export function EntryDescription({
     e.transferId && e.transferDisplayId !== null ? (
       <a onClick={() => onOpenTransfer(e.transferId!)}>П-{e.transferDisplayId}</a>
     ) : null;
+  // Без id (у «Пользователя» сервер их не отдаёт) — номер приёмки подписью, без ссылки.
   const delivery =
-    e.deliveryId && e.deliveryDisplayId !== null ? (
+    e.deliveryDisplayId === null ? null : e.deliveryId ? (
       <a onClick={() => onOpenDelivery(e.deliveryId!)}>приёмка №{e.deliveryDisplayId}</a>
-    ) : null;
+    ) : (
+      <span>приёмка №{e.deliveryDisplayId}</span>
+    );
   const counter = [e.counterSite?.code, e.counterHolder?.name].filter(Boolean).join(' · ');
   return (
     <span>

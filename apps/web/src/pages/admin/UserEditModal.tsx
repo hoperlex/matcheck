@@ -24,7 +24,7 @@ import type {
 } from '@matcheck/contracts';
 import { api, ApiError } from '../../services/api';
 import { useAuthStore } from '../../stores/auth';
-import { UserScopeFields } from './UserScopeFields';
+import { UserScopeFields, bindingErrorText, holderBindingsFor } from './UserScopeFields';
 
 /**
  * Редактирование пользователя из таблицы Администрирование → Пользователи.
@@ -63,6 +63,7 @@ export function UserEditModal({
   const [siteId, setSiteId] = useState<string | null>(null);
   const [siteIds, setSiteIds] = useState<string[]>([]);
   const [contractorCustomerId, setContractorCustomerId] = useState<string | null>(null);
+  const [responsiblePersonId, setResponsiblePersonId] = useState<string | null>(null);
   const [phone, setPhone] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [pwdOpen, setPwdOpen] = useState(false);
@@ -79,6 +80,7 @@ export function UserEditModal({
     setSiteId(user.siteId);
     setSiteIds(user.siteIds ?? []);
     setContractorCustomerId(user.contractorCustomerId);
+    setResponsiblePersonId(user.responsiblePersonId ?? null);
     setPhone(user.phone ?? '');
     setIsActive(user.isActive);
     setPwdOpen(false);
@@ -94,6 +96,12 @@ export function UserEditModal({
       onClose();
     },
     onError: (err: Error) => {
+      // Привязка к МОЛ или подрядчику: сервер объясняет сам (занята запись, нет привязки).
+      const binding = bindingErrorText(err);
+      if (binding) {
+        message.error(binding);
+        return;
+      }
       if (err instanceof ApiError && err.status === 409) {
         message.error('Этот email уже занят');
         return;
@@ -135,8 +143,9 @@ export function UserEditModal({
       // Объекты наблюдателя. Для других ролей не шлём: уходя из роли
       // наблюдателя, список сервер очистит сам.
       ...(role === 'observer' ? { siteIds } : {}),
-      // contractor привязан к подрядчику; для остальных ролей — null.
-      contractorCustomerId: role === 'contractor' ? contractorCustomerId : null,
+      // Подрядчик (contractor и Пользователь-подрядчик) и запись МОЛ (Пользователь-МОЛ,
+      // менеджер) — по итоговой роли; лишнее — null.
+      ...holderBindingsFor({ role, siteId, siteIds, contractorCustomerId, responsiblePersonId }),
       phone: phone.trim() ? phone.trim() : null,
       isActive,
     };
@@ -199,12 +208,13 @@ export function UserEditModal({
           />
         </Form.Item>
         <UserScopeFields
-          value={{ role, siteId, siteIds, contractorCustomerId }}
+          value={{ role, siteId, siteIds, contractorCustomerId, responsiblePersonId }}
           onChange={(v) => {
             setRole(v.role);
             setSiteId(v.siteId);
             setSiteIds(v.siteIds);
             setContractorCustomerId(v.contractorCustomerId);
+            setResponsiblePersonId(v.responsiblePersonId);
           }}
           sites={sites}
           customerCps={customerCps}

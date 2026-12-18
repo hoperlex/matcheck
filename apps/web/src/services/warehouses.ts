@@ -9,6 +9,7 @@ import type {
   WarehousePositionsResponse,
   WarehouseSettings,
   WarehouseTrailResponse,
+  WarehouseTransferOptions,
   WarehouseUpload,
   WarehouseUploadCreateInput,
   WarehouseUploadParseResponse,
@@ -53,7 +54,11 @@ export const warehousesKeys = {
   history: (holder: string, q: object) => [WAREHOUSES_KEY, 'history', holder, q] as const,
   trail: (holder: string, key: string) => [WAREHOUSES_KEY, 'trail', holder, key] as const,
   uploads: (holder: string) => [WAREHOUSES_KEY, 'uploads', holder] as const,
+  transferOptions: [WAREHOUSES_KEY, 'me', 'transfer-options'] as const,
 };
+
+/** Держатель «Моих материалов» в ключах кэша: свой, отдельный от адресных держателей. */
+export const ME_HOLDER = 'me';
 
 export const warehousesApi = {
   settings: () => api.get<WarehouseSettings>('/warehouses/settings'),
@@ -78,6 +83,12 @@ export const warehousesApi = {
   saveUpload: (holder: string, body: WarehouseUploadCreateInput) =>
     api.post<WarehouseUpload>(`/warehouses/holders/${encodeURIComponent(holder)}/uploads`, body),
   cancelUpload: (id: string) => api.post<WarehouseUpload>(`/warehouses/uploads/${id}/cancel`, {}),
+  // «Мои материалы»: держатель — из привязки учётки (сервер), в адресе его нет.
+  me: (q: PositionsFilter) => api.get<WarehouseHolderResponse>(`/warehouses/me${qs(q)}`),
+  meHistory: (q: { from?: string; to?: string; siteId?: string[]; q?: string; limit?: number; offset?: number }) =>
+    api.get<WarehouseHistoryResponse>(`/warehouses/me/history${qs(q)}`),
+  meTrail: (key: string) => api.get<WarehouseTrailResponse>(`/warehouses/me/trail${qs({ key })}`),
+  transferOptions: () => api.get<WarehouseTransferOptions>('/warehouses/me/transfer-options'),
 };
 
 export async function downloadUploadTemplate(): Promise<void> {

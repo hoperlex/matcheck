@@ -15,5 +15,14 @@ import { useAuthStore } from '../stores/auth';
  * без сети.
  */
 export function localCacheEnabled(): boolean {
-  return useAuthStore.getState().user?.role !== 'observer';
+  return !noLocalCacheRole(useAuthStore.getState().user?.role);
+}
+
+/**
+ * Роли без локальной базы: наблюдатель (см. выше) и «Пользователь» (склады) — он видит
+ * только свои материалы и заявки, офлайн-работы у него нет, а снимок чужого после
+ * смены привязки был бы утечкой.
+ */
+export function noLocalCacheRole(role: string | undefined): boolean {
+  return role === 'observer' || role === 'member';
 }

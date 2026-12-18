@@ -132,6 +132,25 @@ export default function AdminUsersPage() {
       ),
   });
   const customerCps = customerCpQuery.data?.items ?? [];
+  // Записи МОЛ — подпись привязки Пользователя и менеджера (тот же ключ кэша, что у выбора МОЛ).
+  const molQuery = useQuery({
+    queryKey: ['responsible-persons', 'active'],
+    queryFn: () =>
+      api.get<{ items: { id: string; fullName: string }[]; total: number }>(
+        '/responsible-persons?activeOnly=true&limit=500',
+      ),
+  });
+  const molName = (id: string) =>
+    molQuery.data?.items.find((m) => m.id === id)?.fullName ?? 'МОЛ в архиве';
+  /** Чьи материалы видит учётка: «МОЛ: …» или «Подрядчик: …»; null — не привязана. */
+  const holderLabel = (row: UserDto): string | null => {
+    if (row.responsiblePersonId) return `МОЛ: ${molName(row.responsiblePersonId)}`;
+    if (row.role === 'member' && row.contractorCustomerId) {
+      const cp = customerCps.find((c) => c.id === row.contractorCustomerId);
+      return `Подрядчик: ${cp?.name ?? '—'}`;
+    }
+    return null;
+  };
   // Состояние сброса пароля: заявки от людей и выданные ссылки. Намеренно
   // отдельным запросом, а не полями в UserDto — тот DTO ходит в мобильное
   // приложение, и админская механика ему не нужна. Ни токенов, ни URL здесь
@@ -288,6 +307,17 @@ export default function AdminUsersPage() {
   // Записи справочника без валидного ИНН задизейблены: скоуп по ИНН вернёт
   // пусто, подрядчик увидел бы пустоту.
   const renderContractorCell = (row: UserDto) => {
+    // Пользователь и менеджер с записью МОЛ: привязка — текстом, меняется в окне правки
+    // (у Пользователя она одна из двух, и сервер сверяет обе сразу).
+    if (row.role === 'member' || row.role === 'manager') {
+      const label = holderLabel(row);
+      if (label) return <Typography.Text>{label}</Typography.Text>;
+      return row.role === 'member' ? (
+        <Tag color="orange">не привязан</Tag>
+      ) : (
+        <Typography.Text type="secondary">—</Typography.Text>
+      );
+    }
     if (row.role !== 'contractor') {
       return <Typography.Text type="secondary">—</Typography.Text>;
     }
@@ -402,14 +432,14 @@ export default function AdminUsersPage() {
             },
           },
           {
-            title: 'Подрядчик',
+            title: 'Подрядчик / МОЛ',
             dataIndex: 'contractorCustomerId',
             render: (_: unknown, row: UserDto) => renderContractorCell(row),
             tools: {
               text: (row) =>
                 row.role === 'contractor'
                   ? (customerCps.find((c) => c.id === row.contractorCustomerId)?.name ?? null)
-                  : null,
+                  : holderLabel(row),
             },
           },
           {

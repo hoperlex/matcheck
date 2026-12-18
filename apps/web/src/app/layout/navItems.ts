@@ -7,8 +7,9 @@ import {
   FileTextOutlined,
   InboxOutlined,
   SafetyOutlined,
+  UserOutlined,
 } from '@ant-design/icons';
-import type { PageGroup, UserRole } from '@matcheck/contracts';
+import type { PageGroup, UserDto, UserRole } from '@matcheck/contracts';
 import { canViewGroup, type PermissionSet } from '../../shared/utils/permissions';
 
 export type NavItem = {
@@ -127,5 +128,42 @@ export function filterByPermissions(perms: PermissionSet | null, role?: UserRole
  * цикл вместо интерфейса.
  */
 export function homePath(perms: PermissionSet | null, role?: UserRole): string | null {
+  // «Пользователь» вне матрицы: у него ровно один раздел.
+  if (role === 'member') return MY_MATERIALS_PATH;
   return filterByPermissions(perms, role)[0]?.path ?? null;
+}
+
+// ─── «Мои материалы» (склады, этап Э5) ─────────────────────────────────────
+
+export const MY_MATERIALS_PATH = '/my-materials';
+
+/** Пункт меню без раздела матрицы: его видимость решает привязка учётки, а не права. */
+export type MenuItem = Pick<NavItem, 'key' | 'label' | 'path' | 'icon'>;
+
+const MY_MATERIALS_ITEM: MenuItem = {
+  key: 'my-materials',
+  label: 'Мои материалы',
+  path: MY_MATERIALS_PATH,
+  icon: UserOutlined,
+};
+
+/**
+ * Есть ли у учётки «Мои материалы»: у «Пользователя» — всегда (без привязки страница
+ * объяснит, что делать), у остальных — если к учётке привязана запись МОЛ.
+ */
+export function hasMyMaterials(
+  user: Pick<UserDto, 'role' | 'responsiblePersonId'> | null | undefined,
+): boolean {
+  return !!user && (user.role === 'member' || !!user.responsiblePersonId);
+}
+
+/** Меню: «Мои материалы» первым (если есть), затем разделы по правам. Пользователю — только свой. */
+export function menuItems(
+  perms: PermissionSet | null,
+  user: Pick<UserDto, 'role' | 'responsiblePersonId'> | null | undefined,
+): MenuItem[] {
+  if (!user) return [];
+  const own = hasMyMaterials(user) ? [MY_MATERIALS_ITEM] : [];
+  if (user.role === 'member') return own;
+  return [...own, ...filterByPermissions(perms, user.role)];
 }
