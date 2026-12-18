@@ -589,13 +589,29 @@ export type HoldersParams = LedgerFilter & {
   offset: number;
 };
 
+type TransitRaw = {
+  transferId: string;
+  displayId: number | string;
+  fromSiteId: string;
+  fromSiteCode: string;
+  fromSiteName: string;
+  toSiteId: string;
+  toSiteCode: string;
+  toSiteName: string;
+  counter: string | null;
+  shippedAt: string | null;
+  arrived: boolean | null;
+  positions: number | string;
+};
+
 type HolderAggRow = {
   holder: string;
   positions: number;
   sites: { id: string; code: string; name: string; positions: number }[] | null;
-  out_transit: { transferId: string; displayId: number }[] | null;
-  in_transit: { transferId: string; displayId: number }[] | null;
+  out_transit: TransitRaw[] | null;
+  in_transit: TransitRaw[] | null;
   last_at: Date | string | null;
+  last_kind: WarehouseHolderRow['lastMovementKind'];
 };
 
 export async function loadHolders(
@@ -603,30 +619,46 @@ export async function loadHolders(
   p: HoldersParams,
 ): Promise<{ items: WarehouseHolderRow[]; total: number }> {
   const kindLike = p.kind === 'mol' ? 'mol:%' : 'contractor%';
-  // Входящие в пути: заявки, где держатель — получатель, отгружено, не принято к end.
+  const transitJson = (counter: SQL) => sql`json_build_object(
+      'transferId', x.transfer_id, 'displayId', x.display_id,
+      'fromSiteId', fs.id, 'fromSiteCode', fs.code, 'fromSiteName', fs.name,
+      'toSiteId', tsi.id, 'toSiteCode', tsi.code, 'toSiteName', tsi.name,
+      'counter', ${counter}, 'shippedAt', x.shipped_at, 'arrived', x.arrived, 'positions', x.positions)`;
   const q = sql`
     WITH ${ledgerCtes(p)}, ${anchorsCte('anchors_end', p.end)},
          ${balanceCte('bal_end', 'anchors_end', p.start, p.end)},
          ${transitCte({ ...p, siteIds: null }, 'transit_all')},
-    -- Исходящие в пути — по объекту отправителя, входящие — по объекту получателя.
-    transit AS (
-      SELECT * FROM transit_all x
-       ${p.siteIds ? sql`WHERE x.site_id = ANY(${uuidArr(p.siteIds)})` : sql``}
+    -- Одна строка на перемещение в пути: стороны, когда отгружено, прибыло ли, позиций.
+    transit_tr AS (
+      SELECT x.transfer_id, x.display_id,
+             min(x.shipped_at) AS shipped_at, bool_or(x.arrived) AS arrived,
+             count(DISTINCT x.key)::int AS positions,
+             t.from_site_id, t.to_site_id,
+             CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.from_mol_id
+                  ELSE 'contractor:' || t.contractor_customer_id END AS from_holder,
+             CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.to_mol_id
+                  ELSE 'contractor:' || t.contractor_customer_id END AS to_holder
+        FROM transit_all x JOIN transfers t ON t.id = x.transfer_id
+       GROUP BY x.transfer_id, x.display_id, t.from_site_id, t.to_site_id, t.owner_kind,
+                t.from_mol_id, t.to_mol_id, t.contractor_customer_id
+    ),
+    -- Отправленные — по объекту отправителя, ожидаемые — по объекту получателя.
+    transit_out AS (
+      SELECT * FROM transit_tr
+       ${p.siteIds ? sql`WHERE from_site_id = ANY(${uuidArr(p.siteIds)})` : sql``}
     ),
     transit_in AS (
-      SELECT DISTINCT CASE WHEN t.owner_kind = 'mol' THEN 'mol:' || t.to_mol_id
-                           ELSE 'contractor:' || t.contractor_customer_id END AS holder,
-             x.transfer_id, x.display_id
-        FROM transit_all x JOIN transfers t ON t.id = x.transfer_id
-       ${p.siteIds ? sql`WHERE t.to_site_id = ANY(${uuidArr(p.siteIds)})` : sql``}
+      SELECT * FROM transit_tr
+       ${p.siteIds ? sql`WHERE to_site_id = ANY(${uuidArr(p.siteIds)})` : sql``}
     ),
+    -- Последняя запись книги держателя; в одну секунду движение важнее загрузки.
     last_move AS (
-      SELECT e.holder, max(e.at) AS at
+      SELECT DISTINCT ON (e.holder) e.holder, e.at, e.kind
         FROM entries e LEFT JOIN anchors_end a ON a.holder = e.holder
        WHERE e.at < ${ts(p.end)}
          AND CASE WHEN e.kind = 'upload' THEN e.upload_id = a.upload_id
                   ELSE e.at >= COALESCE(a.at, ${ts(p.start)}) END
-       GROUP BY e.holder
+       ORDER BY e.holder, e.at DESC, CASE WHEN e.kind = 'upload' THEN 1 ELSE 0 END
     ),
     per_site AS (
       SELECT b.holder, s.id, s.code, s.name, count(*)::int AS positions
@@ -636,8 +668,8 @@ export async function loadHolders(
     ),
     holders AS (
       SELECT holder FROM per_site
-      UNION SELECT holder FROM transit
-      UNION SELECT holder FROM transit_in
+      UNION SELECT from_holder FROM transit_out
+      UNION SELECT to_holder FROM transit_in
       ${p.includeEmpty ? sql`UNION SELECT holder FROM last_move` : sql``}
     )
     SELECT h.holder,
@@ -645,38 +677,53 @@ export async function loadHolders(
            (SELECT json_agg(json_build_object('id', ps.id, 'code', ps.code, 'name', ps.name,
                      'positions', ps.positions) ORDER BY ps.code)
               FROM per_site ps WHERE ps.holder = h.holder) AS sites,
-           (SELECT json_agg(DISTINCT jsonb_build_object('transferId', x.transfer_id, 'displayId', x.display_id))
-              FROM transit x WHERE x.holder = h.holder) AS out_transit,
-           (SELECT json_agg(DISTINCT jsonb_build_object('transferId', x.transfer_id, 'displayId', x.display_id))
-              FROM transit_in x WHERE x.holder = h.holder) AS in_transit,
-           (SELECT lm.at FROM last_move lm WHERE lm.holder = h.holder) AS last_at
+           (SELECT json_agg(${transitJson(sql`x.to_holder`)} ORDER BY x.display_id)
+              FROM transit_out x JOIN sites fs ON fs.id = x.from_site_id JOIN sites tsi ON tsi.id = x.to_site_id
+             WHERE x.from_holder = h.holder) AS out_transit,
+           (SELECT json_agg(${transitJson(sql`x.from_holder`)} ORDER BY x.display_id)
+              FROM transit_in x JOIN sites fs ON fs.id = x.from_site_id JOIN sites tsi ON tsi.id = x.to_site_id
+             WHERE x.to_holder = h.holder) AS in_transit,
+           lm.at AS last_at, lm.kind AS last_kind
       FROM holders h
+      LEFT JOIN last_move lm ON lm.holder = h.holder
      WHERE h.holder LIKE ${kindLike}`;
   const all = await rows<HolderAggRow>(ex, q);
-  const names = await loadHolderNames(ex, all.map((r) => r.holder));
+  const refs = new Set<string>();
+  for (const r of all) {
+    refs.add(r.holder);
+    for (const t of [...(r.out_transit ?? []), ...(r.in_transit ?? [])]) if (t.counter) refs.add(t.counter);
+  }
+  const names = await loadHolderNames(ex, [...refs]);
   const needle = p.q?.trim().toLowerCase().replace(/ё/g, 'е');
   const filtered = all
     .map((r) => ({ r, h: names.get(r.holder)! }))
     .filter(({ h }) => !needle || h.name.toLowerCase().replace(/ё/g, 'е').includes(needle))
     .sort((a, b) => a.h.name.localeCompare(b.h.name, 'ru'));
   const page = filtered.slice(p.offset, p.offset + p.limit);
+  const transit = (list: TransitRaw[] | null, self: string) =>
+    (list ?? []).map((t) => ({
+      transferId: t.transferId,
+      displayId: Number(t.displayId),
+      fromSite: { id: t.fromSiteId, code: t.fromSiteCode, name: t.fromSiteName },
+      toSite: { id: t.toSiteId, code: t.toSiteCode, name: t.toSiteName },
+      // Перемещение подрядчика между его объектами: вторая сторона — он сам.
+      counterHolder: t.counter && t.counter !== self ? (names.get(t.counter) ?? null) : null,
+      shippedAt: t.shippedAt ? new Date(t.shippedAt).toISOString() : null,
+      arrived: Boolean(t.arrived),
+      positions: Number(t.positions),
+    }));
   return {
     total: filtered.length,
     items: page.map(({ r, h }) => ({
       ...h,
       sites: (r.sites ?? []).map((s) => ({ ...s, positions: Number(s.positions) })),
       positions: Number(r.positions),
-      inTransitOut: sortTransfers(r.out_transit),
-      inTransitIn: sortTransfers(r.in_transit),
+      inTransitOut: transit(r.out_transit, r.holder),
+      inTransitIn: transit(r.in_transit, r.holder),
       lastMovementAt: r.last_at ? new Date(r.last_at).toISOString() : null,
+      lastMovementKind: r.last_kind ?? null,
     })),
   };
-}
-
-function sortTransfers(v: { transferId: string; displayId: number }[] | null) {
-  return (v ?? [])
-    .map((x) => ({ transferId: x.transferId, displayId: Number(x.displayId) }))
-    .sort((a, b) => a.displayId - b.displayId);
 }
 
 // ─── Записи книги: история держателя и путь материала ──────────────────────
