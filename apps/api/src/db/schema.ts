@@ -47,6 +47,8 @@ export const userRoleEnum = pgEnum('user_role', [
   'contractor',
   'monitor',
   'observer',
+  // «Пользователь» (склады, 0174): МОЛ или сотрудник подрядчика, видит свои материалы.
+  'member',
 ]);
 export const shipmentKindEnum = pgEnum('shipment_kind', [
   'contractor',
@@ -148,6 +150,12 @@ export const users = pgTable(
       () => customerCounterparties.id,
       { onDelete: 'set null' },
     ),
+    // Запись справочника МОЛ, чьи материалы видит учётка (0175): роль member — МОЛ,
+    // менеджеру — «Мои материалы». Одна запись — одна учётка (частичный UNIQUE).
+    // RESTRICT: запись МОЛ с учёткой API удалять не даёт (409), а не теряет привязку.
+    responsiblePersonId: uuid('responsible_person_id').references(() => responsiblePersons.id, {
+      onDelete: 'restrict',
+    }),
     passwordChangedAt: timestamp('password_changed_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -176,6 +184,17 @@ export const users = pgTable(
     index('users_contractor_customer_idx')
       .on(t.contractorCustomerId)
       .where(sql`${t.contractorCustomerId} is not null`),
+    uniqueIndex('users_responsible_person_unique')
+      .on(t.responsiblePersonId)
+      .where(sql`${t.responsiblePersonId} is not null`),
+    check(
+      'users_binding_single_chk',
+      sql`${t.responsiblePersonId} IS NULL OR ${t.contractorCustomerId} IS NULL`,
+    ),
+    check(
+      'users_member_binding_chk',
+      sql`${t.role} <> 'member' OR NOT ${t.isActive} OR ${t.responsiblePersonId} IS NOT NULL OR ${t.contractorCustomerId} IS NOT NULL`,
+    ),
   ],
 );
 

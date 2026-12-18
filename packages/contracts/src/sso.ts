@@ -219,6 +219,9 @@ export const IdentityCreateUserBodySchema = z.object({
   siteId: z.string().uuid().nullable().optional(),
   siteIds: z.array(z.string().uuid()).max(200).optional(),
   contractorCustomerId: z.string().uuid().nullable().optional(),
+  // Роль member: «Это МОЛ: …» (или подрядчик выше). Учётка создаётся активной,
+  // поэтому без привязки — 400.
+  responsiblePersonId: z.string().uuid().nullable().optional(),
   phone: PhoneSchema,
 });
 export type IdentityCreateUserBody = z.infer<typeof IdentityCreateUserBodySchema>;

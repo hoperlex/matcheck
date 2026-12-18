@@ -9,6 +9,7 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   contractor: 'Подрядчик',
   monitor: 'Мониторинг',
   observer: 'Наблюдатель',
+  member: 'Пользователь',
 };
 
 export function roleLabel(role: UserRole): string {

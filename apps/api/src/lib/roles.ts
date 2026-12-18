@@ -14,7 +14,7 @@ import type { UserRole } from '@matcheck/contracts';
  * независимо, и её расхождение с этим списком обязано быть видно как падение
  * теста, а не как общий импорт, который «сходится» сам с собой.
  */
-export const WEB_ONLY_ROLES: readonly UserRole[] = ['contractor', 'monitor', 'observer'];
+export const WEB_ONLY_ROLES: readonly UserRole[] = ['contractor', 'monitor', 'observer', 'member'];
 
 export function isWebOnlyRole(role: string): boolean {
   return (WEB_ONLY_ROLES as readonly string[]).includes(role);
@@ -29,4 +29,14 @@ export const MATRIX_ONLY_ROLES: readonly UserRole[] = ['observer'];
 
 export function isMatrixOnlyRole(role: string): boolean {
   return (MATRIX_ONLY_ROLES as readonly string[]).includes(role);
+}
+
+/**
+ * «Пользователь» (склады): доступ — только разрешающий список маршрутов
+ * (lib/permissions/member-routes.ts), матрица и allow-list ролей его не судят.
+ * Смена роли в такую или из такой, как и смена привязки (МОЛ или подрядчик),
+ * гасит сессии: набор видимых данных меняется целиком.
+ */
+export function isMemberRole(role: string): boolean {
+  return role === 'member';
 }

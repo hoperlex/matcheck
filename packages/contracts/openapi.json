@@ -67,7 +67,8 @@
           "inspector_kpp",
           "contractor",
           "monitor",
-          "observer"
+          "observer",
+          "member"
         ]
       },
       "UserDto": {
@@ -88,7 +89,8 @@
               "inspector_kpp",
               "contractor",
               "monitor",
-              "observer"
+              "observer",
+              "member"
             ]
           },
           "isActive": {
@@ -109,6 +111,13 @@
             }
           },
           "contractorCustomerId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "responsiblePersonId": {
             "type": [
               "string",
               "null"
@@ -204,7 +213,8 @@
                   "inspector_kpp",
                   "contractor",
                   "monitor",
-                  "observer"
+                  "observer",
+                  "member"
                 ]
               },
               "isActive": {
@@ -225,6 +235,13 @@
                 }
               },
               "contractorCustomerId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "responsiblePersonId": {
                 "type": [
                   "string",
                   "null"

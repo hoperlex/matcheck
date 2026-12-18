@@ -1212,6 +1212,20 @@
       "when": 1800100000000,
       "tag": "0173_warehouse",
       "breakpoints": true
+    },
+    {
+      "idx": 174,
+      "version": "7",
+      "when": 1800200000000,
+      "tag": "0174_user_role_member",
+      "breakpoints": true
+    },
+    {
+      "idx": 175,
+      "version": "7",
+      "when": 1800300000000,
+      "tag": "0175_user_member_binding",
+      "breakpoints": true
     }
   ]
 }

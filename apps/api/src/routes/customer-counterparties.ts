@@ -13,6 +13,7 @@ import {
   ErrorResponseSchema,
 } from '@matcheck/contracts';
 import { customerCounterparties } from '../db/schema.js';
+import { boundHolders } from '../domain/users/holder-binding.js';
 import type { AuthUser } from '../plugins/auth.js';
 import {
   applyCardSites,
@@ -201,6 +202,15 @@ export async function customerCounterpartyRoutes(rawApp: FastifyInstance): Promi
       schema: { params: z.object({ id: z.string().uuid() }) },
     },
     async (req, reply) => {
+      // Подрядчик, к которому привязан Пользователь (склады), не удаляется: учётка
+      // потеряла бы свои материалы. Сначала снять привязку в «Пользователях».
+      const bound = (await boundHolders(app.db, 'contractor', [req.params.id])).get(req.params.id);
+      if (bound) {
+        return reply.code(409).send({
+          error: 'contractor_bound',
+          message: `К подрядчику привязана учётка ${bound} — сначала снимите привязку в «Пользователях»`,
+        });
+      }
       // Связи с объектами (customer_counterparty_sites) уходят каскадом.
       const deleted = await app.db
         .delete(customerCounterparties)
@@ -218,15 +228,22 @@ export async function customerCounterpartyRoutes(rawApp: FastifyInstance): Promi
       schema: { body: BulkDeleteRequestSchema, response: { 200: BulkDeleteResponseSchema } },
     },
     async (req) => {
-      const ids = req.body.ids;
-      const deletedRows = await app.db
-        .delete(customerCounterparties)
-        .where(inArray(customerCounterparties.id, ids))
-        .returning({ id: customerCounterparties.id });
+      // Подрядчики с привязанным Пользователем (склады) не удаляются — has_references.
+      const bound = await boundHolders(app.db, 'contractor', req.body.ids);
+      const ids = req.body.ids.filter((id) => !bound.has(id));
+      const deletedRows = ids.length
+        ? await app.db
+            .delete(customerCounterparties)
+            .where(inArray(customerCounterparties.id, ids))
+            .returning({ id: customerCounterparties.id })
+        : [];
       const deletedSet = new Set(deletedRows.map((r) => r.id));
-      const skipped = ids
-        .filter((id) => !deletedSet.has(id))
-        .map((id) => ({ id, reason: 'not_found' as const }));
+      const skipped = [
+        ...[...bound.keys()].map((id) => ({ id, reason: 'has_references' as const })),
+        ...ids
+          .filter((id) => !deletedSet.has(id))
+          .map((id) => ({ id, reason: 'not_found' as const })),
+      ];
       return { deleted: Array.from(deletedSet), skipped };
     },
   );

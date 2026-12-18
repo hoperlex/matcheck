@@ -111,7 +111,9 @@ describe('пустая таблица overrides ≡ система без мат
     // «поведения до». Список ниже обязан оставаться исчерпывающим: добавили
     // роль, не внеся её ни сюда, ни в LEGACY_ROLES — тест заставит решить, к
     // какому классу она относится.
-    expect(MANAGED_ROLES.filter((r) => !LEGACY_ROLES.includes(r))).toEqual(['observer']);
+    // member («Пользователь», склады) вне матрицы вовсе: его доступ проверяет
+    // permissions-member.test.ts (разрешающий список при обоих значениях флага).
+    expect(MANAGED_ROLES.filter((r) => !LEGACY_ROLES.includes(r))).toEqual(['observer', 'member']);
   });
 
   it('вне сравнения остаётся только публичный периметр', async () => {

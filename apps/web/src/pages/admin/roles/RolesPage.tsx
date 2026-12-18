@@ -51,7 +51,9 @@ import {
   type Matrix,
 } from './matrixDraft';
 
-const ROLE_TABS: UserRole[] = ['admin', ...MANAGED_ROLES];
+// «Пользователь» (member) вне матрицы: его доступ — разрешающий список маршрутов на
+// сервере, выдать ему права разделов нельзя, и вкладка была бы пустой и запертой.
+const ROLE_TABS: UserRole[] = ['admin', ...MANAGED_ROLES.filter((r) => r !== 'member')];
 
 /**
  * Отказ из-за чужой правки: ячейку или роль успел изменить другой

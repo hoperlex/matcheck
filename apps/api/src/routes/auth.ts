@@ -58,10 +58,11 @@ const env = loadEnv();
 type UserRow = {
   id: string;
   email: string;
-  role: 'admin' | 'manager' | 'inspector_kpp' | 'contractor' | 'monitor' | 'observer';
+  role: 'admin' | 'manager' | 'inspector_kpp' | 'contractor' | 'monitor' | 'observer' | 'member';
   isActive: boolean;
   siteId: string | null;
   contractorCustomerId: string | null;
+  responsiblePersonId?: string | null;
   phone: string | null;
   fullName: string | null;
   createdAt: Date;
@@ -78,6 +79,9 @@ function userToDto(u: UserRow, siteIds: string[]) {
     // запрашивать их незачем.
     siteIds: u.role === 'observer' ? siteIds : [],
     contractorCustomerId: u.contractorCustomerId,
+    // Привязка к записи МОЛ — только если стоит: у учёток планшета её не бывает, и
+    // ответ входа планшету остаётся прежним до байта.
+    ...(u.responsiblePersonId ? { responsiblePersonId: u.responsiblePersonId } : {}),
     phone: u.phone,
     fullName: u.fullName,
     createdAt: u.createdAt.toISOString(),
@@ -209,7 +213,9 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
         .values({
           email,
           passwordHash,
-          role: 'manager',
+          // Новая регистрация — «Пользователь» (склады, решение владельца 17.12): неактивен,
+          // пока админ не включит его и не укажет, чьи материалы ему видны.
+          role: 'member',
           isActive: false,
           fullName: trimmedFullName,
         })

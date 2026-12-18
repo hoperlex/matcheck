@@ -25,7 +25,13 @@ import { loadUserSiteIds, replaceUserSites } from '../../domain/auth/user-sites.
 import { hashPassword } from '../../domain/auth/password.js';
 import { applyPasswordHash } from '../../domain/auth/apply-password.js';
 import { publishEvent } from '../events.js';
-import { isMatrixOnlyRole, isWebOnlyRole } from '../../lib/roles.js';
+import { isMatrixOnlyRole, isMemberRole, isWebOnlyRole } from '../../lib/roles.js';
+import {
+  isMolBindingTaken,
+  resolveHolderBinding,
+  rolesWithContractorBinding,
+  rolesWithMolBinding,
+} from '../../domain/users/holder-binding.js';
 
 function dto(u: typeof users.$inferSelect, siteIds: string[] = []) {
   return {
@@ -37,6 +43,7 @@ function dto(u: typeof users.$inferSelect, siteIds: string[] = []) {
     // Объекты наблюдателя; у остальных ролей строк в user_sites нет.
     siteIds: u.role === 'observer' ? siteIds : [],
     contractorCustomerId: u.contractorCustomerId,
+    responsiblePersonId: u.responsiblePersonId,
     phone: u.phone,
     fullName: u.fullName,
     createdAt: u.createdAt.toISOString(),
@@ -226,13 +233,20 @@ export async function userAdminRoutes(rawApp: FastifyInstance): Promise<void> {
         patch.siteId = req.body.siteId;
       }
 
-      // Симметрично siteId: привязка к подрядчику только у роли contractor.
-      // При смене роли на другую (в т.ч. monitor) — обнуляем: monitor ни к чему
-      // не привязан, видит все объекты.
-      if (nextRole !== 'contractor') {
+      // Симметрично siteId: привязка к подрядчику только у роли contractor и у
+      // Пользователя-подрядчика (member). При смене роли на другую (в т.ч. monitor) —
+      // обнуляем: monitor ни к чему не привязан, видит все объекты.
+      if (!rolesWithContractorBinding(nextRole)) {
         patch.contractorCustomerId = null;
       } else if (req.body.contractorCustomerId !== undefined) {
         patch.contractorCustomerId = req.body.contractorCustomerId;
+      }
+      // Привязка к записи МОЛ — у Пользователя-МОЛ и у менеджера («Мои материалы»).
+      // Окончательно её проверяет resolveHolderBinding в транзакции записи.
+      if (!rolesWithMolBinding(nextRole)) {
+        patch.responsiblePersonId = null;
+      } else if (req.body.responsiblePersonId !== undefined) {
+        patch.responsiblePersonId = req.body.responsiblePersonId;
       }
 
       // Объекты наблюдателя — только у итоговой роли observer. Уходит из роли —
@@ -265,28 +279,63 @@ export async function userAdminRoutes(rawApp: FastifyInstance): Promise<void> {
         }
       }
 
-      const result = await app.db.transaction(async (tx) => {
-        const [row] = await tx
-          .update(users)
-          .set(patch)
-          .where(eq(users.id, req.params.id))
-          .returning();
-        if (!row) return null;
-        const sitesChanged =
-          nextSiteIds !== null ? await replaceUserSites(tx, row.id, nextSiteIds) : false;
-        const siteIds =
-          row.role === 'observer'
-            ? (
-                await tx
-                  .select({ siteId: userSites.siteId })
-                  .from(userSites)
-                  .where(eq(userSites.userId, row.id))
-              )
-                .map((r) => r.siteId)
-                .sort()
-            : [];
-        return { row, sitesChanged, siteIds };
-      });
+      let result;
+      try {
+        result = await app.db.transaction(async (tx) => {
+          // Держатель материалов: роль, включённость и обе привязки — итоговые, с учётом
+          // этого же запроса. Запись МОЛ держится заблокированной до конца транзакции.
+          const holder = await resolveHolderBinding(tx, {
+            role: nextRole,
+            isActive: patch.isActive ?? existing.isActive,
+            userId: existing.id,
+            currentResponsiblePersonId: existing.responsiblePersonId,
+            responsiblePersonId:
+              patch.responsiblePersonId !== undefined
+                ? patch.responsiblePersonId
+                : existing.responsiblePersonId,
+            contractorCustomerId:
+              patch.contractorCustomerId !== undefined
+                ? patch.contractorCustomerId
+                : existing.contractorCustomerId,
+          });
+          patch.responsiblePersonId = holder.responsiblePersonId;
+          patch.contractorCustomerId = holder.contractorCustomerId;
+          const [row] = await tx
+            .update(users)
+            .set(patch)
+            .where(eq(users.id, req.params.id))
+            .returning();
+          if (!row) return null;
+          const sitesChanged =
+            nextSiteIds !== null ? await replaceUserSites(tx, row.id, nextSiteIds) : false;
+          const siteIds =
+            row.role === 'observer'
+              ? (
+                  await tx
+                    .select({ siteId: userSites.siteId })
+                    .from(userSites)
+                    .where(eq(userSites.userId, row.id))
+                )
+                  .map((r) => r.siteId)
+                  .sort()
+              : [];
+          return { row, sitesChanged, siteIds };
+        });
+      } catch (err) {
+        if (err instanceof IdentityError) {
+          return reply.code(err.status as 400 | 409).send({
+            error: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          });
+        }
+        if (isMolBindingTaken(err)) {
+          return reply
+            .code(409)
+            .send({ error: 'mol_taken', message: 'Запись МОЛ уже привязана к другой учётке' });
+        }
+        throw err;
+      }
       if (!result) return reply.code(404).send({ error: 'not_found' });
       const updated = result.row;
 
@@ -307,9 +356,20 @@ export async function userAdminRoutes(rawApp: FastifyInstance): Promise<void> {
       // покрывает (обе стороны... точнее, целевая роль не web-only), и без этой ветки
       // откат роли оставил бы живые сессии — тот самый случай, ради которого перед
       // возвратом старого кода приходится деактивировать людей вручную.
+      //
+      // Пользователь (member) — в обе стороны, как observer: его набор доступного свой
+      // целиком. И смена его привязки (МОЛ или подрядчик): открытая вкладка держит
+      // материалы прежнего держателя. Повтор того же запроса ничего не меняет и сессии
+      // не трогает — сравниваются сохранённые значения, а не присланные.
+      const holderChanged =
+        isMemberRole(nextRole) &&
+        (updated.responsiblePersonId !== existing.responsiblePersonId ||
+          updated.contractorCustomerId !== existing.contractorCustomerId);
       const roleClassChanged =
         (isWebOnlyRole(nextRole) && !isWebOnlyRole(existing.role)) ||
-        isMatrixOnlyRole(nextRole) !== isMatrixOnlyRole(existing.role);
+        isMatrixOnlyRole(nextRole) !== isMatrixOnlyRole(existing.role) ||
+        isMemberRole(nextRole) !== isMemberRole(existing.role) ||
+        holderChanged;
       // Смена объектов наблюдателя тоже гасит его сессии. Сервер читает список
       // на каждом запросе, так что доступ меняется и без этого; но открытая
       // вкладка держит в памяти и в IndexedDB данные прежних объектов, а

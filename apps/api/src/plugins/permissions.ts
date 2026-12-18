@@ -7,7 +7,8 @@ import { createMatrixStore, type MatrixStore } from '../lib/permissions/store.js
 import { lookupRule, type RouteRule } from '../lib/permissions/route-map.js';
 import { collectRouteRoles, type RouteRolesMap } from '../lib/permissions/route-roles.js';
 import { judgeCells, judgeRuleCells, matrixCellsOf } from '../lib/permissions/rule-cells.js';
-import { isMatrixOnlyRole, isWebOnlyRole } from '../lib/roles.js';
+import { isMatrixOnlyRole, isMemberRole, isWebOnlyRole } from '../lib/roles.js';
+import { memberRouteAllowed } from '../lib/permissions/member-routes.js';
 import { siteScopeOf } from '../lib/site-scope.js';
 import { siteScopeMarkOf } from '../lib/permissions/site-scope-map.js';
 
@@ -71,6 +72,29 @@ export default fp(async (app) => {
   app.decorate('permissions', Object.assign(store, { enforced, routeRoles }));
 
   /**
+   * «Пользователь» (member): только разрешающий список маршрутов и самообслуживание
+   * (lib/permissions/member-routes.ts). Матрица, read-only-гард и allow-list ролей
+   * его не судят — ниже он пропускается во всех хуках, а здесь решается целиком.
+   *
+   * Первый хук и до раннего выхода по флагу: доступ не должен зависеть ни от
+   * PERMISSIONS_ENFORCE, ни от порядка остальных проверок. Маршрут вне списка — 403
+   * без чтения тела, в том числе маршрут вне реестра (fail-closed, как у observer).
+   */
+  app.addHook('onRequest', async (req, reply) => {
+    const role = req.user?.role;
+    if (!role || !isMemberRole(role)) return;
+    // На 404 шаблона нет — поведение прежнее, как и у остальных хуков.
+    const tmpl = req.routeOptions?.url;
+    if (!tmpl) return;
+    if (memberRouteAllowed(req.method, tmpl)) return;
+    await app.logUnauthorized(req, 403, 'member_route_forbidden', req.user?.id);
+    return reply.code(403).send({
+      error: 'permission_denied',
+      message: 'Пользователю доступны только «Мои материалы» и свои заявки',
+    });
+  });
+
+  /**
    * Read-only-гард для web-only ролей: любая мутация contractor и monitor
    * отбивается 403, кроме самообслуживания под /api/v1/auth/ (выход, смена
    * пароля).
@@ -114,6 +138,9 @@ export default fp(async (app) => {
   app.addHook('onRequest', async (req, reply) => {
     const role = req.user?.role;
     if (!role || !isWebOnlyRole(role)) return;
+    // Пользователь пишет только по разрешающему списку (хук выше), и его записи
+    // (свои заявки) этот гард резал бы целиком: матрица ему ничего не выдаёт.
+    if (isMemberRole(role)) return;
     if (!MUTATING.has(req.method.toUpperCase())) return;
     if (req.url.startsWith('/api/v1/auth/')) return;
 
@@ -306,6 +333,8 @@ export default fp(async (app) => {
     if (!user) return null;
     // admin вне матрицы: иначе он способен запереть себя вне вкладки «Роли».
     if (user.role === 'admin') return null;
+    // member вне матрицы: его решил хук разрешающего списка выше.
+    if (isMemberRole(user.role)) return null;
 
     const tmpl = req.routeOptions?.url;
     // На 404 шаблона нет — поведение прежнее.
