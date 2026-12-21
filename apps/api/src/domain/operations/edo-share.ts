@@ -13,7 +13,7 @@
  *
  * Межобъектный запрет тот же, что у одиночной привязки (`foreign_site`).
  */
-import { and, asc, eq, inArray, isNotNull, isNull, or, sql as drSql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, or, sql as drSql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '../../db/client.js';
 import {
@@ -35,6 +35,7 @@ import {
   type EdoDocGroup,
 } from '../edo/export-twins.js';
 import { numberCoreSql, numberFullSql } from './edo-candidates.js';
+import { linkableExportCategorySql } from './edo-linkable.js';
 import {
   compareMatches,
   documentNumberCore,
@@ -157,11 +158,7 @@ export async function lockLinkableEdoDocument(
         eq(edoExportDocuments.id, ref.id),
         eq(edoExportDocuments.status, 'stored'),
         isNotNull(edoExportDocuments.s3Key),
-        or(
-          eq(edoExportDocuments.contentCategory, 'materials'),
-          eq(edoExportDocuments.contentCategory, 'undetermined'),
-          isNull(edoExportDocuments.contentCategory),
-        ),
+        linkableExportCategorySql(),
       ),
     )
     .for('update')

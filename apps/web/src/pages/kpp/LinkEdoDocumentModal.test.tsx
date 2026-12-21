@@ -305,6 +305,67 @@ describe('чужой поставщик', () => {
   });
 });
 
+describe('УПД «только услуги»', () => {
+  /** ЭТМ шлёт доставку отдельной УПД: одна строка «Доставка», 1 799,99 ₽. */
+  const delivery = {
+    ...base,
+    id: 'exp-srv',
+    source: 'export',
+    contentCategory: 'services',
+    docNumber: '201/21128511-1',
+    docDate: '2026-11-18',
+    totalSum: '1799.99',
+    level: 'possible',
+  };
+
+  function mockCandidates(byPath: Record<string, unknown>) {
+    apiGet.mockImplementation((path: string) =>
+      path in byPath
+        ? Promise.resolve(byPath[path])
+        : Promise.reject(new Error(`unexpected ${path}`)),
+    );
+  }
+
+  it('без поиска — свёрнутой группой «Только услуги» под списком, с меткой', async () => {
+    mockCandidates({
+      '/deliveries/d1/edo-candidates': { ...candidates, items: [...candidates.items, delivery] },
+    });
+    show();
+    await screen.findByText('EXP-1');
+    expect(screen.queryByText('201/21128511-1')).toBeNull();
+
+    fireEvent.click(screen.getByText('Только услуги (1)'));
+    expect(await screen.findByText('201/21128511-1')).toBeTruthy();
+    expect(screen.getByText('только услуги')).toBeTruthy();
+    // Состав определён — прежней пометки «требует проверки» нет.
+    expect(screen.queryByText('Состав требует проверки')).toBeNull();
+  });
+
+  it('в ручном поиске — в основном списке, группа не нужна', async () => {
+    mockCandidates({
+      '/deliveries/d1/edo-candidates': candidates,
+      '/deliveries/d1/edo-candidates?q=21128511': { ...candidates, items: [delivery] },
+    });
+    show();
+    await screen.findByText('EXP-1');
+    fireEvent.change(screen.getByPlaceholderText('Номер УПД, поставщик, ИНН или имя файла'), {
+      target: { value: '21128511' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Найти/ }));
+
+    expect(await screen.findByText('201/21128511-1')).toBeTruthy();
+    expect(screen.getByText('только услуги')).toBeTruthy();
+    expect(screen.queryByText(/Только услуги \(/)).toBeNull();
+  });
+
+  it('если кроме услуг ничего не найдено — показаны сразу, а не в свёрнутой группе', async () => {
+    mockCandidates({ '/deliveries/d1/edo-candidates': { ...candidates, items: [delivery] } });
+    show();
+    expect(await screen.findByText('201/21128511-1')).toBeTruthy();
+    expect(screen.queryByText(/Только услуги \(/)).toBeNull();
+  });
+});
+
 describe('блок материалов и другие приёмки', () => {
   const section = { id: 's1', label: 'Накладная № 057/50125' };
   const sectionPath = '/deliveries/d1/edo-candidates?sectionDocumentId=s1';

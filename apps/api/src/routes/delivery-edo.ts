@@ -1,5 +1,5 @@
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
-import { and, asc, eq, isNotNull, isNull, or, sql as drSql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, sql as drSql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { asZod } from '../lib/fastify.js';
@@ -32,6 +32,7 @@ import {
 import { siteInScope, siteScopeOf } from '../lib/site-scope.js';
 import { loadReconciliationSources } from '../domain/operations/reconciliation-sources.js';
 import { findEdoCandidates } from '../domain/operations/edo-candidates.js';
+import { linkableExportCategorySql } from '../domain/operations/edo-linkable.js';
 import { edoDocumentUsage, edoUsageKey } from '../domain/operations/edo-usage.js';
 import {
   findShareCandidates,
@@ -140,7 +141,8 @@ type EdoPreview = z.infer<typeof EdoPreviewSchema>;
 /**
  * Документ реестра, который можно открыть из окна подбора — файлом или PDF.
  *
- * Условия — статус и состав, те же, что у списка кандидатов (queryExport).
+ * Условия — статус и состав, те же, что у списка кандидатов (queryExport):
+ * состав — `linkableExportCategorySql` (в том числе УПД «только услуги»).
  * Правила ВЫБОРА кандидата (уже привязан к этой приёмке, привязан на другом
  * объекте, есть импортированная копия) сюда намеренно не входят: это не права
  * на чтение, тот же XML менеджер и так получает.
@@ -150,11 +152,7 @@ function openableExportDocument(documentId: string) {
     eq(edoExportDocuments.id, documentId),
     eq(edoExportDocuments.status, 'stored'),
     isNotNull(edoExportDocuments.s3Key),
-    or(
-      eq(edoExportDocuments.contentCategory, 'materials'),
-      eq(edoExportDocuments.contentCategory, 'undetermined'),
-      isNull(edoExportDocuments.contentCategory),
-    ),
+    linkableExportCategorySql(),
   );
 }
 
