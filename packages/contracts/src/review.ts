@@ -127,6 +127,8 @@ export const DispatcherBlockerCodeSchema = z.enum([
   'no_recipient',
   // Автокатегоризация включена, и категории строк УПД ещё определяются (обычно до минуты).
   'categories_pending',
+  // Среди УПД, которые уходят в 1С, есть только УПД доп. услуг (доставка, работы, услуги) — материалов нет.
+  'only_expenses',
 ]);
 export type DispatcherBlockerCode = z.infer<typeof DispatcherBlockerCodeSchema>;
 
@@ -163,8 +165,16 @@ export const DispatcherStateSchema = z.object({
   legalUpds: z.array(
     z.object({
       key: z.string(),
+      /** Привязка УПД к приёмке — по ней портал читает строки (GET …/edo-matches/:matchId/items). */
+      matchId: z.string(),
       label: z.string(),
       operator: z.string(),
+      /**
+       * Версия правок «доп. услуга / материал» этой УПД (sha256 троек ключ–правка–название):
+       * сменилась — правку сделали в другой приёмке той же УПД, строки в кэше устарели. Тот же
+       * `marksVersion`, что у GET …/items.
+       */
+      marksVersion: z.string(),
       /** ready — строки есть; processing — распознаётся; failed — не распозналась. */
       state: z.enum(['ready', 'processing', 'failed']),
     }),

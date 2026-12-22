@@ -88,6 +88,32 @@ export type StoredMark = {
   setAt: Date;
 };
 
+/** Правка в том виде, как её видят правило и версия: без автора и времени. */
+export type MarkInput = Pick<StoredMark, 'lineKey' | 'nameRaw' | 'mark'>;
+
+/**
+ * Версия правок документа — то, что видит портал, чтобы понять «правки сменились
+ * (в том числе в другой приёмке той же УПД)». Хеш отсортированных троек
+ * (ключ строки, правка, название): снятие правки и «как автоматически» тоже её
+ * меняют, чего не сделал бы `max(set_at)`. Нет правок — хеш пустого набора.
+ * В отпечаток ② и хеш снимка не входит (решение ① ред. 3).
+ */
+export function marksVersionOf(marks: Iterable<MarkInput>): string {
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const triples = [...marks]
+    .map((m) => [m.lineKey, m.mark, m.nameRaw] as const)
+    .sort((a, b) => cmp(a[0], b[0]) || cmp(a[1], b[1]) || cmp(a[2], b[2]));
+  return sha256(JSON.stringify(triples));
+}
+
+/** Правка строки применяется, только если название строки совпало с записанным. */
+function applicableMark<M extends Pick<MarkInput, 'nameRaw'>>(
+  stored: M | undefined,
+  line: ExpenseLineInput,
+): M | null {
+  return stored && stored.nameRaw.trim() === line.nameRaw.trim() ? stored : null;
+}
+
 const refColumn = (ref: ExpenseDocRef) =>
   ref.kind === 'export'
     ? updLineExpenseMarks.exportDocumentId
@@ -142,8 +168,7 @@ export function viewExpenseLines(
   return lines.map((line) => {
     const key = expenseLineKey(ref, line);
     const auto = autoExpense({ name: line.nameRaw, itemKind: line.itemKind });
-    const stored = marks.get(key);
-    const mark = stored && stored.nameRaw.trim() === line.nameRaw.trim() ? stored : null;
+    const mark = applicableMark(marks.get(key), line);
     return {
       key,
       auto,
@@ -155,6 +180,29 @@ export function viewExpenseLines(
 
 export function compositionOf(views: readonly LineExpenseView[] | null): DocumentComposition {
   return documentComposition(views ? views.map((v) => v.effective) : null);
+}
+
+/**
+ * Состав документа по ПЕРЕДАННЫМ строкам и правкам — единственная функция
+ * состава для ②, карточки и сверки (источник строк выбирает вызывающий: индекс,
+ * свежее чтение XML, позиции БД). `null` вместо строк — они недоступны:
+ * `unknown`, никогда не `empty`. Тот же итог, что `compositionOf(viewExpenseLines(…))`,
+ * но без автора и времени правок — для пакетной загрузки.
+ */
+export function compositionOfLines(
+  ref: ExpenseDocRef,
+  lines: readonly ExpenseLineInput[] | null,
+  marks: ReadonlyMap<string, MarkInput>,
+): DocumentComposition {
+  if (lines === null) return 'unknown';
+  return documentComposition(
+    lines.map((line) =>
+      effectiveExpense(
+        autoExpense({ name: line.nameRaw, itemKind: line.itemKind }),
+        applicableMark(marks.get(expenseLineKey(ref, line)), line)?.mark,
+      ),
+    ),
+  );
 }
 
 /** Строки документа из БД: индекс реестра или позиции. null — реестр не индексирован. */
@@ -272,6 +320,8 @@ export type DocumentExpenseView = {
   documentVersion: string | null;
   composition: DocumentComposition;
   views: LineExpenseView[];
+  /** Версия правок документа (`marksVersionOf`) — и когда строки не разобраны. */
+  marksVersion: string;
 };
 
 /**
@@ -284,9 +334,13 @@ export async function documentExpenseView(
   lines: readonly ExpenseLineInput[] | null,
   exportSha256: string | null,
 ): Promise<DocumentExpenseView> {
-  if (lines === null) return { documentVersion: null, composition: 'unknown', views: [] };
-  const views = viewExpenseLines(ref, lines, await loadExpenseMarks(db, ref));
+  const marks = await loadExpenseMarks(db, ref);
+  const marksVersion = marksVersionOf(marks.values());
+  if (lines === null) {
+    return { documentVersion: null, composition: 'unknown', views: [], marksVersion };
+  }
+  const views = viewExpenseLines(ref, lines, marks);
   const documentVersion =
     ref.kind === 'export' ? exportSha256 : sourceDocumentVersion(views.map((v) => v.key));
-  return { documentVersion, composition: compositionOf(views), views };
+  return { documentVersion, composition: compositionOf(views), views, marksVersion };
 }

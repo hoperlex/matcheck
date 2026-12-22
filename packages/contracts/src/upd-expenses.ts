@@ -103,5 +103,7 @@ export const DocumentExpensesResponseSchema = z.object({
   documentVersion: z.string(),
   composition: DocumentCompositionSchema,
   lines: z.array(LineExpenseSchema),
+  /** Версия правок документа после записи — как `marksVersion` у GET строк и у состояния ②. */
+  marksVersion: z.string(),
 });
 export type DocumentExpensesResponse = z.infer<typeof DocumentExpensesResponseSchema>;

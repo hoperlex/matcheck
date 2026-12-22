@@ -20,7 +20,9 @@ vi.mock('../../services/api', () => ({ api: { get } }));
 
 const {
   PROCESSING_POLL_MS,
+  edoItemsQueryKey,
   invalidateEdoItems,
+  invalidateEdoItemsOnMarksChange,
   shouldRejectEdoCategorizationLoss,
   useDeliveryEdoItems,
 } = await import('./useDeliveryEdoItems');
@@ -522,5 +524,76 @@ describe('shouldRejectEdoCategorizationLoss', () => {
         response('a', { categorization: null }) as never,
       ),
     ).toBe(false);
+  });
+});
+
+describe('invalidateEdoItemsOnMarksChange — правку «доп. услуга / материал» сделали в другой приёмке', () => {
+  const seed = (client: QueryClient, matchId: string, over: Record<string, unknown>) =>
+    client.setQueryData(edoItemsQueryKey('d1', matchId), response(matchId, over));
+  const invalidated = (client: QueryClient, matchId: string) =>
+    client.getQueryState(edoItemsQueryKey('d1', matchId))?.isInvalidated;
+
+  it('версия правок у ② разошлась с кэшем — сбрасываются строки этой привязки, соседние не трогаются', () => {
+    const client = new QueryClient();
+    seed(client, 'a', { marksVersion: 'v1' });
+    seed(client, 'b', { marksVersion: 'v1' });
+    const reset = invalidateEdoItemsOnMarksChange(client, 'd1', [
+      { matchId: 'a', marksVersion: 'v2' },
+      { matchId: 'b', marksVersion: 'v1' },
+    ]);
+    expect(reset).toEqual(['a']);
+    expect(invalidated(client, 'a')).toBe(true);
+    expect(invalidated(client, 'b')).toBe(false);
+  });
+
+  it('нечего сравнивать — ничего не сбрасываем: версии нет в кэше (старый сервер) или у состояния, строк нет в кэше', () => {
+    const client = new QueryClient();
+    seed(client, 'old', {});
+    seed(client, 'cached', { marksVersion: 'v1' });
+    const reset = invalidateEdoItemsOnMarksChange(client, 'd1', [
+      { matchId: 'old', marksVersion: 'v2' },
+      { matchId: 'cached', marksVersion: '' },
+      { matchId: 'cached' },
+      { marksVersion: 'v2' },
+      { matchId: 'not-loaded-yet', marksVersion: 'v2' },
+    ]);
+    expect(reset).toEqual([]);
+    expect(invalidated(client, 'old')).toBe(false);
+    expect(invalidated(client, 'cached')).toBe(false);
+  });
+
+  it('строки другой приёмки не сбрасываются: ключ — приёмка и привязка', () => {
+    const client = new QueryClient();
+    client.setQueryData(edoItemsQueryKey('d2', 'a'), response('a', { marksVersion: 'v1' }));
+    expect(
+      invalidateEdoItemsOnMarksChange(client, 'd1', [{ matchId: 'a', marksVersion: 'v2' }]),
+    ).toEqual([]);
+    expect(client.getQueryState(edoItemsQueryKey('d2', 'a'))?.isInvalidated).toBe(false);
+  });
+
+  it('открытая карточка: расхождение — один повторный запрос строк именно этой привязки; совпадение — запросов нет', async () => {
+    get.mockImplementation((url: string) =>
+      Promise.resolve(response(url.split('/')[4]!, { marksVersion: 'v1' })),
+    );
+    const client = new QueryClient();
+    setup([match('a'), match('b')], client);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(client.getQueryData(edoItemsQueryKey('d1', 'b'))).toBeTruthy());
+
+    // версии те же — ② ничего не перечитывает
+    invalidateEdoItemsOnMarksChange(client, 'd1', [
+      { matchId: 'a', marksVersion: 'v1' },
+      { matchId: 'b', marksVersion: 'v1' },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(get).toHaveBeenCalledTimes(2);
+
+    // в другой приёмке правили привязку b
+    invalidateEdoItemsOnMarksChange(client, 'd1', [
+      { matchId: 'a', marksVersion: 'v1' },
+      { matchId: 'b', marksVersion: 'v2' },
+    ]);
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+    expect(get).toHaveBeenLastCalledWith(path('b'));
   });
 });

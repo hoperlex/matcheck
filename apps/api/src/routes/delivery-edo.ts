@@ -1,5 +1,5 @@
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
-import { and, asc, eq, isNotNull, isNull, or, sql as drSql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, sql as drSql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { asZod } from '../lib/fastify.js';
@@ -32,6 +32,7 @@ import {
 import { siteInScope, siteScopeOf } from '../lib/site-scope.js';
 import { loadReconciliationSources } from '../domain/operations/reconciliation-sources.js';
 import { findEdoCandidates } from '../domain/operations/edo-candidates.js';
+import { linkableExportCategorySql } from '../domain/operations/edo-linkable.js';
 import { edoDocumentUsage, edoUsageKey } from '../domain/operations/edo-usage.js';
 import {
   findShareCandidates,
@@ -140,7 +141,8 @@ type EdoPreview = z.infer<typeof EdoPreviewSchema>;
 /**
  * Документ реестра, который можно открыть из окна подбора — файлом или PDF.
  *
- * Условия — статус и состав, те же, что у списка кандидатов (queryExport).
+ * Условия — статус и состав, те же, что у списка кандидатов (queryExport):
+ * состав — `linkableExportCategorySql` (в том числе УПД «только услуги»).
  * Правила ВЫБОРА кандидата (уже привязан к этой приёмке, привязан на другом
  * объекте, есть импортированная копия) сюда намеренно не входят: это не права
  * на чтение, тот же XML менеджер и так получает.
@@ -150,11 +152,7 @@ function openableExportDocument(documentId: string) {
     eq(edoExportDocuments.id, documentId),
     eq(edoExportDocuments.status, 'stored'),
     isNotNull(edoExportDocuments.s3Key),
-    or(
-      eq(edoExportDocuments.contentCategory, 'materials'),
-      eq(edoExportDocuments.contentCategory, 'undetermined'),
-      isNull(edoExportDocuments.contentCategory),
-    ),
+    linkableExportCategorySql(),
   );
 }
 
@@ -347,6 +345,9 @@ const LinkedEdoItemsSchema = z.object({
   documentVersion: z.string().nullable(),
   // Тип УПД по итоговому виду строк; unknown — строки не разобраны.
   composition: DocumentCompositionSchema,
+  // Версия правок «доп. услуга / материал» документа (sha256 троек ключ–правка–название): то же
+  // значение у `legalUpds[].marksVersion` состояния ②; сменилась — правку сделали в другой приёмке.
+  marksVersion: z.string(),
 });
 
 /** Строки и их вид доп. услуги — в один ответ (порядок строк совпадает). */
@@ -357,6 +358,7 @@ function withExpense<T extends { items: object[] }>(
   items: (T['items'][number] & { expense: LineExpenseView })[];
   documentVersion: string | null;
   composition: DocumentExpenseView['composition'];
+  marksVersion: string;
 } {
   const { items, ...rest } = result;
   return {
@@ -367,6 +369,7 @@ function withExpense<T extends { items: object[] }>(
     })),
     documentVersion: expense.documentVersion,
     composition: expense.composition,
+    marksVersion: expense.marksVersion,
   };
 }
 

@@ -23,7 +23,11 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as schema from '../../src/db/schema.js';
 import type { Db } from '../../src/db/client.js';
-import { QUOTA, findEdoCandidates } from '../../src/domain/operations/edo-candidates.js';
+import {
+  QUOTA,
+  SERVICES_QUOTA,
+  findEdoCandidates,
+} from '../../src/domain/operations/edo-candidates.js';
 import { edoDocumentUsage, edoUsageKey } from '../../src/domain/operations/edo-usage.js';
 import { UPD_PDF_MAX_XML_BYTES } from '../../src/domain/edo/upd-review-pdf.js';
 import type { AuthUser } from '../../src/plugins/auth.js';
@@ -517,6 +521,99 @@ suite('подбор УПД из ЭДО к приёмке (реальный Postg
     }
   });
 
+  it('номер из одних цифр находит УПД с префиксом по целой группе цифр: «…088» → «201/…088-1»', async () => {
+    // Ноль после RUN: ядро наполнителей «B-RUN-g» с запросом не совпадёт.
+    const prefixed = await exportDoc({
+      number: `201/${RUN}088-1`, date: ANCHOR, inn: FILLER_INN, name: 'ООО «Чужой»', sum: '1.00',
+    });
+    const slashed = await exportDoc({
+      number: `057/${RUN}089`, date: ANCHOR, inn: FILLER_INN, name: 'ООО «Чужой»', sum: '1.00',
+    });
+    try {
+      const ids = async (q: string) =>
+        (await findEdoCandidates(db, absentDelivery, { q }))!.items.map((item) => item.id);
+      // Раньше короткий цифровой запрос сравнивался с номером целиком и не находил ничего.
+      expect(await ids(`${RUN}088`)).toEqual([prefixed]);
+      expect(await ids(`${RUN}089`)).toEqual([slashed]);
+      // Только целая группа: часть группы — не совпадение.
+      expect(await ids(`${RUN}08`)).not.toContain(prefixed);
+      // Короткая группа («201») по группе не ищется — иначе пришли бы все УПД с этим префиксом.
+      expect(await ids('201')).not.toContain(prefixed);
+    } finally {
+      await sql`DELETE FROM edo_export_documents WHERE id IN (${prefixed}, ${slashed})`;
+    }
+  });
+
+  it('УПД «только услуги»: своя квота по ИНН, материалы не вытесняются, «только счёт-фактура» закрыта', async () => {
+    // Услуги ближе к дате приёмки, чем материалы: в общей квоте они бы вытеснили часть материальных.
+    await sql`INSERT INTO edo_export_documents
+        (edo_account_id, message_id, entity_id, document_type, document_number, document_date,
+         supplier_inn, supplier_name, total_sum, content_category, status, s3_key, content_sha256,
+         received_at)
+      SELECT ${accountId}, 'srv-' || ${RUN} || '-' || g, 'e', 'UniversalTransferDocument',
+             'S-' || ${RUN} || '-' || g, ${ANCHOR}::timestamp,
+             ${BULK_INN}, 'ООО «Оптовик»', 1800.00, 'services', 'stored',
+             'edo-export/test/srv-' || g, lpad(g::text, 64, '0'), now()
+        FROM generate_series(1, ${SERVICES_QUOTA.inn + 5}) g`;
+    const invoiceOnly = await exportDoc({
+      number: `I-${RUN}-1`, date: ANCHOR, inn: BULK_INN, name: 'ООО «Оптовик»', sum: '5.00', category: 'invoice_only',
+    });
+    try {
+      const result = (await findEdoCandidates(db, bulkDelivery))!;
+      const services = result.items.filter((item) => item.contentCategory === 'services');
+      const materials = result.items.filter((item) => item.contentCategory !== 'services');
+      expect(materials).toHaveLength(QUOTA.inn);
+      expect(services).toHaveLength(SERVICES_QUOTA.inn);
+      expect(result.truncated).toContain('inn');
+      expect(result.items.map((item) => item.id)).not.toContain(invoiceOnly);
+      // Состав у «только услуги» определён: «тип содержимого» в недостающее не попадает.
+      for (const item of services) expect(item.missing).not.toContain('тип содержимого УПД');
+      // Ручной поиск по номеру находит УПД с услугами — и по полному номеру, и по цифрам.
+      const byNumber = (await findEdoCandidates(db, paperDelivery, { q: `S-${RUN}-7` }))!;
+      expect(byNumber.items[0]).toMatchObject({ docNumber: `S-${RUN}-7`, contentCategory: 'services' });
+      const invoice = (await findEdoCandidates(db, paperDelivery, { q: `I-${RUN}-1` }))!;
+      expect(invoice.items.map((item) => item.id)).not.toContain(invoiceOnly);
+    } finally {
+      await sql`DELETE FROM edo_export_documents WHERE edo_account_id = ${accountId}
+                  AND (message_id LIKE ${`srv-${RUN}-%`} OR id = ${invoiceOnly})`;
+    }
+  });
+
+  it('найденные только «услуги» не отменяют запасной список УПД рядом с датой', async () => {
+    const services = await exportDoc({
+      number: `SV-${RUN}-1`, date: ANCHOR, inn: ABSENT_INN, name: 'ООО «Без ЭДО»', sum: '1800.00', category: 'services',
+    });
+    try {
+      const result = (await findEdoCandidates(db, absentDelivery))!;
+      expect(result.items.map((item) => item.id)).toContain(services);
+      expect(result.diagnostics.dateFallback).toBe(true);
+      expect(result.items.some((item) => item.contentCategory !== 'services')).toBe(true);
+    } finally {
+      await sql`DELETE FROM edo_export_documents WHERE id = ${services}`;
+    }
+  });
+
+  it('привязка: УПД «только услуги» — можно, «только счёт-фактура» — 404', async () => {
+    const doc = { date: ANCHOR, inn: FILLER_INN, name: 'ООО «Чужой»', sum: '1800.00' };
+    const services = await exportDoc({ ...doc, number: `L-${RUN}-S`, category: 'services' });
+    const invoiceOnly = await exportDoc({ ...doc, number: `L-${RUN}-I`, category: 'invoice_only' });
+    const link = (documentId: string) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/deliveries/${bareDelivery}/edo-matches`,
+        payload: { documentId, source: 'export' },
+      });
+    try {
+      expect((await link(services)).statusCode).toBe(200);
+      const refused = await link(invoiceOnly);
+      expect(refused.statusCode).toBe(404);
+      expect((refused.json() as { error: string }).error).toBe('invalid_document');
+    } finally {
+      await sql`DELETE FROM delivery_edo_matches WHERE export_document_id IN (${services}, ${invoiceOnly})`;
+      await sql`DELETE FROM edo_export_documents WHERE id IN (${services}, ${invoiceOnly})`;
+    }
+  });
+
   it('маршрут: подбор, просмотр, привязка и отвязка не трогают приёмку', async () => {
     const before = await sql<{ version: number; items: number }[]>`
       SELECT version, (SELECT count(*)::int FROM delivery_items WHERE delivery_id = ${paperDelivery}) AS items
@@ -561,7 +658,7 @@ suite('подбор УПД из ЭДО к приёмке (реальный Postg
     expect(after).toEqual(before);
   });
 
-  it('файл из реестра (/file): ссылка на XML; нехранимый, чужой состав и неизвестный — 404', async () => {
+  it('файл из реестра (/file): ссылка на XML; «только услуги» — тоже; нехранимый, «только счёт-фактура» и неизвестный — 404', async () => {
     const fileUrl = (id: string, delivery = paperDelivery) =>
       `/api/v1/deliveries/${delivery}/edo-candidates/export/${id}/file`;
     const ok = await app.inject({ method: 'GET', url: fileUrl(targetId) });
@@ -583,9 +680,13 @@ suite('подбор УПД из ЭДО к приёмке (реальный Postg
       expect((await app.inject({ method: 'GET', url: fileUrl(id) })).statusCode).toBe(200);
     }
 
-    const failed = await exportDoc({ ...doc, number: `X-${RUN}-F`, failed: true });
+    // УПД «только услуги» открывается, как и привязывается (решение 21.12.2026).
     const services = await exportDoc({ ...doc, number: `X-${RUN}-S`, category: 'services' });
-    for (const id of [failed, services, randomUUID()]) {
+    expect((await app.inject({ method: 'GET', url: fileUrl(services) })).statusCode).toBe(200);
+
+    const failed = await exportDoc({ ...doc, number: `X-${RUN}-F`, failed: true });
+    const invoiceOnly = await exportDoc({ ...doc, number: `X-${RUN}-I`, category: 'invoice_only' });
+    for (const id of [failed, invoiceOnly, randomUUID()]) {
       const res = await app.inject({ method: 'GET', url: fileUrl(id) });
       expect(res.statusCode).toBe(404);
     }
@@ -620,16 +721,19 @@ suite('подбор УПД из ЭДО к приёмке (реальный Postg
     expect(link.statusCode).toBe(200);
     expect((await get(sized)).statusCode).toBe(200);
 
+    const servicesPdf = await exportDoc({ ...doc, number: `P-${RUN}-S`, category: 'services', sizeBytes: 2048 });
+    expect((await get(servicesPdf)).statusCode).toBe(200);
+
     const failed = await exportDoc({ ...doc, number: `P-${RUN}-F`, failed: true });
-    const services = await exportDoc({
+    const invoiceOnly = await exportDoc({
       ...doc,
-      number: `P-${RUN}-S`,
-      category: 'services',
+      number: `P-${RUN}-I`,
+      category: 'invoice_only',
       sizeBytes: 2048,
     });
     for (const [id, delivery] of [
       [failed, paperDelivery],
-      [services, paperDelivery],
+      [invoiceOnly, paperDelivery],
       [randomUUID(), paperDelivery],
       [sized, randomUUID()],
     ] as const) {

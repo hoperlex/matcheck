@@ -7,6 +7,11 @@
  * нужную УПД, когда в окне оказывалось больше документов, чем влезало в лимит.
  * Ручной поиск идёт без окна дат и без этих квот.
  *
+ * УПД «только услуги» (`content_category = 'services'`, например отдельная
+ * «Доставка») ищутся теми же ключами, но своим запросом и своей квотой
+ * (`SERVICES_QUOTA`): они не вытесняют УПД на материалы из `QUOTA`. Окно
+ * показывает их отдельной группой.
+ *
  * Один и тот же код зовут маршрут, интеграционный тест и бэктест.
  */
 import {
@@ -33,6 +38,7 @@ import {
 import { loadEnv } from '../../lib/env.js';
 import { escapeLike } from '../../lib/like.js';
 import { twinCondition } from '../edo/export-twins.js';
+import { exportGroupSql, type ExportGroup } from './edo-linkable.js';
 import { edoDocumentUsage, edoUsageKey, type EdoUsage } from './edo-usage.js';
 import { isoDate, loadReferences, mskDate } from './edo-references.js';
 import {
@@ -125,6 +131,13 @@ export type EdoCandidatesResult = {
 };
 
 export const QUOTA = { number: 50, inn: 100, name: 100, date: 50, search: 200 } as const;
+/** Квоты группы «только услуги» — отдельно от `QUOTA`, по тем же ключам. */
+export const SERVICES_QUOTA = { number: 20, inn: 50, name: 50, date: 20, search: 100 } as const;
+/**
+ * С какой длины ядра запроса номер ищется и по группе цифр: «21127288» находит
+ * «201/21127288». Короче — нет: «201» выдал бы все УПД ЭТМ, «26» — целую серию.
+ */
+export const DIGIT_GROUP_MIN = 4;
 /** Сколько строк забрать по слову названия, прежде чем сравнить названия целиком. */
 const NAME_PREFILTER = 300;
 
@@ -140,6 +153,15 @@ export function numberFullSql(column: SQL): SQL {
 /** Цифровое ядро номера на стороне PostgreSQL — то же, что `documentNumberCore`. */
 export function numberCoreSql(column: SQL): SQL {
   return drSql`ltrim(regexp_replace(coalesce(${column}, ''), '[^0-9]', '', 'g'), '0')`;
+}
+
+/**
+ * Есть ли у номера группа цифр, равная `core` (без ведущих нулей): у «201/21127288»
+ * группы «201» и «21127288», у «057/50126» — «57» и «50126». Ядро всего номера
+ * (`numberCoreSql`) склеивает группы, поэтому без префикса номер не находился.
+ */
+export function numberHasDigitGroupSql(column: SQL, core: string): SQL {
+  return drSql`${core} = any(array(select ltrim(g, '0') from regexp_split_to_table(coalesce(${column}, ''), '[^0-9]+') as g))`;
 }
 
 function textArray(values: readonly string[]): SQL {
@@ -189,7 +211,12 @@ type Plan = { where: SQL; orderBy: SQL[]; limit: number; rank?: SQL };
 
 type Context = { deliveryId: string; siteId: string };
 
-async function queryExport(db: Db, ctx: Context, build: (c: Columns) => Plan): Promise<Row[]> {
+async function queryExport(
+  db: Db,
+  ctx: Context,
+  build: (c: Columns) => Plan,
+  group: ExportGroup,
+): Promise<Row[]> {
   const t = edoExportDocuments;
   const plan = build({
     number: drSql`${t.documentNumber}`,
@@ -232,11 +259,7 @@ async function queryExport(db: Db, ctx: Context, build: (c: Columns) => Plan): P
       and(
         eq(t.status, 'stored'),
         isNotNull(t.s3Key),
-        or(
-          eq(t.contentCategory, 'materials'),
-          eq(t.contentCategory, 'undetermined'),
-          isNull(t.contentCategory),
-        ),
+        exportGroupSql(group),
         // Выключатель СБИС: строк СБИС в подборе нет, пока он выключен.
         sbisEnabled ? undefined : ne(edoAccounts.provider, 'sbis'),
         // Копия СБИС не показывается, если та же УПД есть в Диадоке (решение 22.10:
@@ -374,22 +397,48 @@ async function queryImport(db: Db, ctx: Context, build: (c: Columns) => Plan): P
   }));
 }
 
-/** Запрос по обоим источникам; `limit + 1` строк — чтобы знать, упёрлись ли в квоту. */
+/** Квота запроса: основная (импорт и УПД на материалы) и группы «только услуги». */
+type Quota = { main: number; services: number };
+
+/** Квоты ключа `by`: основная из `QUOTA`, услуг — из `SERVICES_QUOTA`. */
+function quotaOf(by: keyof typeof QUOTA): Quota {
+  return { main: QUOTA[by], services: SERVICES_QUOTA[by] };
+}
+
+/**
+ * Запрос по обоим источникам и по группе «только услуги» реестра; `limit + 1`
+ * строк — чтобы знать, упёрлись ли в квоту.
+ */
 async function queryBoth(
   db: Db,
   ctx: Context,
-  quota: number,
+  quota: Quota,
   build: (c: Columns) => Omit<Plan, 'limit'>,
 ): Promise<{ rows: Row[]; truncated: boolean }> {
-  const withLimit = (c: Columns): Plan => ({ ...build(c), limit: quota + 1 });
-  const [imported, exported] = await Promise.all([
-    queryImport(db, ctx, withLimit),
-    queryExport(db, ctx, withLimit),
+  const withLimit =
+    (limit: number) =>
+    (c: Columns): Plan => ({ ...build(c), limit: limit + 1 });
+  const [imported, exported, services] = await Promise.all([
+    queryImport(db, ctx, withLimit(quota.main)),
+    queryExport(db, ctx, withLimit(quota.main), 'materials'),
+    queryExport(db, ctx, withLimit(quota.services), 'services'),
   ]);
   return {
-    rows: [...imported.slice(0, quota), ...exported.slice(0, quota)],
-    truncated: imported.length > quota || exported.length > quota,
+    rows: [
+      ...imported.slice(0, quota.main),
+      ...exported.slice(0, quota.main),
+      ...services.slice(0, quota.services),
+    ],
+    truncated:
+      imported.length > quota.main ||
+      exported.length > quota.main ||
+      services.length > quota.services,
   };
+}
+
+/** Строка группы «только услуги» — отдельно от УПД на материалы. */
+function isServicesRow(row: Pick<Row, 'source' | 'contentCategory'>): boolean {
+  return row.source === 'export' && row.contentCategory === 'services';
 }
 
 function distanceSql(c: Columns, anchor: string): SQL {
@@ -441,14 +490,23 @@ export async function findEdoCandidates(
     // Для короткого номера «233» нужен именно документ № 233 (в том числе
     // «УТ-233»), а не сотни чужих УПД с этими цифрами в ИНН, пути или серии.
     const exactNumberSearch = shortNumber && qCore.length > 0;
+    // Номер из одних цифр ищется и как группа цифр номера: у «201/21127288» и
+    // «057/50126» ядро всего номера склеено с префиксом, и без него номер не
+    // находился. Только целая группа: «1589» не находит «31589».
+    const digitGroup = /^\d+$/.test(q) && qCore.length >= DIGIT_GROUP_MIN;
     const searchRankSql = (c: Columns): SQL => drSql`case
           when ${normalizedQ ? drSql`${numberFullSql(c.number)} = ${normalizedQ}` : drSql`false`} or ${c.exactId(q)} then 0
           when ${qCore ? drSql`${numberCoreSql(c.number)} = ${qCore}` : drSql`false`} then 1
-          when ${inns.length ? c.innIn(inns) : drSql`false`} then 2
-          else 3 end`;
-    const result = await queryBoth(db, ctx, QUOTA.search, (c) => ({
+          when ${digitGroup ? numberHasDigitGroupSql(c.number, qCore) : drSql`false`} then 2
+          when ${inns.length ? c.innIn(inns) : drSql`false`} then 3
+          else 4 end`;
+    const result = await queryBoth(db, ctx, quotaOf('search'), (c) => ({
       where: exactNumberSearch
-        ? or(drSql`${numberFullSql(c.number)} = ${normalizedQ}`, drSql`${numberCoreSql(c.number)} = ${qCore}`)!
+        ? or(
+            drSql`${numberFullSql(c.number)} = ${normalizedQ}`,
+            drSql`${numberCoreSql(c.number)} = ${qCore}`,
+            digitGroup ? numberHasDigitGroupSql(c.number, qCore) : undefined,
+          )!
         : or(
             ilike(c.number, like),
             normalizedQ.length >= 3 ? drSql`${numberFullSql(c.number)} like ${`%${normalizedQ}%`}` : undefined,
@@ -470,7 +528,7 @@ export async function findEdoCandidates(
       const lower = shiftDate(dates[0]!, -60);
       const upper = shiftDate(dates[dates.length - 1]!, 61);
       tasks.push(
-        queryBoth(db, ctx, QUOTA.number, (c) => ({
+        queryBoth(db, ctx, quotaOf('number'), (c) => ({
           where: and(
             or(
               fulls.length ? inArray(numberFullSql(c.number), fulls) : undefined,
@@ -494,7 +552,7 @@ export async function findEdoCandidates(
     const upper = shiftDate(anchor, 31);
     if (inns.length) {
       tasks.push(
-        queryBoth(db, ctx, QUOTA.inn, (c) => ({
+        queryBoth(db, ctx, quotaOf('inn'), (c) => ({
           where: and(c.innIn(inns), windowSql(c, lower, upper))!,
           orderBy: [distanceSql(c, anchor)],
         })).then((result) => {
@@ -512,15 +570,24 @@ export async function findEdoCandidates(
       const word = words[0];
       if (word) {
         tasks.push(
-          queryBoth(db, ctx, NAME_PREFILTER, (c) => ({
+          queryBoth(db, ctx, { main: NAME_PREFILTER, services: NAME_PREFILTER }, (c) => ({
             where: and(ilike(c.name, `%${escapeLike(word)}%`), windowSql(c, lower, upper))!,
             orderBy: [distanceSql(c, anchor)],
           })).then((result) => {
             const same = result.rows.filter((row) =>
               names.includes(normalizeSupplierName(row.supplierName)),
             );
-            add(same.slice(0, QUOTA.name), 'name');
-            if (same.length > QUOTA.name || result.truncated) truncated.add('name');
+            const sameMain = same.filter((row) => !isServicesRow(row));
+            const sameServices = same.filter(isServicesRow);
+            add(sameMain.slice(0, QUOTA.name), 'name');
+            add(sameServices.slice(0, SERVICES_QUOTA.name), 'name');
+            if (
+              sameMain.length > QUOTA.name ||
+              sameServices.length > SERVICES_QUOTA.name ||
+              result.truncated
+            ) {
+              truncated.add('name');
+            }
           }),
         );
       }
@@ -529,7 +596,7 @@ export async function findEdoCandidates(
       dateOnly = true;
       const arrived = delivery.arrivedDate ?? anchor;
       tasks.push(
-        queryBoth(db, ctx, QUOTA.date, (c) => ({
+        queryBoth(db, ctx, quotaOf('date'), (c) => ({
           where: windowSql(c, shiftDate(arrived, -7), shiftDate(arrived, 2)),
           orderBy: [distanceSql(c, arrived)],
         })).then((result) => {
@@ -543,9 +610,11 @@ export async function findEdoCandidates(
     // Если реквизиты приёмки не дали ни одного кандидата, человек всё равно
     // должен получить список УПД рядом с датой документа для ручной сверки.
     // Это запасной список, а не совпадение поставщика: UI показывает его целиком
-    // с явным предупреждением о расхождениях.
-    if (found.size === 0 && !dateOnly) {
-      const result = await queryBoth(db, ctx, QUOTA.date, (c) => ({
+    // с явным предупреждением о расхождениях. Найденные УПД «только услуги»
+    // его не отменяют: УПД на материалы среди них нет.
+    const foundMain = [...found.values()].some((entry) => !isServicesRow(entry.row));
+    if (!foundMain && !dateOnly) {
+      const result = await queryBoth(db, ctx, quotaOf('date'), (c) => ({
         where: windowSql(c, shiftDate(anchor, -7), shiftDate(anchor, 8)),
         orderBy: [distanceSql(c, anchor)],
       }));
@@ -581,8 +650,9 @@ export async function findEdoCandidates(
       usedIn: usage.get(edoUsageKey(row))?.deliveries ?? [],
       foundBy: [...foundBy],
       ...match,
+      // У УПД «только услуги» состав определён — проверять нечего.
       missing:
-        row.source === 'export' && row.contentCategory !== 'materials'
+        row.source === 'export' && row.contentCategory !== 'materials' && !isServicesRow(row)
           ? [...match.missing, 'тип содержимого УПД']
           : match.missing,
     };

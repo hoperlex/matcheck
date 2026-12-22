@@ -9,15 +9,26 @@ import { useAuthStore } from '../../stores/auth';
 import { edoOperatorLabel, isManualUpd } from '../shared/edoOperator';
 import { EdoCategoryCell, hasCategoryCell } from './EdoCategoryCell';
 import { EdoCompareDrawer, type ComparePhoto } from './EdoCompareDrawer';
+import { edoOnlyHeading } from './edoComposition';
+import {
+  ExpenseDocumentMenu,
+  LineExpenseMark,
+  LineMarkingContext,
+  type LineMarking,
+} from './ExpenseControls';
 import { deliveryNumbersText, type LinkedEdoDocument } from './LinkedEdoChips';
 import {
   deliveriesAccusative,
+  edoLineSplit,
   edoTotals,
   factTotals,
   formatPartialSum,
+  lineSplitText,
+  lineSplitWarning,
   sharedFactTotals,
   type FactRow,
 } from './edoSectionTotals';
+import { useCanMarkExpenses, useExpenseMarks } from './useExpenseMarks';
 import type { SharedEdoFacts } from './useDeliveryEdoShared';
 import type {
   EdoCategorizationState,
@@ -56,15 +67,20 @@ function rateText(rate: number | null): string {
 }
 
 function ItemName({ item }: { item: EdoItem }) {
+  // Метка по ПрТовРаб — только там, где вида нет вовсе (старый сервер) или он не «доп. услуга» и
+  // не «материал» по правке: иначе «услуга» спорила бы с «доп. услуга: …» и с «Это материал».
   const kind = item.itemKind !== null ? KIND_LABELS[item.itemKind] : undefined;
+  const legacy =
+    kind && !item.expense?.effective && item.expense?.mark?.mark !== 'material' ? kind : undefined;
   return (
     <span>
       {item.nameRaw}
-      {kind && (
+      {legacy && (
         <Tag style={{ marginInlineStart: 6 }} color="default">
-          {kind}
+          {legacy}
         </Tag>
       )}
+      <LineExpenseMark item={item} />
     </span>
   );
 }
@@ -250,13 +266,40 @@ function EdoDocumentLines({
   deliveryId,
   entry,
   actions,
+  showSplit = false,
 }: {
   deliveryId: string;
   entry: EdoItemsEntry;
   actions: EdoFileActions;
+  /** Под таблицей — «По строкам: … · в т. ч. материалы … · доп. услуги …» (у блока без своей сводки). */
+  showSplit?: boolean;
 }) {
   const { match, data } = entry;
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
+  const canMark = useCanMarkExpenses();
+  const { mutate: writeMark, isPending: markPending } = useExpenseMarks(deliveryId);
+  // Правка вида строк: только у разобранной УПД с версией документа (без неё сервер правку не
+  // примет) и только тем, кто ставит ②.
+  const documentVersion = data?.state === 'ready' ? (data.documentVersion ?? null) : null;
+  const marking = useMemo<LineMarking | null>(
+    () =>
+      canMark && documentVersion
+        ? {
+            pending: markPending,
+            choose: (item, choice) => {
+              if (!item.expense) return;
+              writeMark({
+                kind: 'line',
+                matchId: match.id,
+                documentVersion,
+                key: item.expense.key,
+                mark: choice,
+              });
+            },
+          }
+        : null,
+    [canMark, documentVersion, markPending, match.id, writeMark],
+  );
   const documentState = data?.categorization?.state ?? null;
   const withCategory = documentState !== null;
   const tableColumns = useMemo(
@@ -365,6 +408,8 @@ function EdoDocumentLines({
       />
     );
   }
+  const split = showSplit && isReady(entry) ? edoLineSplit([entry.data]) : null;
+  const splitWarning = split ? lineSplitWarning(split) : null;
   return (
     <div>
       <Space size={12} wrap>
@@ -375,7 +420,19 @@ function EdoDocumentLines({
           <CategorizationRetry deliveryId={deliveryId} entry={entry} />
         )}
       </Space>
-      <div style={{ marginTop: 6 }}>{body}</div>
+      <LineMarkingContext.Provider value={marking}>
+        <div style={{ marginTop: 6 }}>{body}</div>
+      </LineMarkingContext.Provider>
+      {split && (
+        <div style={{ marginTop: 4 }}>
+          <Typography.Text type="secondary">{lineSplitText(split)}</Typography.Text>
+          {splitWarning && (
+            <Typography.Text type="warning" style={{ marginInlineStart: 8 }}>
+              {splitWarning}
+            </Typography.Text>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -554,6 +611,9 @@ export function DeliveryEdoSectionBody({
     ready.length === entries.length
       ? `ЭДО: строк ${edo.count} · без НДС ${formatPartialSum(edo.exVat, 'итога без НДС', 'documents')} · НДС ${formatPartialSum(edo.vat, 'НДС', 'documents')}`
       : 'ЭДО: …';
+  // Разбивка по строкам — когда готовы все УПД блока и сервер прислал вид каждой строки.
+  const split = ready.length === entries.length ? edoLineSplit(ready) : null;
+  const splitWarning = split ? lineSplitWarning(split) : null;
   const factSummary = `Факт: строк ${fact.count} · без НДС ${formatPartialSum(fact.exVat, 'цены', 'rows')} · НДС ${formatPartialSum(fact.vat, 'НДС', 'rows')}`;
 
   return (
@@ -578,6 +638,16 @@ export function DeliveryEdoSectionBody({
         <div>
           <Typography.Text type="secondary">{edoSummary}</Typography.Text>
         </div>
+        {split && (
+          <div>
+            <Typography.Text type="secondary">{lineSplitText(split)}</Typography.Text>
+            {splitWarning && (
+              <Typography.Text type="warning" style={{ marginInlineStart: 8 }}>
+                {splitWarning}
+              </Typography.Text>
+            )}
+          </div>
+        )}
         <div>
           <Typography.Text type="secondary">{factSummary}</Typography.Text>
         </div>
@@ -640,26 +710,34 @@ export function DeliveryEdoOnlyBlocks({
           const operator = entry.data?.label.operator ?? entry.match.operator;
           const number = entry.data?.label.docNumber ?? entry.match.docNumber;
           const extraContent = extra?.(entry.match);
+          // Заголовок — тип УПД по её строкам (`unknown`/`empty` — прежнее «Материалы»).
+          const heading = edoOnlyHeading(entry);
           return {
             key: entry.match.id,
             label: isManualUpd(operator)
-              ? `Материалы · УПД № ${number ?? 'без номера'} · вручную${edoCountLabel([entry])}`
-              : `Материалы · УПД № ${number ?? 'без номера'} из ЭДО · ${edoOperatorLabel(operator)}${edoCountLabel([entry])}`,
+              ? `${heading} · УПД № ${number ?? 'без номера'} · вручную${edoCountLabel([entry])}`
+              : `${heading} · УПД № ${number ?? 'без номера'} из ЭДО · ${edoOperatorLabel(operator)}${edoCountLabel([entry])}`,
             // Клик по чипам не должен сворачивать блок — как у блоков скана
             // (OperationItemsSections): всплывающие окна живут в портале, но их
-            // события всё равно всплывают сюда.
-            extra: extraContent ? (
+            // события всё равно всплывают сюда. «Тип УПД ▾» — там же, справа в заголовке.
+            extra: (
               <span onClick={(e) => e.stopPropagation()}>
                 <Space size={4} wrap style={{ justifyContent: 'flex-end' }}>
                   {extraContent}
+                  <ExpenseDocumentMenu deliveryId={deliveryId} entry={entry} />
                 </Space>
               </span>
-            ) : undefined,
+            ),
             children: (() => {
               const facts = shared?.get(entry.match.id);
               return facts ? (
                 <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                  <EdoDocumentLines deliveryId={deliveryId} entry={entry} actions={actions} />
+                  <EdoDocumentLines
+                    deliveryId={deliveryId}
+                    entry={entry}
+                    actions={actions}
+                    showSplit
+                  />
                   <SharedEdoLine
                     entry={entry}
                     shared={facts}
@@ -668,7 +746,12 @@ export function DeliveryEdoOnlyBlocks({
                   />
                 </Space>
               ) : (
-                <EdoDocumentLines deliveryId={deliveryId} entry={entry} actions={actions} />
+                <EdoDocumentLines
+                  deliveryId={deliveryId}
+                  entry={entry}
+                  actions={actions}
+                  showSplit
+                />
               );
             })(),
           };

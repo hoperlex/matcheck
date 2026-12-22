@@ -1,4 +1,5 @@
 import { useQueries, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import type { DocumentComposition, LineExpense } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import type { LinkedEdoDocument } from './LinkedEdoChips';
 
@@ -71,6 +72,11 @@ export type EdoItem = {
   subcategory?: EdoCategoryRef | null;
   /** Почему подкатегории нет: у категории их нет / категория не присвоена. */
   subcategorySkipped?: 'no_subcategories' | 'category_not_assigned' | null;
+  /**
+   * Вид строки в трёх слоях — правило (`auto`), правка диспетчера (`mark`) и итог (`effective`,
+   * null — материал). Нет поля — старый сервер (выкатка по частям): метка по `itemKind`, как раньше.
+   */
+  expense?: LineExpense;
 };
 
 export type EdoItemsResponse = {
@@ -97,6 +103,18 @@ export type EdoItemsResponse = {
    * Нет поля (старый сервер) и `null` — не скрыто.
    */
   categorizationHidden?: 'excluded_purpose' | null;
+  /**
+   * Версия документа для записи правки строк (`PUT …/expense`); null — строки не разобраны.
+   * Нет поля — старый сервер: правка недоступна.
+   */
+  documentVersion?: string | null;
+  /** Тип УПД по итоговому виду строк; `unknown` — строки не разобраны. Нет поля — как `unknown`. */
+  composition?: DocumentComposition;
+  /**
+   * Версия правок документа: то же значение у `legalUpds[].marksVersion` состояния ②. Сменилась
+   * (правку сделали в другой приёмке той же УПД) — строки в кэше устарели.
+   */
+  marksVersion?: string;
 };
 
 /**
@@ -127,12 +145,15 @@ export function shouldPollEdoItems(data: EdoItemsResponse | undefined): boolean 
   return data?.state === 'processing' || data?.categorization?.state === 'pending';
 }
 
+/** Корень ключей строк УПД: `[EDO_ITEMS_KEY, deliveryId, matchId]`. */
+export const EDO_ITEMS_KEY = 'delivery-edo-items';
+
 export const edoItemsQueryKey = (deliveryId: string | null, matchId: string) =>
-  ['delivery-edo-items', deliveryId, matchId] as const;
+  [EDO_ITEMS_KEY, deliveryId, matchId] as const;
 
 /** Все запросы строк УПД приёмки — для сброса после смены признака (см. `invalidateEdoItems`). */
 export const edoItemsDeliveryKey = (deliveryId: string | null) =>
-  ['delivery-edo-items', deliveryId] as const;
+  [EDO_ITEMS_KEY, deliveryId] as const;
 
 /**
  * Перечитать строки всех УПД приёмки. Нужно после смены признака приёмки или документа: от него
@@ -142,6 +163,33 @@ export const edoItemsDeliveryKey = (deliveryId: string | null) =>
  */
 export function invalidateEdoItems(client: QueryClient, deliveryId: string | null): Promise<void> {
   return client.invalidateQueries({ queryKey: edoItemsDeliveryKey(deliveryId) });
+}
+
+/**
+ * Состояние ② принесло версию правок «доп. услуга / материал» по каждой привязке: у кого она
+ * разошлась с закэшированными строками — те строки перечитать. Сами строки `refetchOnWindowFocus`
+ * не перечитывают (каждое чтение — поход в хранилище), а состояние ② при фокусе перечитывается, и
+ * правка в другой приёмке той же УПД (или другим человеком) так доходит и до ролей без SSE.
+ *
+ * Не сравниваем, когда версии нет с одной из сторон (старый сервер, строки ещё не в кэше, пустая
+ * строка у состояния): лишний поход в хранилище дороже, чем пропущенная подсказка до следующей
+ * проверки. Возвращает привязки, чьи строки сброшены.
+ */
+export function invalidateEdoItemsOnMarksChange(
+  client: QueryClient,
+  deliveryId: string,
+  legalUpds: readonly { matchId?: string; marksVersion?: string }[],
+): string[] {
+  const reset: string[] = [];
+  for (const upd of legalUpds) {
+    if (!upd.matchId || !upd.marksVersion) continue;
+    const key = edoItemsQueryKey(deliveryId, upd.matchId);
+    const cached = client.getQueryData<EdoItemsResponse>(key);
+    if (!cached?.marksVersion || cached.marksVersion === upd.marksVersion) continue;
+    void client.invalidateQueries({ queryKey: key, exact: true });
+    reset.push(upd.matchId);
+  }
+  return reset;
 }
 
 /**

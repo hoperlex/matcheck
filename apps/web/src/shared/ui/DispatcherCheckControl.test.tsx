@@ -43,6 +43,10 @@ vi.mock('../../services/api', () => ({
 }));
 
 const { DispatcherCheckControl } = await import('./DispatcherCheckControl');
+const { useAuthStore } = await import('../../stores/auth');
+
+/** Роль в сторе: контрол спрашивает не только ячейку, но и роль из allow-list маршрутов. */
+const signInAs = (role: string) => useAuthStore.setState({ user: { id: 'u1', role } as never });
 
 const ID = '11111111-1111-1111-1111-111111111111';
 const props = {
@@ -64,7 +68,16 @@ const ready: DispatcherState = {
       message: 'Блок «УПД № 77» без УПД из ЭДО или загруженной вручную — его материалы в 1С не уйдут',
     },
   ],
-  legalUpds: [{ key: 'manual:1', label: 'УПД № 153 (вручную)', operator: 'manual', state: 'ready' }],
+  legalUpds: [
+    {
+      key: 'manual:1',
+      matchId: 'm1',
+      marksVersion: 'v0',
+      label: 'УПД № 153 (вручную)',
+      operator: 'manual',
+      state: 'ready',
+    },
+  ],
 };
 
 function renderWithQuery(ui: ReactElement) {
@@ -75,6 +88,7 @@ function renderWithQuery(ui: ReactElement) {
 const button = (name: RegExp) => screen.getByRole('button', { name }) as HTMLButtonElement;
 
 beforeEach(() => {
+  signInAs('manager');
   can.mockReset();
   can.mockReturnValue(true);
   api.state = ready;
@@ -95,6 +109,20 @@ describe('DispatcherCheckControl: два этапа', () => {
     expect(can).toHaveBeenCalledWith('operations.deliveries', 'review');
     expect(container.textContent).toBe('');
     expect(api.get).not.toHaveBeenCalled();
+  });
+
+  it('роль вне allow-list маршрутов (инспектор КПП) с выданным review: контрола нет и запросов нет', () => {
+    signInAs('inspector_kpp');
+    const { container } = renderWithQuery(<DispatcherCheckControl {...props} />);
+    expect(container.textContent).toBe('');
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
+  it.each(['admin', 'manager', 'monitor'])('роль %s с review — контрол есть', async (role) => {
+    signInAs(role);
+    renderWithQuery(<DispatcherCheckControl {...props} />);
+    expect(button(/① УПД есть/)).toBeTruthy();
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith(`/deliveries/${ID}/dispatcher`));
   });
 
   it('① ставится одним нажатием', async () => {
@@ -297,5 +325,123 @@ describe('DispatcherCheckControl: опрос, пока категории опр
     // сбой категорий — не причина: подтверждение доступно, опроса нет
     await vi.advanceTimersByTimeAsync(60_000);
     expect(gets()).toBe(1);
+  });
+});
+
+describe('DispatcherCheckControl: только доп. услуги (B1.6)', () => {
+  const onlyExpenses = {
+    code: 'only_expenses' as const,
+    message:
+      'У приёмки только УПД с доп. услугами (доставка, работы, услуги) — привяжите УПД на материалы; если это материалы — отметьте строки «Это материал»',
+  };
+  const HINT = 'после проверки к приёмке привязаны только доп. услуги';
+  const verifiedFresh = {
+    at: '2026-12-03T08:00:00.000Z',
+    byEmail: 'dispatcher@test',
+    stale: false,
+  };
+
+  it('② уже стоит, а причина only_expenses действует — подсказка рядом с отметкой; снять ② можно', async () => {
+    api.state = { ...ready, stage2: verifiedFresh, blockers: [onlyExpenses] };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    expect(await screen.findByText(HINT)).toBeTruthy();
+    // свежая ② по-прежнему снимается: подсказка поведения не меняет
+    expect(button(/② Проверено/).disabled).toBe(false);
+    fireEvent.mouseOver(screen.getByText(HINT));
+    expect(await screen.findByText(/привяжите УПД на материалы/)).toBeTruthy();
+  });
+
+  it('устаревшая ② и only_expenses — подсказка и «Изменено после проверки» вместе', async () => {
+    api.state = { ...ready, stage2: { ...verifiedFresh, stale: true }, blockers: [onlyExpenses] };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    expect(await screen.findByText(HINT)).toBeTruthy();
+    expect(screen.getByText('Изменено после проверки')).toBeTruthy();
+  });
+
+  it('② не стоит — подсказки нет: причина названа в подсказке закрытой ②, как и прочие', async () => {
+    api.state = { ...ready, blockers: [onlyExpenses] };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(true));
+    expect(screen.queryByText(HINT)).toBeNull();
+    fireEvent.mouseOver(button(/② Проверено/).parentElement!);
+    expect(await screen.findByText(/У приёмки только УПД с доп. услугами/)).toBeTruthy();
+  });
+
+  it('② стоит, причин нет или другая — подсказки нет', async () => {
+    api.state = { ...ready, stage2: verifiedFresh };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(false));
+    expect(screen.queryByText(HINT)).toBeNull();
+    cleanup();
+    api.state = {
+      ...ready,
+      stage2: verifiedFresh,
+      blockers: [{ code: 'no_purpose', message: 'Укажите признак (УПД № 153 (вручную))' }],
+    };
+    renderWithQuery(<DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" />);
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(HINT)).toBeNull();
+  });
+});
+
+describe('DispatcherCheckControl: связь с карточкой (версии правок, 422)', () => {
+  it('onState получает состояние ② — карточка сверяет по нему версии правок УПД', async () => {
+    const onState = vi.fn();
+    renderWithQuery(
+      <DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" onState={onState} />,
+    );
+    await waitFor(() => expect(onState).toHaveBeenCalledTimes(1));
+    const received = onState.mock.calls[0]![0] as DispatcherState;
+    expect(received.legalUpds).toEqual([
+      expect.objectContaining({ key: 'manual:1', matchId: 'm1', marksVersion: 'v0' }),
+    ]);
+  });
+
+  it('ответ без списка УПД (сбой, старый сервер) в карточку не уходит', async () => {
+    const onState = vi.fn();
+    api.state = {} as DispatcherState;
+    renderWithQuery(
+      <DispatcherCheckControl {...props} checkedAt="2026-12-03T07:12:00.000Z" onState={onState} />,
+    );
+    await waitFor(() => expect(api.get).toHaveBeenCalled());
+    expect(onState).not.toHaveBeenCalled();
+  });
+
+  it('422 only_expenses на ②: карточке сказано перечитать строки, состояние ② перечитывается', async () => {
+    const onOnlyExpenses = vi.fn();
+    api.post.mockRejectedValueOnce(
+      Object.assign(new Error('У приёмки только УПД с доп. услугами'), { code: 'only_expenses' }),
+    );
+    renderWithQuery(
+      <DispatcherCheckControl
+        {...props}
+        checkedAt="2026-12-03T07:12:00.000Z"
+        onOnlyExpenses={onOnlyExpenses}
+      />,
+    );
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(false));
+    fireEvent.click(button(/② Проверено/));
+    fireEvent.click(await screen.findByRole('button', { name: 'Проверено' }));
+    await waitFor(() => expect(onOnlyExpenses).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+  });
+
+  it('другой отказ ② строки не перечитывает', async () => {
+    const onOnlyExpenses = vi.fn();
+    api.post.mockRejectedValueOnce(
+      Object.assign(new Error('Приёмка изменилась'), { code: 'changed' }),
+    );
+    renderWithQuery(
+      <DispatcherCheckControl
+        {...props}
+        checkedAt="2026-12-03T07:12:00.000Z"
+        onOnlyExpenses={onOnlyExpenses}
+      />,
+    );
+    await waitFor(() => expect(button(/② Проверено/).disabled).toBe(false));
+    fireEvent.click(button(/② Проверено/));
+    fireEvent.click(await screen.findByRole('button', { name: 'Проверено' }));
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+    expect(onOnlyExpenses).not.toHaveBeenCalled();
   });
 });

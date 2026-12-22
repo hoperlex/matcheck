@@ -1039,12 +1039,15 @@ suite('категории строк УПД в ② «Проверено» (ре�
     it('смена ПрТовРаб после закрытия: строка без итога под новым ключом — pending и причина, пока обход не вернёт документ', async () => {
       await setFeature(true);
       const id = await delivery();
-      const src = await srcDoc(id, { items: [{ ...SERVICE, kind: null }] });
+      // Материал рядом: УПД только из «Доставки» теперь блокирует ② (`only_expenses`), а здесь
+      // проверяется причина `categories_pending`.
+      const src = await srcDoc(id, { items: [{ ...SERVICE, kind: null }, GOODS] });
       await enrollAndRun(src);
       expect((await dispatcherState(db, id))!.blockers).toEqual([]);
 
       // Позицию переразобрали: теперь это услуга (ключ другой — старый итог ему не подходит).
-      await sql`UPDATE source_document_items SET item_kind = 3 WHERE source_document_id = ${src.id}`;
+      await sql`UPDATE source_document_items SET item_kind = 3
+                 WHERE source_document_id = ${src.id} AND name_raw = ${SERVICE.name}`;
       expect(codesOf((await dispatcherState(db, id))!.blockers)).toEqual(['categories_pending']);
       expect((await liveBody(id)).docs[0]!.categorization).toEqual({
         state: 'pending',

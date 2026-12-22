@@ -40,12 +40,14 @@ import {
   compositionOf,
   loadExpenseLines,
   loadExpenseMarks,
+  marksVersionOf,
   sourceDocumentVersion,
   viewExpenseLines,
   writeExpenseMark,
   type ExpenseDocRef,
   type ExpenseLineInput,
 } from '../domain/expenses/marks.js';
+import { SOURCE_LINES_NOT_READY } from '../domain/expenses/composition.js';
 import { asZod } from '../lib/fastify.js';
 import { publishEvent } from './events.js';
 
@@ -109,7 +111,7 @@ async function documentLines(
       .where(eq(sourceDocuments.id, ref.id))
       .limit(1);
     if (!doc) throw new ExpenseWriteError(404, 'not_found', 'УПД не найдена');
-    if (['queued', 'processing', 'parse_failed', 'archived'].includes(doc.status)) {
+    if (SOURCE_LINES_NOT_READY.includes(doc.status)) {
       throw new ExpenseWriteError(409, 'not_ready', 'Строки УПД ещё не готовы');
     }
     return (await loadExpenseLines(app.db, ref)) ?? [];
@@ -216,8 +218,9 @@ async function writeMarks(
         if (await writeExpenseMark(tx, resolved.ref, line, m.mark, input.userId)) changed = true;
       }
     }
-    const after = viewExpenseLines(resolved.ref, lines, await loadExpenseMarks(tx, resolved.ref));
-    return { deliveries, version, after, changed };
+    const afterMarks = await loadExpenseMarks(tx, resolved.ref);
+    const after = viewExpenseLines(resolved.ref, lines, afterMarks);
+    return { deliveries, version, after, marksVersion: marksVersionOf(afterMarks.values()), changed };
   });
 
   // Идемпотентность: повтор той же правки ничего не меняет — и карточки не дёргаются.
@@ -235,6 +238,7 @@ async function writeMarks(
     documentVersion: outcome.version,
     composition: compositionOf(outcome.after),
     lines: outcome.after,
+    marksVersion: outcome.marksVersion,
   };
 }
 

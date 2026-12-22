@@ -117,7 +117,12 @@ import { contractQueryKeys, LinkContractModal } from './LinkContractModal';
 import { useDeliveryContract } from './useDeliveryContract';
 import { LinkedEdoChips, type LinkedEdoDocument } from './LinkedEdoChips';
 import { computeVatSum, toNum } from './itemMoney';
-import { invalidateEdoItems, useDeliveryEdoItems, type EdoItemsEntry } from './useDeliveryEdoItems';
+import {
+  invalidateEdoItems,
+  invalidateEdoItemsOnMarksChange,
+  useDeliveryEdoItems,
+  type EdoItemsEntry,
+} from './useDeliveryEdoItems';
 import { useDeliveryEdoShared } from './useDeliveryEdoShared';
 import { useReconciliationSources } from './useReconciliationSources';
 import {
@@ -132,6 +137,8 @@ import {
 } from './reconciliationColumns';
 import { ShareEdoModal } from './ShareEdoModal';
 import { edoMatchesForSection, edoMatchesWithoutSection } from './edoSectionMatches';
+import { scanBlockHeading } from './edoComposition';
+import { ExpenseDocumentMenu } from './ExpenseControls';
 import {
   DeliveryEdoOnlyBlocks,
   DeliveryEdoSectionBody,
@@ -2898,6 +2905,14 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
               checkedAt={loadedDelivery.dispatcherCheckedAt}
               checkedByUserEmail={loadedDelivery.dispatcherCheckedByUserEmail}
               pendingDeletion={isPending}
+              // Правку «доп. услуга / материал» мог сделать другой человек или другая приёмка той же
+              // УПД: версия правок в состоянии ② разошлась с кэшем — строки этой привязки перечитать.
+              onState={(state) =>
+                invalidateEdoItemsOnMarksChange(queryClient, loadedDelivery.id, state.legalUpds)
+              }
+              // ② отказала «только доп. услуги»: состав у карточки мог быть `unknown` (лёгкий режим) —
+              // строки перечитываются (чтение заодно индексирует документ).
+              onOnlyExpenses={() => void invalidateEdoItems(queryClient, loadedDelivery.id)}
             />
           </Space>
         )}
@@ -3173,8 +3188,11 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
             const source = entries.every((entry) => isManualUpd(entry.match.operator))
               ? 'вручную'
               : 'ЭДО';
+            // Тип УПД по УПД блока, кроме «только доп. услуги»: отдельная «Доставка» блок
+            // материалов не описывает (привязана только она — прежнее «Материалы» с пометкой).
+            const { heading, note } = scanBlockHeading(entries);
             return withReconSummary(
-              `Материалы · ${sourceKindLabel(doc.kind)} № ${doc.docNumber ?? 'без номера'} · ${source}${edoCountLabel(entries)}`,
+              `${heading} · ${sourceKindLabel(doc.kind)} № ${doc.docNumber ?? 'без номера'} · ${source}${edoCountLabel(entries)}${note ? ` · ${note}` : ''}`,
               recon,
             );
           }}
@@ -3260,6 +3278,14 @@ export default function KppPage({ embedded = false }: { embedded?: boolean }) {
                     unlinkPending={unlinkContract.isPending}
                   />
                 )}
+                {sectionEdoEntries(doc).map((entry) => (
+                  <ExpenseDocumentMenu
+                    key={entry.match.id}
+                    deliveryId={loadedDelivery.id}
+                    entry={entry}
+                    withNumber={own.length > 1}
+                  />
+                ))}
                 {canLinkUpd && own.length > 0 && (
                   <LinkedEdoChips
                     deliveryId={loadedDelivery.id}

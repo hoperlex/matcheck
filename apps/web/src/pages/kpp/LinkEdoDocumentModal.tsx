@@ -170,6 +170,14 @@ function isStranger(candidate: Candidate): boolean {
   return candidate.otherSupplier && candidate.level === 'weak';
 }
 
+/**
+ * УПД «только услуги» из реестра (например, отдельная «Доставка»): сервер ищет
+ * их своим запросом и своей квотой, окно показывает отдельной группой.
+ */
+function isServicesOnly(candidate: Candidate): boolean {
+  return candidate.source === 'export' && candidate.contentCategory === 'services';
+}
+
 /** «Уже в приёмке 21041» / «Уже в приёмках 21041, 21070 и ещё 3». */
 function usedElsewhereLabel(candidate: Candidate): string {
   if (!candidate.usedIn.length) return `Уже в ${candidate.usedElsewhere} приёмках`;
@@ -458,11 +466,16 @@ export function LinkEdoDocumentModal({
 
   const items = data?.items ?? [];
   // В ручном поиске человек ищет конкретную УПД — там ничего не сворачиваем.
-  // Если других результатов нет, сворачивать весь список было бы равносильно
-  // пустому окну: такие строки показываем сразу, с отметкой «Другой поставщик».
-  const collapseStrangers = !query && !diagnostics?.dateFallback && items.some((item) => !isStranger(item));
-  const mainItems = collapseStrangers ? items.filter((candidate) => !isStranger(candidate)) : items;
-  const strangers = collapseStrangers ? items.filter(isStranger) : [];
+  // УПД «только услуги» без поиска — отдельной свёрнутой группой под списком;
+  // если кроме них ничего нет, свернуть их значило бы показать пустое окно.
+  const collapseServices = !query && items.some((item) => !isServicesOnly(item));
+  const listed = collapseServices ? items.filter((candidate) => !isServicesOnly(candidate)) : items;
+  const servicesOnly = collapseServices ? items.filter(isServicesOnly) : [];
+  // Так же и чужие поставщики: если других результатов нет, строки показываем
+  // сразу, с отметкой «Другой поставщик».
+  const collapseStrangers = !query && !diagnostics?.dateFallback && listed.some((item) => !isStranger(item));
+  const mainItems = collapseStrangers ? listed.filter((candidate) => !isStranger(candidate)) : listed;
+  const strangers = collapseStrangers ? listed.filter(isStranger) : [];
 
   // Шапка совпала у строк разных операторов, а копией сервер их не признал.
   const twins = possibleTwins(items);
@@ -508,8 +521,13 @@ export function LinkEdoDocumentModal({
                 ))}
               </Space>
             )}
-            {row.source === 'export' && row.contentCategory !== 'materials' && (
-              <Typography.Text type="warning">Состав требует проверки</Typography.Text>
+            {isServicesOnly(row) ? (
+              <Typography.Text type="secondary">только услуги</Typography.Text>
+            ) : (
+              row.source === 'export' &&
+              row.contentCategory !== 'materials' && (
+                <Typography.Text type="warning">Состав требует проверки</Typography.Text>
+              )
             )}
           </Space>
         ),
@@ -776,6 +794,30 @@ export function LinkEdoDocumentModal({
               : 'УПД рядом с датой приёмки в реестре ЭДО не найдены. Попробуйте поиск по номеру или поставщику.',
           }}
         />
+        {servicesOnly.length > 0 && (
+          <Collapse
+            size="small"
+            items={[
+              {
+                key: 'services',
+                label: `Только услуги (${servicesOnly.length})`,
+                children: (
+                  <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                    <Typography.Text type="secondary">
+                      УПД без материалов: доставка, погрузка, работы и другие услуги.
+                    </Typography.Text>
+                    <Table<Candidate>
+                      {...tableProps}
+                      dataSource={servicesOnly}
+                      scroll={{ x: 950 }}
+                      pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage: true }}
+                    />
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        )}
         {strangers.length > 0 && (
           <Collapse
             size="small"
