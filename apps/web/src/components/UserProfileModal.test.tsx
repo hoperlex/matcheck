@@ -6,11 +6,14 @@
  *    su10 не уходим; «Повторить» — с тем же sessionId;
  *  - SSO-сессия после подтверждения уходит на выход из su10;
  *  - режим keycloak: у офиса вместо формы пароля — ссылка в кабинет su10;
- *  - режим password — как раньше: форма, без «Выйти везде».
+ *  - режим password — как раньше: форма, без «Выйти везде»;
+ *  - «Мои материалы» (склады Э5c): строка с числом позиций и объектов только у учётки с
+ *    «Моими материалами», переход на страницу; без привязки — подсказка; запрос — только
+ *    `/warehouses/me`.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthConfigResponse, UserDto } from '@matcheck/contracts';
 import type * as ApiModule from '../services/api';
@@ -143,5 +146,90 @@ describe('пароль', () => {
     expect(await screen.findByLabelText('Текущий пароль')).toBeTruthy();
     expect(screen.queryByRole('link', { name: /Сменить пароль/ })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Выйти везде' })).toBeNull();
+  });
+});
+
+describe('«Мои материалы»', () => {
+  const PASSWORD: AuthConfigResponse = { mode: 'password', ssoReady: false, accountUrl: null };
+  const MOL = '11111111-1111-4111-8111-111111111111';
+  const site = (n: number, positions: number) => ({
+    id: `2222222${n}-2222-4222-8222-222222222222`,
+    code: `Д${n}`,
+    name: `Объект ${n}`,
+    positions,
+  });
+  const meBody = (sites: ReturnType<typeof site>[], started = true) => ({
+    started,
+    startDate: started ? '2026-12-01' : null,
+    date: '2026-12-18',
+    from: null,
+    to: null,
+    sites,
+    items: [],
+    total: 0,
+    unmatched: [],
+    holder: { holder: `mol:${MOL}`, kind: 'mol', id: MOL, name: 'Кенгашев', flag: null },
+    anchor: null,
+  });
+  const meCalls = () => mocks.apiGet.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith('/warehouses/me'));
+
+  function renderWith(user: UserDto, me: () => unknown) {
+    mocks.apiGet.mockImplementation(async (url: string) => {
+      if (url === '/public/auth-config') return PASSWORD;
+      if (url.startsWith('/warehouses/me?')) return me();
+      throw new Error(`unexpected GET ${url}`);
+    });
+    useAuthStore.getState().setAuth(TOKEN, user);
+    const onClose = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route path="/" element={<UserProfileModal open onClose={onClose} />} />
+            <Route path="/my-materials" element={<div>страница моих материалов</div>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    return onClose;
+  }
+
+  it('Пользователь: позиции и объекты со всех объектов, переход на «Мои материалы»', async () => {
+    const onClose = renderWith({ ...MANAGER, role: 'member' }, () => meBody([site(1, 3), site(2, 2)]));
+    fireEvent.click(await screen.findByText(/Мои материалы: 5 позиций на 2 объектах →/));
+    expect(await screen.findByText('страница моих материалов')).toBeTruthy();
+    expect(onClose).toHaveBeenCalled();
+    expect(meCalls()).toHaveLength(1);
+    expect(meCalls()[0]).toMatch(/[?&]limit=1(&|$)/);
+    expect(meCalls()[0]).toMatch(/[?&]date=\d{4}-\d{2}-\d{2}(&|$)/);
+  });
+
+  it('менеджер с привязанной записью МОЛ — тоже; «1 позиция на 1 объекте»', async () => {
+    renderWith({ ...MANAGER, responsiblePersonId: MOL } as UserDto, () => meBody([site(1, 1)]));
+    expect(await screen.findByText(/Мои материалы: 1 позиция на 1 объекте →/)).toBeTruthy();
+  });
+
+  it('менеджер без привязки — строки нет и запроса к /warehouses/me нет', async () => {
+    renderWith(MANAGER, () => meBody([site(1, 1)]));
+    expect(await screen.findByLabelText('Текущий пароль')).toBeTruthy();
+    expect(screen.queryByText(/Мои материалы/)).toBeNull();
+    expect(meCalls()).toEqual([]);
+  });
+
+  it('учёт не начат, ничего не числится, учётка не привязана', async () => {
+    renderWith({ ...MANAGER, role: 'member' }, () => meBody([], false));
+    expect(await screen.findByText(/Мои материалы: учёт ещё не начат →/)).toBeTruthy();
+    cleanup();
+    renderWith({ ...MANAGER, role: 'member' }, () => meBody([]));
+    expect(await screen.findByText(/Мои материалы: пока ничего не числится →/)).toBeTruthy();
+    cleanup();
+    const { ApiError } = await import('../services/api');
+    renderWith({ ...MANAGER, role: 'member' }, () => {
+      throw new ApiError(404, 'not_bound', 'Учётка не привязана');
+    });
+    expect(
+      await screen.findByText(/Мои материалы: учётка не привязана к МОЛ или подрядчику — обратитесь к администратору/),
+    ).toBeTruthy();
   });
 });

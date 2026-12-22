@@ -2,7 +2,7 @@
 // карточки и журнала. Незнакомое значение (новая сборка API раньше веба) не
 // роняет экран: подпись — само значение, цвет — нейтральный.
 
-import type { Transfer, TransferEvent, TransferState } from '@matcheck/contracts';
+import type { Transfer, TransferEvent, TransferLinkCandidate, TransferState } from '@matcheck/contracts';
 
 export const TRANSFER_STATE_LABELS: Record<TransferState, { label: string; color: string }> = {
   requested: { label: 'Ждёт согласования', color: 'gold' },
@@ -118,4 +118,21 @@ export function qtyDiff(requested: string, received: string | null): string | nu
   if (diff === 0) return '0';
   const s = String(Math.round(diff * 10000) / 10000).replace('.', ',');
   return diff > 0 ? `+${s}` : s.replace('-', '−');
+}
+
+/**
+ * Тип отгрузки «Перемещение на объект», который КПП выбирает на планшете
+ * (`shipments.purpose`). Планшет 1.0.42 о заявках не знает: рейс по заявке он
+ * оформляет обычной отгрузкой с этим типом, без связи с заявкой.
+ */
+export const LEGACY_TRANSFER_PURPOSE = 'Перемещение на объект';
+
+/**
+ * Отгрузки отправителя, похожие на рейс этой заявки: тип «Перемещение на объект»
+ * или тот же госномер, что у приёмки. Подбор сервера уже ограничен объектом-
+ * отправителем, 7 днями и отгрузками без заявки; остальные отгрузки без получателя
+ * (вывоз мусора, без типа — сотни в месяц) подсказку не включают.
+ */
+export function likelyTripShipments(items: readonly TransferLinkCandidate[]): TransferLinkCandidate[] {
+  return items.filter((c) => c.purpose === LEGACY_TRANSFER_PURPOSE || c.sameVehicle);
 }

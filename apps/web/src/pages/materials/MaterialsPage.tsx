@@ -4,7 +4,8 @@ import { PictureOutlined } from '@ant-design/icons';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
 import { MaterialPhotosModal } from './MaterialPhotosModal';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { usePermissions } from '../../shared/hooks/usePermissions';
 import type {
   CustomerCounterparty,
   MovementRow,
@@ -101,8 +102,9 @@ export default function MaterialsPage() {
   // Все фильтры, страница и сортировка — в адресе (materialsFilters.ts): так
   // они переживают переход в приёмку и обратно, «Назад» и меню.
   const [params, setParams] = useSearchParams();
-  const { siteIds, contractorIds, q, types, dateRange, docDateRange, sort, order, page } =
+  const { siteIds, contractorIds, molIds, q, types, dateRange, docDateRange, sort, order, page } =
     readMaterialsFilters(params, asMovementSort);
+  const perms = usePermissions();
   // Единственная точка записи. Один setParams на действие: два вызова от одного
   // снимка адреса затёрли бы друг друга.
   const updateParams = (patch: SearchParamsPatch) => {
@@ -146,7 +148,7 @@ export default function MaterialsPage() {
     queryKey: [
       'reports',
       'movements',
-      { siteIds, contractorIds, q, types, dateRange, docDateRange, sort, order, page },
+      { siteIds, contractorIds, molIds, q, types, dateRange, docDateRange, sort, order, page },
     ],
     queryFn: () => {
       const qs = new URLSearchParams({
@@ -155,6 +157,7 @@ export default function MaterialsPage() {
       });
       if (siteIds.length) qs.set('siteId', siteIds.join(','));
       if (contractorIds.length) qs.set('contractorId', contractorIds.join(','));
+      if (molIds.length) qs.set('molId', molIds.join(','));
       if (q) qs.set('q', q);
       // Выбранные виды строк сужают выборку на сервере; все (или ни одного) —
       // значит показываем всё (materialsFilters.movementTypeQuery).
@@ -186,6 +189,16 @@ export default function MaterialsPage() {
   const contractorOptions = useMemo(
     () => contractorFilterOptions(customerCounterparties.data?.items ?? []),
     [customerCounterparties.data],
+  );
+  // МОЛ — тот же справочник, что в формах (активные: ФОТ и добавленные вручную).
+  const mols = useQuery({
+    queryKey: ['responsible-persons', 'active'],
+    queryFn: () =>
+      api.get<{ items: { id: string; fullName: string }[] }>('/responsible-persons?activeOnly=true&limit=500'),
+  });
+  const molOptions = useMemo(
+    () => (mols.data?.items ?? []).map((m) => ({ value: m.id, label: m.fullName })),
+    [mols.data],
   );
 
   // Сортировка серверная — колонке достаточно знать, активна ли она сейчас.
@@ -240,9 +253,14 @@ export default function MaterialsPage() {
   return (
     <StickyPageHeader
       header={
-        <Typography.Title level={3} style={{ margin: 0 }}>
-          История поступлений
-        </Typography.Title>
+        <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
+          <Typography.Title level={3} style={{ margin: 0 }}>
+            История поступлений
+          </Typography.Title>
+          {perms.canView('warehouses') ? (
+            <Link to="/warehouses">Остатки на дату → Склады</Link>
+          ) : null}
+        </Space>
       }
     >
       <StickyPageHeader
@@ -271,6 +289,16 @@ export default function MaterialsPage() {
               onChange={(ids) => updateFilters({ contractorIds: ids })}
               loading={customerCounterparties.isLoading}
               options={contractorOptions}
+              popupWidth={360}
+            />
+            <FilterSelect
+              mode="multiple"
+              width={240}
+              placeholder="МОЛ"
+              value={molIds}
+              onChange={(ids: string[]) => updateFilters({ molIds: ids })}
+              loading={mols.isLoading}
+              options={molOptions}
               popupWidth={360}
             />
             <DebouncedSearch
@@ -304,7 +332,7 @@ export default function MaterialsPage() {
           // минимальной ширины таблица отдавала «Объекту», «Поставщику» и
           // «Подрядчику» по ~40px — подпись «ОБЪЕКТ» рвалась на пять строк.
           // Теперь у них свои ширины, а на узком экране таблица скроллится.
-          scrollX={2070}
+          scrollX={2270}
           numbered
           // «№» — номер строки страницы, а не поле сервера: клик по нему слал
           // sort=__num__, и сервер отвечал 400.
@@ -441,6 +469,20 @@ export default function MaterialsPage() {
               title: 'Ед.',
               dataIndex: 'unit',
               width: 80,
+            },
+            {
+              title: 'МОЛ',
+              dataIndex: 'molName',
+              width: 200,
+              ...externalColumnFilter<UnifiedRow>({
+                kind: 'values',
+                title: 'МОЛ',
+                options: molOptions,
+                loading: mols.isLoading,
+                value: molIds,
+                onApply: (ids) => updateFilters({ molIds: ids }),
+              }),
+              render: (v: string | null | undefined) => v ?? '—',
             },
             {
               title: 'Поставщик',

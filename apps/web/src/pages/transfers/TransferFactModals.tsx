@@ -9,7 +9,7 @@ import { useQuery } from '@tanstack/react-query';
 import type { Transfer, TransferItem, TransferLinkCandidate } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
-import { qtyDiff } from './transferLabels';
+import { likelyTripShipments, qtyDiff } from './transferLabels';
 
 export type FactKind = 'ship' | 'arrive' | 'receive' | 'link-shipment' | 'link-delivery';
 
@@ -103,11 +103,20 @@ export function TransferFactModal({
   transfer,
   onClose,
   onDone,
+  initialPicked,
+  onLinkShipment,
 }: {
   kind: FactKind;
   transfer: Transfer;
   onClose: () => void;
   onDone: (card: Transfer) => void;
+  /** Привязка: операция, отмеченная при открытии (переход из подсказки). */
+  initialPicked?: string | null;
+  /**
+   * Перейти к привязке отгрузки с планшета. Нет — у пользователя нет права
+   * привязать отгрузку объекта-отправителя: подсказка без кнопки.
+   */
+  onLinkShipment?: (shipmentId: string | null) => void;
 }) {
   const opId = useMemo(() => crypto.randomUUID(), []);
   const [qty, setQty] = useState<QtyMap>({});
@@ -116,7 +125,7 @@ export function TransferFactModal({
   const [comment, setComment] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [picked, setPicked] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(initialPicked ?? null);
 
   const linkSide = kind === 'link-shipment' ? 'shipment' : kind === 'link-delivery' ? 'delivery' : null;
   const candidates = useQuery({
@@ -124,6 +133,19 @@ export function TransferFactModal({
     queryFn: () => transfersApi.candidates(transfer.id, linkSide!),
     enabled: linkSide !== null,
   });
+
+  // Переходный период (планшеты до 1.0.43): отгрузка с планшета к заявке не
+  // привязана. Приёмка заявки без отгрузки заставит сервер оформить отгрузку по
+  // приёмке — и рейс, отгруженный с планшета, задвоится. Подсказываем сначала
+  // привязать отгрузку; действие не запрещаем — отгрузка может быть и не этим рейсом.
+  const guardShipment = (kind === 'receive' || kind === 'link-delivery') && !transfer.shipment;
+  const shipmentCandidates = useQuery({
+    queryKey: transfersKeys.candidates(transfer.id, 'shipment'),
+    queryFn: () => transfersApi.candidates(transfer.id, 'shipment'),
+    enabled: guardShipment,
+    retry: false,
+  });
+  const tripShipments = guardShipment ? likelyTripShipments(shipmentCandidates.data?.items ?? []) : [];
 
   const header = { vehiclePlate: plate || null, driverName: driver || null, comment: comment || null };
   const shippedOf = (i: TransferItem) => i.shippedQty;
@@ -190,6 +212,13 @@ export function TransferFactModal({
       destroyOnClose
     >
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
+      {tripShipments.length ? (
+        <TripShipmentHint
+          fromCode={transfer.fromSite.code}
+          shipments={tripShipments}
+          onLinkShipment={onLinkShipment}
+        />
+      ) : null}
       {linkSide ? (
         <>
           <Typography.Paragraph type="secondary">
@@ -279,6 +308,61 @@ export function TransferFactModal({
 }
 
 /** Причина отклонения (обязательна) или отмены (необязательна). */
+const HINT_LIST_LIMIT = 3;
+
+/** «Сначала привяжите отгрузку с планшета» — над формой приёмки заявки без отгрузки. */
+function TripShipmentHint({
+  fromCode,
+  shipments,
+  onLinkShipment,
+}: {
+  fromCode: string;
+  shipments: TransferLinkCandidate[];
+  onLinkShipment?: (shipmentId: string | null) => void;
+}) {
+  const one = shipments.length === 1;
+  const listed = shipments
+    .slice(0, HINT_LIST_LIMIT)
+    .map(
+      (c) =>
+        `№${c.displayId} от ${formatDateTimeRu(c.at)}${c.purpose ? ` «${c.purpose}»` : ''}${c.sameVehicle ? ', госномер совпадает' : ''}`,
+    )
+    .join('; ');
+  const more = shipments.length > HINT_LIST_LIMIT ? ` и ещё ${shipments.length - HINT_LIST_LIMIT}` : '';
+  return (
+    <Alert
+      type="warning"
+      showIcon
+      style={{ marginBottom: 12 }}
+      message={
+        one
+          ? `У ${fromCode} есть отгрузка с планшета, не привязанная к заявке`
+          : `У ${fromCode} есть отгрузки с планшета, не привязанные к заявке`
+      }
+      description={
+        <>
+          <div>
+            {listed}
+            {more}. Если это этот рейс — сначала привяжите {one ? 'её' : 'отгрузку'}, иначе система оформит вторую
+            отгрузку.
+          </div>
+          <div style={{ marginTop: 8 }}>
+            {onLinkShipment ? (
+              <Button size="small" onClick={() => onLinkShipment(one ? shipments[0]!.id : null)}>
+                {one ? `Привязать отгрузку №${shipments[0]!.displayId}` : 'Выбрать отгрузку для привязки'}
+              </Button>
+            ) : (
+              <Typography.Text type="secondary">
+                Попросите менеджера или КПП {fromCode} привязать {one ? 'её' : 'отгрузку'}.
+              </Typography.Text>
+            )}
+          </div>
+        </>
+      }
+    />
+  );
+}
+
 export function ReasonModal({
   kind,
   onClose,

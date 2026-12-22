@@ -12,7 +12,15 @@
 import { describe, it, expect } from 'vitest';
 import { MANAGED_ROLES, PAGE_CATALOG, type UserRole } from '@matcheck/contracts';
 import { can, canView, defaultPermissions } from '../../shared/utils/permissions';
-import { filterByPermissions, filterByRole, homePath, navItems } from './navItems';
+import {
+  MY_MATERIALS_PATH,
+  filterByPermissions,
+  filterByRole,
+  hasMyMaterials,
+  homePath,
+  menuItems,
+  navItems,
+} from './navItems';
 
 const ALL_ROLES: UserRole[] = ['admin', ...MANAGED_ROLES];
 
@@ -80,9 +88,9 @@ describe('homePath', () => {
       // `?? null` — потому что у роли без единого раздела (observer до выдачи
       // галочек) эталон даёт undefined, а homePath по контракту возвращает
       // именно null: это значение читает редирект с корня.
-      expect(homePath(defaultPermissions(role), role), role).toBe(
-        filterByRole(role)[0]?.path ?? null,
-      );
+      // «Пользователь» вне матрицы: его единственный раздел — «Мои материалы».
+      const expected = role === 'member' ? MY_MATERIALS_PATH : (filterByRole(role)[0]?.path ?? null);
+      expect(homePath(defaultPermissions(role), role), role).toBe(expected);
     }
   });
 
@@ -102,5 +110,27 @@ describe('homePath', () => {
     const perms = defaultPermissions('manager');
     perms.pages['references.sites'] = { view: false, create: false, edit: false, delete: false, review: false, reparse: false };
     expect(defaultPermissions('manager').pages['references.sites'].view).toBe(true);
+  });
+});
+
+describe('«Мои материалы» (склады)', () => {
+  it('Пользователю — только свой раздел, даже если в правах что-то есть', () => {
+    const items = menuItems(defaultPermissions('manager'), { role: 'member', responsiblePersonId: null });
+    expect(items.map((i) => i.path)).toEqual([MY_MATERIALS_PATH]);
+  });
+
+  it('менеджеру с записью МОЛ — первым пунктом, без записи — нет', () => {
+    const perms = defaultPermissions('manager');
+    const bound = menuItems(perms, { role: 'manager', responsiblePersonId: '11111111-1111-1111-1111-111111111111' });
+    expect(bound[0]?.path).toBe(MY_MATERIALS_PATH);
+    expect(bound.slice(1).map((i) => i.path)).toEqual(filterByPermissions(perms, 'manager').map((i) => i.path));
+    const plain = menuItems(perms, { role: 'manager', responsiblePersonId: null });
+    expect(plain.map((i) => i.path)).not.toContain(MY_MATERIALS_PATH);
+  });
+
+  it('раздел есть у Пользователя и у учётки с записью МОЛ', () => {
+    expect(hasMyMaterials({ role: 'member', responsiblePersonId: null })).toBe(true);
+    expect(hasMyMaterials({ role: 'inspector_kpp', responsiblePersonId: null })).toBe(false);
+    expect(hasMyMaterials(null)).toBe(false);
   });
 });

@@ -1,0 +1,94 @@
+// Варианты формы перемещения «Пользователя» (склады, этап Э4b) — одни и те же для
+// GET /warehouses/me/transfer-options и для проверки его заявки на сервере
+// (routes/transfers.ts): что форма предлагает, то сервер и принимает.
+
+import { sql } from 'drizzle-orm';
+import type { Db } from '../../db/client.js';
+import { getSetting } from '../settings/app-settings.js';
+import { mskDayEnd, mskDayStart, mskToday, type HolderRef } from './key.js';
+import { loadPositions } from './ledger.js';
+
+/** Ключ начала учёта в settings (день МСК строкой, 'YYYY-MM-DD'). */
+export const WAREHOUSE_START_KEY = 'warehouse.start_at';
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Начало учёта: день и момент (начало дня МСК); не задано — null. */
+export async function readWarehouseStart(
+  db: Db,
+): Promise<{ startDate: string | null; start: Date | null }> {
+  const raw = await getSetting<unknown>(WAREHOUSE_START_KEY, null, db);
+  const day = typeof raw === 'string' && DAY_RE.test(raw) ? raw : null;
+  return { startDate: day, start: day ? mskDayStart(day) : null };
+}
+
+type SiteRow = { id: string; code: string; name: string };
+
+export type TransferOptions = {
+  fromSites: SiteRow[];
+  toSites: SiteRow[];
+  recipients: { id: string; name: string }[];
+  units: { code: string; name: string }[];
+};
+
+/**
+ * Откуда — объекты, где у держателя сегодня что-то числится (до начала учёта — нигде).
+ * Куда — у МОЛ активные объекты; у подрядчика его объекты из «Контрагенты → Объекты и
+ * вид» с действующим видом (ручной, иначе из 1С; ручное «нет» скрывает связь — как
+ * effectiveKind в domain/contractor-sites/card.ts), только активные.
+ * Получатели — активные МОЛ (у подрядчика не нужны). Единицы — активные.
+ *
+ * holderOpIds — операционные контрагенты подрядчика (expandCustomerCounterpartyToOpIds):
+ * без них приход подрядчику не найти.
+ */
+export async function loadTransferOptions(
+  db: Db,
+  h: HolderRef,
+  start: Date | null,
+  holderOpIds?: string[],
+): Promise<TransferOptions> {
+  const fromSites: SiteRow[] = start
+    ? (
+        await loadPositions(db, {
+          start,
+          end: mskDayEnd(mskToday()),
+          siteIds: null,
+          holder: h,
+          ...(holderOpIds ? { holderOpIds } : {}),
+          current: true,
+          limit: 1,
+          offset: 0,
+        })
+      ).sites
+        .filter((x) => x.positions > 0)
+        .map(({ id, code, name }) => ({ id, code, name }))
+    : [];
+  const toSites = [
+    ...((await db.execute(
+      h.kind === 'mol'
+        ? sql`SELECT id, code, name FROM sites WHERE is_active ORDER BY code`
+        : sql`SELECT s.id, s.code, s.name
+                FROM customer_counterparty_sites ccs
+                JOIN sites s ON s.id = ccs.site_id
+               WHERE ccs.customer_counterparty_id = ${h.id}
+                 AND s.is_active
+                 AND ccs.manual_kind IS DISTINCT FROM 'none'
+                 AND coalesce(ccs.manual_kind, ccs.onec_kind) IS NOT NULL
+               ORDER BY s.code`,
+    )) as unknown as SiteRow[]),
+  ];
+  const recipients =
+    h.kind === 'mol'
+      ? [
+          ...((await db.execute(
+            sql`SELECT id, full_name AS name FROM responsible_persons
+                 WHERE is_active ORDER BY full_name`,
+          )) as unknown as { id: string; name: string }[]),
+        ]
+      : [];
+  const units = [
+    ...((await db.execute(
+      sql`SELECT code, name FROM units WHERE is_active ORDER BY name`,
+    )) as unknown as { code: string; name: string }[]),
+  ];
+  return { fromSites, toSites, recipients, units };
+}

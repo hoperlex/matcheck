@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { decimalString } from './decimal-string.js';
-import { ItemKindSchema } from './deliveries.js';
+import { DeliveryPurposeSchema, ItemKindSchema } from './deliveries.js';
 
 // Перемещения между объектами (0172): заявка → согласование → отгрузка → приёмка.
 // Заявка — отдельный документ; отгрузка и приёмка — обычные операции со ссылкой на
@@ -72,6 +72,14 @@ export const TransferItemInputSchema = z.object({
   /** ОС — строка на экземпляр, количество 1. */
   qty: positiveQty,
   comment: optionalText(1000),
+  /**
+   * Ключ складской позиции отправителя, из которой строка выбрана («Переместить
+   * выбранное», склады 0173). Обе стороны перемещения считаются по нему. Не передан —
+   * строка введена вручную или из Excel.
+   */
+  sourceKey: z.string().trim().min(1).max(2000).nullable().optional(),
+  /** Признак позиции (давальческий, реализация…), переносится получателю. */
+  purpose: DeliveryPurposeSchema.nullable().optional(),
 });
 export type TransferItemInput = z.infer<typeof TransferItemInputSchema>;
 
@@ -137,6 +145,9 @@ export const TransferItemSchema = z.object({
   shippedQty: z.string().nullable(),
   /** Принято по основной действующей приёмке; null — приёмки нет или не сверено. */
   receivedQty: z.string().nullable(),
+  /** Строка выбрана со склада отправителя (ключ позиции); null — введена вручную. */
+  sourceKey: z.string().nullable(),
+  purpose: DeliveryPurposeSchema.nullable(),
 });
 export type TransferItem = z.infer<typeof TransferItemSchema>;
 
@@ -228,7 +239,16 @@ export const TransferSchema = z.object({
   cancelledBy: RefSchema.nullable(),
   cancelledAt: z.string().nullable(),
   cancelledReason: z.string().nullable(),
-  shipment: OperationRefSchema.extend({ auto: z.boolean() }).nullable(),
+  /**
+   * vehiclePlate и shippedAt — госномер и время рейса для объекта-получателя: чужие
+   * отгрузки ему в /sync не приходят, а планшету нужно показать «В пути» с номером
+   * машины. optional — аддитивно (этап 2b-0).
+   */
+  shipment: OperationRefSchema.extend({
+    auto: z.boolean(),
+    vehiclePlate: z.string().nullable().optional(),
+    shippedAt: z.string().nullable().optional(),
+  }).nullable(),
   delivery: OperationRefSchema.nullable(),
   /**
    * Повторные оформления (не помеченные на удаление) — для сверки и «Сделать

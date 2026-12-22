@@ -29,6 +29,7 @@ export function UnitSelect({
   bordered = true,
   style,
   variant,
+  units: given,
 }: {
   value: string | null | undefined;
   onChange: (v: string | null) => void;
@@ -38,14 +39,20 @@ export function UnitSelect({
   bordered?: boolean;
   style?: React.CSSProperties;
   variant?: 'outlined' | 'borderless' | 'filled';
+  /**
+   * Готовый список единиц (форма «Пользователя»: справочник /units ему закрыт, единицы
+   * приходят в вариантах формы). Задан — справочник не запрашивается.
+   */
+  units?: { code: string }[];
 }): JSX.Element {
   const list = useQuery({
     queryKey: ['units', 'active'],
     queryFn: () => api.get<ListResp>('/units?activeOnly=true&limit=2000'),
     // Справочник стабилен, ~20 записей, агрессивно кэшируем.
     staleTime: 10 * 60 * 1000,
+    enabled: !given,
   });
-  const units = list.data?.items ?? [];
+  const units = given ?? list.data?.items ?? [];
 
   // Нормализация для матчинга legacy-значений со справочником: убираем
   // регистр, пробелы и не-словарные символы. «М3» / «м3 » / « M3 » → «м3»

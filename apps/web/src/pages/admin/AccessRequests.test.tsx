@@ -210,7 +210,13 @@ describe('Заявки на доступ', () => {
     await waitFor(() =>
       expect(apiPost).toHaveBeenCalledWith(
         `/admin/identity-requests/${PENDING.id}/create-user`,
-        expect.objectContaining({ role: 'manager', fullName: 'Петрова Анна' }),
+        // Роль по умолчанию — «Пользователь» (решение владельца 17.12.2026), привязки — обе пустые.
+        expect.objectContaining({
+          role: 'member',
+          fullName: 'Петрова Анна',
+          responsiblePersonId: null,
+          contractorCustomerId: null,
+        }),
       ),
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Привязать к существующему' }));

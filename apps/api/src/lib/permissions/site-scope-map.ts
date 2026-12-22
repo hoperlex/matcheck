@@ -43,6 +43,14 @@ const ENFORCED = [
   'GET /api/v1/transfers/:id/attachments/:attachmentId/file',
   // Счётчики Операций
   'GET /api/v1/reports/operations-counters',
+  // Склады: записи книги фильтруются по объекту до агрегации (domain/warehouse/ledger.ts).
+  // settings отдаёт только дату начала учёта — данных объектов в ответе нет.
+  'GET /api/v1/warehouses/settings',
+  'GET /api/v1/warehouses',
+  'GET /api/v1/warehouses/items',
+  'GET /api/v1/warehouses/holders/:holder',
+  'GET /api/v1/warehouses/holders/:holder/history',
+  'GET /api/v1/warehouses/trail',
   // Фото
   'GET /api/v1/photos/:id/url',
   'GET /api/v1/photos/:id/content',

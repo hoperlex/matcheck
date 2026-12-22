@@ -33,6 +33,7 @@ import type {
 import type { Db } from '../../db/client.js';
 import { hashPassword } from '../auth/password.js';
 import type { SsoConfig } from './config.js';
+import { isMolBindingTaken, resolveHolderBinding } from '../users/holder-binding.js';
 
 export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 export type Exec = Db | Tx;
@@ -377,11 +378,32 @@ function requirePending(req: RequestRow): void {
 export async function normalizeRoleBindings(
   ex: Exec,
   role: UserRole,
-  input: { siteId?: string | null; siteIds?: string[]; contractorCustomerId?: string | null },
-): Promise<{ siteId: string | null; siteIds: string[]; contractorCustomerId: string | null }> {
+  input: {
+    siteId?: string | null;
+    siteIds?: string[];
+    contractorCustomerId?: string | null;
+    responsiblePersonId?: string | null;
+  },
+  /** Учётка создаётся активной (одобрение su10): Пользователю нужна привязка сразу. */
+  opts: { isActive: boolean } = { isActive: true },
+): Promise<{
+  siteId: string | null;
+  siteIds: string[];
+  contractorCustomerId: string | null;
+  responsiblePersonId: string | null;
+}> {
   const siteId = role === 'inspector_kpp' ? (input.siteId ?? null) : null;
-  const contractorCustomerId = role === 'contractor' ? (input.contractorCustomerId ?? null) : null;
   const siteIds = role === 'observer' ? [...new Set(input.siteIds ?? [])] : [];
+  // Держатель материалов (МОЛ или подрядчик): правила — общие с правкой пользователя.
+  const holder = await resolveHolderBinding(ex, {
+    role,
+    isActive: opts.isActive,
+    userId: null,
+    currentResponsiblePersonId: null,
+    responsiblePersonId: input.responsiblePersonId ?? null,
+    contractorCustomerId: input.contractorCustomerId ?? null,
+  });
+  const contractorCustomerId = holder.contractorCustomerId;
   const checkSites = [...siteIds, ...(siteId ? [siteId] : [])];
   if (checkSites.length > 0) {
     const found = await rows<{ id: string }>(
@@ -392,14 +414,7 @@ export async function normalizeRoleBindings(
       throw new IdentityError('site_not_available', 400, 'Объект не найден или неактивен');
     }
   }
-  if (contractorCustomerId) {
-    const [cc] = await rows<{ id: string }>(
-      ex,
-      sql`SELECT id FROM customer_counterparties WHERE id = ${contractorCustomerId}`,
-    );
-    if (!cc) throw new IdentityError('contractor_not_found', 400, 'Подрядчик не найден');
-  }
-  return { siteId, siteIds, contractorCustomerId };
+  return { siteId, siteIds, contractorCustomerId, responsiblePersonId: holder.responsiblePersonId };
 }
 
 /** Пароль, который никто не знает: вход только через su10 (или после «Задать пароль»). */
@@ -415,6 +430,7 @@ async function insertUserOrConflict(
     role: UserRole;
     siteId: string | null;
     contractorCustomerId: string | null;
+    responsiblePersonId: string | null;
     phone: string | null;
     passwordHash: string;
   },
@@ -433,14 +449,20 @@ async function insertUserOrConflict(
     return await tx.transaction(async (sp) => {
       const [row] = await rows<{ id: string }>(
         sp,
-        sql`INSERT INTO users (email, password_hash, role, is_active, site_id, contractor_customer_id, phone, full_name)
+        sql`INSERT INTO users (email, password_hash, role, is_active, site_id, contractor_customer_id,
+                               responsible_person_id, phone, full_name)
             VALUES (${values.email}, ${values.passwordHash}, ${values.role}, true, ${values.siteId},
-                    ${values.contractorCustomerId}, ${values.phone}, ${values.fullName})
+                    ${values.contractorCustomerId}, ${values.responsiblePersonId}, ${values.phone},
+                    ${values.fullName})
             RETURNING id`,
       );
       return row!.id;
     });
   } catch (err) {
+    // Гонка двух учёток за одну запись МОЛ мимо блокировки — тот же ответ, что у проверки.
+    if (isMolBindingTaken(err)) {
+      throw new IdentityError('mol_taken', 409, 'Запись МОЛ уже привязана к другой учётке');
+    }
     if ((err as { code?: string }).code === '23505') {
       const [again] = await rows<{ id: string }>(
         tx,
@@ -484,6 +506,7 @@ export async function adminCreateUser(
       role: body.role,
       siteId: bindings.siteId,
       contractorCustomerId: bindings.contractorCustomerId,
+      responsiblePersonId: bindings.responsiblePersonId,
       phone,
       passwordHash,
     });

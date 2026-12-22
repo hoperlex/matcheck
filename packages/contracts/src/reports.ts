@@ -140,6 +140,12 @@ export const MovementRowSchema = z.object({
   counterSiteCode: z.string().nullable().optional(),
   counterSiteName: z.string().nullable().optional(),
   counterMolName: z.string().nullable().optional(),
+  /**
+   * МОЛ строки (склады, 0173): у поступления — получатель строки (в «Разных
+   * получателях» — по её документу); у перемещения — «откуда → куда»; у отгрузки —
+   * МОЛ-получатель, если указан. Необязательное: старый ответ его не содержит.
+   */
+  molName: z.string().nullable().optional(),
   /** Отгрузка «Перемещение на объект», оформленная до заявок: получатель не указан. */
   legacyTransfer: z.boolean().optional(),
   supplierName: z.string().nullable(),

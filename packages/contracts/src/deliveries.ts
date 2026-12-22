@@ -31,6 +31,13 @@ export const DeliveryItemSchema = z.object({
   sourceDocumentId: z.string().uuid().nullable().optional(),
   /** Конкретная строка документа-источника; null после его переразбора. */
   sourceDocumentItemId: z.string().uuid().nullable().optional(),
+  /**
+   * Строка заявки на перемещение (0172), которой соответствует позиция; null —
+   * позиция не из заявки (добавлена вручную или операция без заявки). Read-only:
+   * по нему планшет отличает строки заявки от своих и продолжает рейс после
+   * переустановки. optional — старые продюсеры и клиенты поля не знают.
+   */
+  transferItemId: z.string().uuid().nullable().optional(),
   itemKind: ItemKindSchema,
   materialId: z.string().uuid().nullable(),
   assetId: z.string().uuid().nullable(),

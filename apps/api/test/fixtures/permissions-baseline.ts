@@ -29,6 +29,8 @@ export const NAV_ACCESS: Record<PageId, ManagedRole[]> = {
   'documents.extra_only': ['manager'],
   // router.tsx: /materials — admin, manager, inspector_kpp.
   materials_journal: ['manager', 'inspector_kpp'],
+  // Новая страница (0173): «Склады» — admin, manager, monitor (пункт меню — этап Э3).
+  warehouses: ['manager', 'monitor'],
   // router.tsx: /stats — admin, manager.
   stats: ['manager'],
   // router.tsx: /references/* — admin, manager (весь раздел одним гардом).

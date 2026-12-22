@@ -39,6 +39,16 @@ import { SOURCE_LABELS, eventText, flagLabels, opStatusLabel, qtyDiff, stateLabe
 const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 
 function OpLink({ kind, op, auto }: { kind: 'shipment' | 'delivery'; op: { id: string; displayId: number }; auto?: boolean }) {
+  // «Пользователю» операции не открыты: номер — подписью, без ссылки.
+  const isMember = useAuthStore((s) => s.user?.role === 'member');
+  if (isMember) {
+    return (
+      <span>
+        {kind === 'shipment' ? 'отгрузка' : 'приёмка'} №{op.displayId}
+        {auto ? ' (по приёмке)' : ''}
+      </span>
+    );
+  }
   return (
     <a href={operationCardUrl(kind, op.id, 'transfer')} target="_blank" rel="noreferrer">
       {kind === 'shipment' ? 'отгрузка' : 'приёмка'} №{op.displayId}
@@ -62,6 +72,12 @@ export function TransferCardModal({
   const user = useAuthStore((s) => s.user);
   const { can } = usePermissions();
   const [fact, setFact] = useState<FactKind | null>(null);
+  // Отгрузка, отмеченная при переходе из подсказки «сначала привяжите отгрузку».
+  const [factPicked, setFactPicked] = useState<string | null>(null);
+  const closeFact = () => {
+    setFact(null);
+    setFactPicked(null);
+  };
   const [reason, setReason] = useState<'reject' | 'cancel' | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -109,9 +125,17 @@ export function TransferCardModal({
   const closed = t.state === 'rejected' || t.state === 'cancelled';
   const canShip = can('operations.shipments', 'create') && onFrom;
   const canReceive = can('operations.deliveries', 'create') && onTo;
+  const isMember = user?.role === 'member';
+  // «Пользователь» вне матрицы: файлы прикладывает автор заявки (сервер сверяет сам).
   const canManageFiles =
-    !closed && can('operations.transfers', 'edit') && (t.createdBy?.id === user?.id || ['admin', 'manager'].includes(user?.role ?? ''));
+    !closed &&
+    (isMember
+      ? t.createdBy?.id === user?.id
+      : can('operations.transfers', 'edit') &&
+        (t.createdBy?.id === user?.id || ['admin', 'manager'].includes(user?.role ?? '')));
   const shipmentPending = !t.shipment || t.shipment.auto;
+  const canLinkShipment =
+    !closed && t.state !== 'received' && can('operations.shipments', 'edit') && onFrom && !t.shipment;
 
   const actions: { key: string; label: string; primary?: boolean; danger?: boolean; onClick: () => void }[] = [];
   if (t.allowedActions.approve) {
@@ -127,7 +151,7 @@ export function TransferCardModal({
         actions.push({ key: 'receive', label: 'Принять сразу', onClick: () => setFact('receive') });
       }
     }
-    if (can('operations.shipments', 'edit') && onFrom && !t.shipment) {
+    if (canLinkShipment) {
       actions.push({ key: 'link-shipment', label: 'Привязать оформленную отгрузку', onClick: () => setFact('link-shipment') });
     }
     if (can('operations.deliveries', 'edit') && onTo && !t.delivery) {
@@ -414,12 +438,24 @@ export function TransferCardModal({
 
       {fact ? (
         <TransferFactModal
+          // Новое окно на каждое действие: переход из приёмки к привязке отгрузки
+          // не должен унести введённое количество и id операции прошлого окна.
+          key={`${fact}:${factPicked ?? ''}`}
           kind={fact}
           transfer={t}
-          onClose={() => setFact(null)}
+          initialPicked={fact === 'link-shipment' ? factPicked : null}
+          onLinkShipment={
+            canLinkShipment
+              ? (shipmentId) => {
+                  setFactPicked(shipmentId);
+                  setFact('link-shipment');
+                }
+              : undefined
+          }
+          onClose={closeFact}
           onDone={(next) => {
             apply(next);
-            setFact(null);
+            closeFact();
           }}
         />
       ) : null}

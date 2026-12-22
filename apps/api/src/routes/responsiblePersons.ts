@@ -16,6 +16,7 @@ import {
 } from '@matcheck/contracts';
 import type { Db } from '../db/client.js';
 import { entityDeletions, responsiblePersons } from '../db/schema.js';
+import { boundHolders } from '../domain/users/holder-binding.js';
 import {
   filterFotResponsiblePersonIds,
   isFotResponsiblePerson,
@@ -400,20 +401,41 @@ export async function responsiblePersonRoutes(rawApp: FastifyInstance): Promise<
       // Hard-delete + запись в журнал hard-delete, чтобы офлайн-клиенты
       // удалили локальную копию через /sync.deletedIds.responsiblePersons.
       // siteId=null — это глобальный справочник, не привязан к объекту.
-      const result = await app.db.transaction(async (tx) => {
-        const deleted = await tx
-          .delete(responsiblePersons)
-          .where(eq(responsiblePersons.id, req.params.id))
-          .returning({ id: responsiblePersons.id });
-        if (deleted.length === 0) return null;
-        await tx.insert(entityDeletions).values({
-          entityType: 'responsible_person',
-          entityId: req.params.id,
-          siteId: null,
-          deletedByUserId: req.user?.id ?? null,
+      // Запись, к которой привязана учётка (склады, 0175), не удаляется: человек
+      // потерял бы свои материалы. Сначала снять привязку в «Пользователях».
+      const bound = (await boundHolders(app.db, 'mol', [req.params.id])).get(req.params.id);
+      if (bound) {
+        return reply.code(409).send({
+          error: 'mol_bound',
+          message: `Запись МОЛ привязана к учётке ${bound} — сначала снимите привязку в «Пользователях»`,
         });
-        return deleted[0];
-      });
+      }
+      const result = await app.db
+        .transaction(async (tx) => {
+          const deleted = await tx
+            .delete(responsiblePersons)
+            .where(eq(responsiblePersons.id, req.params.id))
+            .returning({ id: responsiblePersons.id });
+          if (deleted.length === 0) return null;
+          await tx.insert(entityDeletions).values({
+            entityType: 'responsible_person',
+            entityId: req.params.id,
+            siteId: null,
+            deletedByUserId: req.user?.id ?? null,
+          });
+          return deleted[0];
+        })
+        .catch((err: unknown) => {
+          // Привязку поставили между проверкой и удалением: RESTRICT (23503) — тот же 409.
+          if ((err as { code?: string } | null)?.code === '23503') return 'bound' as const;
+          throw err;
+        });
+      if (result === 'bound') {
+        return reply.code(409).send({
+          error: 'mol_bound',
+          message: 'Запись МОЛ привязана к учётке — сначала снимите привязку в «Пользователях»',
+        });
+      }
       if (!result) return reply.code(404).send({ error: 'not_found' });
       return { ok: true };
     },
@@ -439,7 +461,13 @@ export async function responsiblePersonRoutes(rawApp: FastifyInstance): Promise<
       // fot_readonly). Их sync-логика обновляет сама.
       const fotIds = await filterFotResponsiblePersonIds(app.db, requested);
       const fotSet = new Set(fotIds);
-      const ids = requested.filter((id) => !fotSet.has(id));
+      // Записи с привязанной учёткой (склады, 0175) не удаляются — has_references.
+      const bound = await boundHolders(
+        app.db,
+        'mol',
+        requested.filter((id) => !fotSet.has(id)),
+      );
+      const ids = requested.filter((id) => !fotSet.has(id) && !bound.has(id));
       const result = await app.db.transaction(async (tx) => {
         if (ids.length === 0) return [] as string[];
         const deleted = await tx
@@ -462,6 +490,7 @@ export async function responsiblePersonRoutes(rawApp: FastifyInstance): Promise<
       const skipped = [
         // ФОТ-id-шники, которые мы заведомо не трогали.
         ...fotIds.map((id) => ({ id, reason: 'system_readonly' as const })),
+        ...[...bound.keys()].map((id) => ({ id, reason: 'has_references' as const })),
         // Локальные id, которые не нашлись в таблице на момент DELETE.
         ...ids
           .filter((id) => !deletedSet.has(id))

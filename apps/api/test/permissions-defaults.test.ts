@@ -82,6 +82,14 @@ function coveredCells(r: RouteRow, role: ManagedRole): { page: PageId; action: P
   return runtime;
 }
 
+/**
+ * Роли под матрицей. «Пользователь» (member, склады) вне её целиком: его доступ —
+ * разрешающий список маршрутов (lib/permissions/member-routes.ts), а данные ограничивает
+ * обработчик по держателю. Его allow-list в authorize — не «права, которые отберёт
+ * матрица»; проверяется отдельно в permissions-member.test.ts.
+ */
+const MATRIX_ROLES = MANAGED_ROLES.filter((role) => role !== 'member');
+
 describe('дефолтная матрица == сегодняшние права', () => {
   it('матрица НЕ СУЖАЕТ: доступ к каждому enforced-маршруту сохранён в дефолте', async () => {
     const lost: string[] = [];
@@ -93,7 +101,7 @@ describe('дефолтная матрица == сегодняшние права
       const rule = ROUTE_PERMISSIONS.get(routeKey(r.method, r.url));
       if (!rule || rule.kind === 'always') continue;
 
-      for (const role of MANAGED_ROLES) {
+      for (const role of MATRIX_ROLES) {
         if (!apiAllows(role, r)) continue;
         // legacy-для-своей-роли даёт пустой список: для неё этот маршрут тоже
         // выведен из-под матрицы. static/dynamic/in-handler дают все пары,
@@ -163,7 +171,7 @@ describe('дефолтная матрица == сегодняшние права
       if (!rule || rule.kind !== 'static') continue;
 
       const nav = NAV_ACCESS[rule.page];
-      const gap = MANAGED_ROLES.filter((role) => apiAllows(role, r) && !nav.includes(role));
+      const gap = MATRIX_ROLES.filter((role) => apiAllows(role, r) && !nav.includes(role));
       if (gap.length > 0 && !(key in KNOWN_API_UI_GAPS)) {
         unclassified.push(`${key} — доступен ${gap.join(', ')}, страницы «${rule.page}» у них нет`);
       }
@@ -277,7 +285,7 @@ describe('дефолтная матрица == сегодняшние права
       }
     }
     expect(bad).toEqual([]);
-    expect(PAGE_CATALOG).toHaveLength(29);
-    expect(new Set(PAGE_CATALOG.map((p) => p.id)).size).toBe(29);
+    expect(PAGE_CATALOG).toHaveLength(30);
+    expect(new Set(PAGE_CATALOG.map((p) => p.id)).size).toBe(30);
   });
 });

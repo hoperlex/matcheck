@@ -65,6 +65,11 @@ export const MANAGED_ROLES: ManagedRole[] = [
   // он обязан быть, иначе роль не попадёт ни в DEFAULT_MATRIX, ни в матрицу
   // админки, и обращение DEFAULT_MATRIX[role][page] упадёт в рантайме.
   'observer',
+  // member («Пользователь», склады): тоже без единого права в дефолте, и выдать
+  // ему ничего нельзя (canExpand). В списке — по той же причине, что observer:
+  // DEFAULT_MATRIX[role] не должен падать на его учётке. Доступ ему открывает
+  // разрешающий список маршрутов, а не матрица; колонку в «Ролях» веб прячет.
+  'member',
 ];
 
 export const ManagedRoleSchema = UserRoleSchema.exclude(['admin']);
@@ -77,6 +82,7 @@ export const PAGE_IDS = [
   'documents.mail',
   'documents.extra_only',
   'materials_journal',
+  'warehouses',
   'stats',
   'references.sites',
   'references.customer_counterparties',
@@ -114,6 +120,7 @@ export const PAGE_GROUPS = [
   'operations',
   'documents',
   'materials',
+  'warehouses',
   'stats',
   'references',
   'admin',
@@ -124,6 +131,7 @@ export const PAGE_GROUP_LABELS: Record<PageGroup, string> = {
   operations: 'Операции',
   documents: 'Документы',
   materials: 'История поступлений',
+  warehouses: 'Склады',
   stats: 'Статистика',
   references: 'Справочники',
   admin: 'Администрирование',
@@ -284,6 +292,17 @@ export const PAGE_CATALOG: PageCatalogEntry[] = [
     // API отдаёт журнал ещё и monitor'у, но пункта меню у него нет
     // (navItems.ts) — в дефолте берём пересечение, см. заголовок файла.
     base: { view: ['manager', 'inspector_kpp'] },
+  },
+  {
+    id: 'warehouses',
+    group: 'warehouses',
+    label: 'Склады',
+    actions: ['view'],
+    // Остатки МОЛ и подрядчиков на дату, путь материала (план temp/warehouse). Начало
+    // учёта и загрузки остатков — только admin (authorize в маршрутах), галочкой не
+    // выдаются. Инспектору КПП склады не открываются (решение владельца 17.12.2026);
+    // наблюдателю — галочкой, данные только его объектов.
+    base: { view: ['manager', 'monitor'] },
   },
   {
     id: 'stats',
@@ -608,6 +627,7 @@ export const OBSERVER_PAGES: ReadonlySet<PageId> = new Set<PageId>([
   'documents.list',
   'documents.extra_only',
   'materials_journal',
+  'warehouses',
   'references.sites',
   'references.customer_counterparties',
   'references.suppliers',
@@ -666,6 +686,9 @@ export const WRITE_SCOPE_ENFORCED: ReadonlySet<string> = new Set([
  * LOCKED_CELLS, они про работоспособность мобильного клиента).
  */
 export function canExpand(role: ManagedRole, page: PageId, action: PageAction): boolean {
+  // «Пользователь» вне матрицы: его доступ — разрешающий список маршрутов, и
+  // галочка открыла бы ему раздел целиком, со всеми чужими данными.
+  if (role === 'member') return false;
   if (!isActionApplicable(page, action)) return false;
   if (isNeverGrantable(page, action)) return false;
   if (role === 'observer' && !OBSERVER_PAGES.has(page)) return false;
@@ -687,6 +710,9 @@ export function expandBlockReason(
 ): string | null {
   if (canExpand(role, page, action)) return null;
   if (!isActionApplicable(page, action)) return null;
+  if (role === 'member') {
+    return 'Пользователь видит только свои материалы и заявки — права разделов ему не выдаются';
+  }
   if (isNeverGrantable(page, action)) {
     return 'Это право не выдаётся ни одной роли: через него можно получить полномочия администратора и отобрать доступ у остальных';
   }
@@ -767,8 +793,12 @@ export function authzRevisionOf(u: {
   siteId: string | null;
   contractorCustomerId: string | null;
   siteIds?: readonly string[];
+  responsiblePersonId?: string | null;
 }): string {
   const parts = [u.role, u.siteId ?? '-', u.contractorCustomerId ?? '-'];
+  // Привязка к записи МОЛ меняет «Мои материалы» целиком. Хвост добавляется
+  // только при привязке: у остальных учёток отпечаток прежний.
+  if (u.responsiblePersonId) parts.push(`mol=${u.responsiblePersonId}`);
   if (u.role === 'observer') {
     const ids = [...(u.siteIds ?? [])].sort();
     parts.push(ids.length > 0 ? ids.join(',') : '-');

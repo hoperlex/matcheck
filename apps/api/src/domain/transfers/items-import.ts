@@ -48,11 +48,11 @@ export async function itemsTemplate(): Promise<Buffer> {
   return Buffer.from(await wb.xlsx.writeBuffer());
 }
 
-function norm(s: string): string {
+export function norm(s: string): string {
   return s.toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
 }
 
-function cellText(v: ExcelJS.CellValue): string {
+export function cellText(v: ExcelJS.CellValue): string {
   if (v === null || v === undefined) return '';
   if (typeof v === 'string') return v.trim();
   if (typeof v === 'number') return String(v);
@@ -67,7 +67,7 @@ function cellText(v: ExcelJS.CellValue): string {
 }
 
 /** Как единицы пишут в Excel → код справочника (коды с надстрочными знаками). */
-const UNIT_ALIASES: Record<string, string> = {
+export const UNIT_ALIASES: Record<string, string> = {
   м2: 'м²',
   'кв.м': 'м²',
   'кв. м': 'м²',
@@ -87,7 +87,7 @@ const UNIT_ALIASES: Record<string, string> = {
   штуки: 'шт',
 };
 
-function parseQty(raw: string): string | null {
+export function parseQty(raw: string): string | null {
   const s = raw.replace(/\s/g, '').replace(',', '.');
   if (!/^\d+(\.\d+)?$/.test(s)) return null;
   const n = Number(s);
@@ -97,13 +97,40 @@ function parseQty(raw: string): string | null {
   return canonQty(s);
 }
 
-function parseKind(raw: string): 'material' | 'asset' | null {
+export function parseKind(raw: string): 'material' | 'asset' | null {
   const k = norm(raw);
   if (!k || ['материал', 'материалы', 'м', 'material'].includes(k)) return 'material';
   if (['ос', 'о.с.', 'оборудование', 'основное средство', 'основные средства', 'asset'].includes(k)) {
     return 'asset';
   }
   return null;
+}
+
+/**
+ * Единица как её пишут (код, название, «м2», «п.м») → код справочника; не нашлась — null.
+ * Общая для импорта позиций заявки и загрузки остатков склада.
+ */
+export async function unitResolver(db: DbOrTx): Promise<(raw: string) => string | null> {
+  const unitRows = await db
+    .select({ code: units.code, name: units.name })
+    .from(units)
+    .where(eq(units.isActive, true));
+  const unitByKey = new Map<string, string>();
+  for (const u of unitRows) {
+    unitByKey.set(norm(u.code), u.code);
+    unitByKey.set(norm(u.code).replace(/\.$/, ''), u.code);
+    if (!unitByKey.has(norm(u.name))) unitByKey.set(norm(u.name), u.code);
+  }
+  return (raw: string) => {
+    if (!raw) return null;
+    const key = norm(raw).replace(/\.$/, '');
+    return (
+      unitByKey.get(norm(raw)) ??
+      unitByKey.get(key) ??
+      unitByKey.get(norm(UNIT_ALIASES[key] ?? '')) ??
+      null
+    );
+  };
 }
 
 export async function parseItemsXlsx(db: DbOrTx, buffer: Buffer): Promise<TransferItemsImportResponse> {
@@ -138,16 +165,7 @@ export async function parseItemsXlsx(db: DbOrTx, buffer: Buffer): Promise<Transf
     );
   }
 
-  const unitRows = await db
-    .select({ code: units.code, name: units.name })
-    .from(units)
-    .where(eq(units.isActive, true));
-  const unitByKey = new Map<string, string>();
-  for (const u of unitRows) {
-    unitByKey.set(norm(u.code), u.code);
-    unitByKey.set(norm(u.code).replace(/\.$/, ''), u.code);
-    if (!unitByKey.has(norm(u.name))) unitByKey.set(norm(u.name), u.code);
-  }
+  const resolveUnit = await unitResolver(db);
 
   const rows: TransferItemsImportRow[] = [];
   for (let r = headerRow + 1; r <= ws.rowCount; r++) {
@@ -171,13 +189,7 @@ export async function parseItemsXlsx(db: DbOrTx, buffer: Buffer): Promise<Transf
     const errors: string[] = [];
     if (!name) errors.push('Нет наименования');
     if (name.length > 500) errors.push('Наименование длиннее 500 символов');
-    const unitKey = norm(unitRaw).replace(/\.$/, '');
-    const unit = unitRaw
-      ? (unitByKey.get(norm(unitRaw)) ??
-        unitByKey.get(unitKey) ??
-        unitByKey.get(norm(UNIT_ALIASES[unitKey] ?? '')) ??
-        null)
-      : null;
+    const unit = resolveUnit(unitRaw);
     if (!unitRaw) errors.push('Нет единицы');
     else if (!unit) errors.push(`Единица «${unitRaw}» не из справочника`);
     const kind = parseKind(kindRaw);

@@ -361,6 +361,14 @@ async function assertSourcesAvailableForDelivery(
     .from(sourceDocuments)
     .where(inArray(sourceDocuments.id, sourceDocumentIds))
     .for('update');
+  // Документа нет в базе — его удалили на портале, пока приёмка ждала в
+  // очереди планшета. Раньше такой id проходил проверку и падал на внешнем
+  // ключе при вставке связи: 500, а 5xx планшет повторяет бесконечно. Для
+  // клиента удалённый документ — тот же «УПД не найдена», что и служебная
+  // запись ниже: 404, ничего не записано, мутация встаёт в «Очередь».
+  const foundIds = new Set(rows.map((r: { id: string }) => r.id));
+  const missingIds = [...new Set(sourceDocumentIds)].filter((id) => !foundIds.has(id));
+  if (missingIds.length > 0) throw new TechnicalSourceDocumentError(missingIds);
   // Служебные записи пакетов к приёмке не привязываются. Это держатели
   // вложений на время разбора и промежуточные документы сборки логических
   // УПД: снаружи их не существует, а до публикации такой документ — половина
@@ -390,9 +398,13 @@ async function assertSourcesAvailableForDelivery(
   }
 }
 
-/** Попытка привязать служебную запись пакета — отвечаем 404, её «нет». */
+/**
+ * Документа для клиента «нет» — отвечаем 404 source_document_not_found:
+ * служебная запись пакета или id, которого нет в базе (документ удалён).
+ * missingIds — только для второго случая, для журнала.
+ */
 class TechnicalSourceDocumentError extends Error {
-  constructor() {
+  constructor(readonly missingIds: string[] = []) {
     super('technical_source_document');
   }
 }
@@ -655,6 +667,7 @@ function assembleDeliveryDto(
     id: i.id,
     sourceDocumentId: i.sourceDocumentId,
     sourceDocumentItemId: i.sourceDocumentItemId,
+    transferItemId: i.transferItemId,
     itemKind: i.itemKind,
     materialId: i.materialId,
     assetId: i.assetId,
@@ -2157,6 +2170,12 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           });
         }
         if (err instanceof TechnicalSourceDocumentError) {
+          if (err.missingIds.length > 0) {
+            req.log.warn(
+              { deliveryId: input.id ?? null, missingSourceDocumentIds: err.missingIds },
+              'delivery upsert: source documents not found (deleted)',
+            );
+          }
           return reply.code(404).send({
             error: 'source_document_not_found',
             message: 'УПД не найдена',
@@ -3959,6 +3978,12 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           });
         }
         if (err instanceof TechnicalSourceDocumentError) {
+          if (err.missingIds.length > 0) {
+            req.log.warn(
+              { deliveryId: d.id, missingSourceDocumentIds: err.missingIds },
+              'delivery link-source: source document not found (deleted)',
+            );
+          }
           return reply.code(404).send({
             error: 'source_document_not_found',
             message: 'УПД не найдена',

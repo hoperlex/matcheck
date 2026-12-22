@@ -15,7 +15,7 @@ import { loadEnv } from '../lib/env.js';
 
 export type AuthUser = {
   id: string;
-  role: 'admin' | 'manager' | 'inspector_kpp' | 'contractor' | 'monitor' | 'observer';
+  role: 'admin' | 'manager' | 'inspector_kpp' | 'contractor' | 'monitor' | 'observer' | 'member';
   // Привязка к объекту. У inspector_kpp определяет область видимости;
   // читаем из БД на каждом запросе, чтобы смена объекта применялась
   // моментально без перевыпуска токена.
@@ -30,6 +30,10 @@ export type AuthUser = {
   // Необязательное: отсутствие у наблюдателя трактуется как пустой список,
   // то есть безопасно — «не видит ничего».
   siteIds?: string[];
+  // Запись МОЛ, чьи материалы видит учётка (0175): у member — МОЛ, у менеджера —
+  // «Мои материалы». Читаем из БД на каждом запросе, как siteId. Необязательное:
+  // отсутствие = привязки нет.
+  responsiblePersonId?: string | null;
   sessionId: string;
 };
 
@@ -195,6 +199,7 @@ export default fp<AuthPluginOptions>(async (app, opts) => {
           isActive: users.isActive,
           siteId: users.siteId,
           contractorCustomerId: users.contractorCustomerId,
+          responsiblePersonId: users.responsiblePersonId,
           // Подзапрос только для наблюдателя: CASE не вычисляет невыбранную
           // ветку, остальные роли лишнего обращения к user_sites не делают.
           // json_agg, а не array_agg: драйвер разбирает json сам, а uuid[]
@@ -232,6 +237,7 @@ export default fp<AuthPluginOptions>(async (app, opts) => {
         siteId: user.siteId,
         contractorCustomerId: user.contractorCustomerId,
         siteIds: Array.isArray(user.siteIds) ? user.siteIds : [],
+        responsiblePersonId: user.responsiblePersonId,
         sessionId: claims.sid,
       };
     } catch {

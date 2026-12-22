@@ -4,7 +4,7 @@ import { MenuOutlined, UserOutlined } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
-import { filterByPermissions } from './navItems';
+import { menuItems } from './navItems';
 import { roleLabel } from '../../shared/constants/roleLabels';
 import { UserProfileModal } from '../../components/UserProfileModal';
 import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
@@ -14,7 +14,7 @@ import { sectionUrl } from '../../shared/listMemory';
 
 const { Header, Content, Footer } = Layout;
 
-const PRIMARY_KEYS = ['/kpp', '/documents'];
+const PRIMARY_KEYS = ['/kpp', '/documents', '/my-materials'];
 
 export function MobileLayout() {
   const user = useAuthStore((s) => s.user);
@@ -33,7 +33,7 @@ export function MobileLayout() {
   const allItems = useMemo(() => {
     if (!user) return [];
     // Drawer-меню — label с Tag «+N» для «Операции».
-    return filterByPermissions(perms, user.role).map((n) => ({
+    return menuItems(perms, user).map((n) => ({
       key: n.path,
       icon: createElement(n.icon),
       label:
@@ -56,7 +56,7 @@ export function MobileLayout() {
         .filter((it) => PRIMARY_KEYS.includes(it.key))
         .map((it) => {
           const orig = user
-            ? filterByPermissions(perms, user.role).find((n) => n.path === it.key)
+            ? menuItems(perms, user).find((n) => n.path === it.key)
             : undefined;
           return { ...it, label: orig?.label ?? it.label };
         }),

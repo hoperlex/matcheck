@@ -210,6 +210,15 @@ export async function removeAttachment(
       .for('update');
     if (!a) throw new TransferError(404, 'attachment_not_found', 'Файл не найден');
     if (a.deletedAt) return { id: transferId, changed: false };
+    // Пользователь удаляет только свой файл и только пока заявку не согласовали.
+    if (actor.role === 'member') {
+      if (a.uploadedByUserId !== actor.id) {
+        throw new TransferError(403, 'forbidden', 'Удалить можно только свой файл');
+      }
+      if (t.approvedAt !== null) {
+        throw new TransferError(409, 'transfer_approved', 'Заявку уже согласовали — файл не удалить');
+      }
+    }
     await tx
       .update(transferAttachments)
       .set({ deletedAt: new Date(), deletedByUserId: actor.id })

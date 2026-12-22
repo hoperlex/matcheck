@@ -595,6 +595,8 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       .optional(),
     siteId: z.string().optional(),
     contractorId: z.string().optional(),
+    /** МОЛ (CSV id): получатель строки поступления, МОЛ откуда/куда у перемещения. */
+    molId: z.string().optional(),
     q: z.string().trim().min(1).max(200).optional(),
     dateFrom: z.string().optional(),
     dateTo: z.string().optional(),
@@ -618,6 +620,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const { type, siteId, contractorId, q, dateFrom, dateTo, docDateFrom, docDateTo } = req.query;
       const { sort, order, limit, offset } = req.query;
       const sIds = safeUuids(siteId);
+      const molIds = safeUuids(req.query.molId);
       const contractorDirIds = safeUuids(contractorId);
       const cIds =
         contractorDirIds.length > 0
@@ -675,6 +678,24 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           )))`);
           shipmentWhere.push(uuidInClause('s.receiver_counterparty_id', cIds));
         }
+      }
+      if (molIds.length) {
+        // МОЛ строки поступления — по правилу «Разных получателей» (свой получатель
+        // документа строки, иначе общий); у перемещения — МОЛ откуда или куда.
+        const inMol = (col: string) => uuidInClause(col, molIds);
+        intakeWhere.push(`(CASE
+          WHEN d.transfer_id IS NOT NULL THEN (${inMol('tr.from_mol_id')} OR ${inMol('tr.to_mol_id')})
+          WHEN EXISTS (SELECT 1 FROM delivery_sources dsm
+                        WHERE dsm.delivery_id = d.id AND dsm.source_document_id = di.source_document_id
+                          AND dsm.own_recipient)
+            THEN EXISTS (SELECT 1 FROM delivery_sources dsm
+                          WHERE dsm.delivery_id = d.id AND dsm.source_document_id = di.source_document_id
+                            AND ${inMol('dsm.recipient_mol_id')})
+          ELSE ${inMol('d.recipient_mol_id')}
+        END)`);
+        shipmentWhere.push(
+          `(${inMol('s.receiver_mol_id')} OR ${inMol('tr.from_mol_id')} OR ${inMol('tr.to_mol_id')})`,
+        );
       }
       if (from) {
         intakeWhere.push(`COALESCE(d.arrived_at, d.updated_at) >= '${from}'::timestamptz`);
@@ -865,9 +886,37 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
       const dir = order === 'asc' ? 'ASC' : 'DESC';
       const orderBy = `${sortExpr[sort ?? 'date'] ?? 'date'} ${dir} NULLS LAST, date DESC, line_no`;
 
+      // МОЛ — только для строк страницы, уже после LIMIT: в общем запросе соединения по
+      // МОЛ втрое удорожали подсчёт строк (замер на бою 17.12: 106 → 387 мс), а
+      // страница и счёт от него не зависят.
       const rows = await execRows(
         app,
-        `SELECT * FROM (${union}) t ORDER BY ${orderBy} LIMIT ${limit} OFFSET ${offset}`,
+        `SELECT p.*, ml.mol_name AS "molName"
+           FROM (SELECT * FROM (${union}) t ORDER BY ${orderBy} LIMIT ${limit} OFFSET ${offset}) p
+           LEFT JOIN LATERAL (
+             SELECT CASE
+               WHEN p."transferId" IS NOT NULL THEN (
+                 SELECT NULLIF(concat_ws(' → ', fm.full_name, tm.full_name), '')
+                   FROM transfers tr3
+                   LEFT JOIN responsible_persons fm ON fm.id = tr3.from_mol_id
+                   LEFT JOIN responsible_persons tm ON tm.id = tr3.to_mol_id
+                  WHERE tr3.id = p."transferId")
+               WHEN p.type = 'intake' THEN (
+                 SELECT rp.full_name
+                   FROM delivery_items di3
+                   JOIN deliveries d3 ON d3.id = di3.delivery_id
+                   LEFT JOIN delivery_sources ds3
+                     ON ds3.delivery_id = d3.id AND ds3.source_document_id = di3.source_document_id
+                   LEFT JOIN responsible_persons rp
+                     ON rp.id = CASE WHEN ds3.own_recipient THEN ds3.recipient_mol_id ELSE d3.recipient_mol_id END
+                  WHERE di3.id = p."itemId")
+               ELSE (
+                 SELECT rp.full_name FROM shipments s3
+                   JOIN responsible_persons rp ON rp.id = s3.receiver_mol_id
+                  WHERE s3.id = p."shipmentId")
+             END AS mol_name
+           ) ml ON true
+          ORDER BY ${orderBy}`,
       );
       const totalRows = await execRows(app, `SELECT count(*)::int AS count FROM (${union}) t`);
 
@@ -893,6 +942,7 @@ export async function reportRoutes(rawApp: FastifyInstance): Promise<void> {
           counterSiteCode: (r.counterSiteCode as string | null) ?? null,
           counterSiteName: (r.counterSiteName as string | null) ?? null,
           counterMolName: (r.counterMolName as string | null) ?? null,
+          molName: (r.molName as string | null) ?? null,
           legacyTransfer: r.legacyTransfer === true,
           supplierName: (r.supplierName as string | null) ?? null,
           contractorName: (r.contractorName as string | null) ?? null,

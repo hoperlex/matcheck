@@ -11,6 +11,12 @@ export const UserRoleSchema = z.enum([
   // (MATRIX_ONLY_ROLES в plugins/permissions.ts): для неё маршрут вне матрицы
   // означает «закрыт», а не «пропустить».
   'observer',
+  // «Пользователь» (склады, 0174): человек, на которого оформлен материал, — МОЛ
+  // (users.responsible_person_id) или сотрудник подрядчика (contractor_customer_id).
+  // Видит только «Мои материалы» и свои заявки на перемещение. Доступ решает
+  // разрешающий список маршрутов (MEMBER_ROUTES в plugins/permissions.ts), а не
+  // матрица: ни одно право матрицы этой роли не выдаётся.
+  'member',
 ]);
 export type UserRole = z.infer<typeof UserRoleSchema>;
 
@@ -54,6 +60,10 @@ export const UserDtoSchema = z.object({
   // Подрядчик (id из справочника customer_counterparties), привязанный к
   // пользователю. Обязателен для роли contractor; для остальных ролей null.
   contractorCustomerId: z.string().uuid().nullable(),
+  // Запись справочника МОЛ, чьи материалы видит учётка (роль member — МОЛ;
+  // менеджеру — для «Моих материалов»). Одна запись — одна учётка.
+  // Необязательное в схеме: мобильный клиент и старые ответы его не знают.
+  responsiblePersonId: z.string().uuid().nullable().optional(),
   // Контактный телефон (см. RegisterRequestSchema). null, если пользователь
   // не указал.
   phone: z.string().nullable(),
@@ -97,6 +107,9 @@ export const UserAdminPatchSchema = z.object({
   // Привязка к подрядчику (справочник customer_counterparties). Проставляется
   // админом для роли contractor; при смене роли на не-contractor обнуляется.
   contractorCustomerId: z.string().uuid().nullable().optional(),
+  // Запись МОЛ (роль member или manager): «Это МОЛ: …». Занятая другой учёткой
+  // запись — 409. У остальных ролей обнуляется.
+  responsiblePersonId: z.string().uuid().nullable().optional(),
   // Админ может править/проставлять телефон уже зарегистрированному
   // пользователю (например для менеджеров, которые регистрировались до
   // добавления поля или забыли заполнить).

@@ -3,7 +3,7 @@
  * «Операции → Перемещения» (этап 1c):
  *   - подписи статусов и событий не роняют экран на незнакомом значении;
  *   - разница к заявке и довоз по недостаче;
- *   - проверка строк формы — те же правила, что у сервера;
+ *   - проверка строк формы — те же правила, что у сервера; пустая строка не ошибка и не уходит на сервер;
  *   - карточка: согласующий (не автор) видит «Согласовать», нажатие уходит на сервер;
  *   - переход на вкладку «Перемещения» и обратно не стирает память вкладки «Приёмка».
  */
@@ -89,7 +89,7 @@ const card = (patch: Partial<Transfer> = {}): Transfer =>
     ...patch,
   }) as Transfer;
 
-const calls = vi.hoisted(() => ({ post: [] as string[] }));
+const calls = vi.hoisted(() => ({ post: [] as string[], bodies: [] as unknown[] }));
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -98,8 +98,9 @@ vi.mock('../../services/api', () => ({
       if (path.startsWith('/transfers')) return { items: [], total: 0, awaitingMyApproval: 1 };
       return { items: [], total: 0 };
     },
-    post: async (path: string) => {
+    post: async (path: string, body?: unknown) => {
       calls.post.push(path);
+      calls.bodies.push(body);
       return card({ state: 'approved', approvedAt: '2026-12-15T11:00:00.000Z', allowedActions: { edit: false, approve: false, reject: false, cancel: true } });
     },
     delete: async () => card(),
@@ -123,7 +124,7 @@ vi.mock('../shipments/ShipmentsHistory', () => ({ ShipmentsHistory: () => null }
 
 const { default: OperationsPage } = await import('../operations/OperationsPage');
 const { eventText, qtyDiff, stateLabel } = await import('./transferLabels');
-const { draftItemErrors, shortageInitial } = await import('./TransferFormModal');
+const { TransferFormModal, draftItemErrors, isBlankDraft, shortageInitial } = await import('./TransferFormModal');
 
 let search = '';
 function Shell() {
@@ -144,6 +145,7 @@ function renderPage(initial: string) {
 beforeEach(() => {
   sessionStorage.clear();
   calls.post = [];
+  calls.bodies = [];
   useAuthStore.getState().setUser({ id: ME, email: 'me@test', role: 'manager' } as UserDto);
 });
 afterEach(() => {
@@ -198,6 +200,61 @@ describe('форма перемещения', () => {
     const init = shortageInitial(c);
     expect(init.fromSiteId).toBe(c.fromSite.id);
     expect(init.items!.map((i) => [i.nameRaw, i.qty, i.id])).toEqual([['Труба', '2', undefined]]);
+  });
+
+  it('пустая строка — только если в ней ничего не введено', () => {
+    const blank = { key: 'k', itemKind: 'material' as const, nameRaw: ' ', unit: null, qty: null, inventoryNumber: null, serialNumber: null, comment: null };
+    expect(isBlankDraft(blank)).toBe(true);
+    expect(isBlankDraft({ ...blank, qty: '' })).toBe(true);
+    expect(isBlankDraft({ ...blank, nameRaw: 'Труба' })).toBe(false);
+    expect(isBlankDraft({ ...blank, unit: 'шт' })).toBe(false);
+    expect(isBlankDraft({ ...blank, qty: '1' })).toBe(false);
+    expect(isBlankDraft({ ...blank, comment: 'с объекта' })).toBe(false);
+    expect(isBlankDraft({ ...blank, inventoryNumber: '0042' })).toBe(false);
+    expect(isBlankDraft({ ...blank, importErrors: ['Строка 3: Нет наименования'] })).toBe(false);
+  });
+
+  const renderForm = (initial?: Parameters<typeof TransferFormModal>[0]['initial']) => {
+    const onSaved = vi.fn();
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <TransferFormModal editing={null} initial={initial} onClose={() => undefined} onSaved={onSaved} />
+      </QueryClientProvider>,
+    );
+    return { onSaved, send: () => screen.getByRole('button', { name: 'Отправить на согласование' }) as HTMLButtonElement };
+  };
+  const header = { fromSiteId: 'site-a', toSiteId: 'site-b', fromMolId: 'mol-a', toMolId: 'mol-b' };
+
+  it('новая заявка: пустая строка не красная и не в счётчике; ввод в неё — проверка как раньше', async () => {
+    const { send } = renderForm();
+    expect(screen.getByText('Новое перемещение')).toBeTruthy();
+    expect(document.querySelectorAll('.ant-table-tbody tr.ant-table-row')).toHaveLength(1);
+    expect(screen.queryByText(/Строк с ошибками/)).toBeNull();
+    expect(document.querySelector('.matcheck-transfer-row-error')).toBeNull();
+    expect(send().disabled).toBe(true);
+
+    fireEvent.change(document.querySelector('.ant-table-tbody tr.ant-table-row input')!, { target: { value: 'Труба' } });
+    await waitFor(() => expect(screen.getByText('Строк с ошибками: 1')).toBeTruthy());
+    expect(document.querySelector('.matcheck-transfer-row-error')).toBeTruthy();
+    expect(screen.getByText('Нет единицы; Количество больше нуля')).toBeTruthy();
+  });
+
+  it('шапка заполнена, позиций нет — отправить нельзя; лишняя пустая строка отбрасывается при отправке', async () => {
+    const first = renderForm(header);
+    expect(first.send().disabled).toBe(true);
+    cleanup();
+
+    const filled = { key: 'f', itemKind: 'material' as const, nameRaw: 'Труба', unit: 'шт', qty: '2', inventoryNumber: null, serialNumber: null, comment: null };
+    const { send, onSaved } = renderForm({ ...header, items: [filled] });
+    fireEvent.click(screen.getByText('Строка').closest('button')!);
+    expect(document.querySelectorAll('.ant-table-tbody tr.ant-table-row')).toHaveLength(2);
+    expect(screen.queryByText(/Строк с ошибками/)).toBeNull();
+    expect(send().disabled).toBe(false);
+
+    fireEvent.click(send());
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(calls.post).toEqual(['/transfers']);
+    expect((calls.bodies[0] as { items: { nameRaw: string }[] }).items.map((i) => i.nameRaw)).toEqual(['Труба']);
   });
 });
 

@@ -4,7 +4,7 @@ import { MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
-import { filterByPermissions } from './navItems';
+import { menuItems } from './navItems';
 import { UserProfileModal } from '../../components/UserProfileModal';
 import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
 import { NotificationsBell } from '../../components/NotificationsBell';
@@ -44,7 +44,7 @@ export function DesktopLayout() {
   // ниже, чтобы не нарушить порядок хуков.
   const items = useMemo(() => {
     if (!user) return [];
-    return filterByPermissions(perms, user.role).map((n) => ({
+    return menuItems(perms, user).map((n) => ({
       key: n.path,
       icon: createElement(n.icon),
       // Для «Операции» — зелёный Tag «Сегодня: +N» справа от label.

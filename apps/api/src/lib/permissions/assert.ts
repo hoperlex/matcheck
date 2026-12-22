@@ -39,6 +39,9 @@ export async function assertPermission(
   // Публичный роут: req.user не заполняется, матрице нечего проверять.
   if (!user) return;
   if (user.role === 'admin') return;
+  // «Пользователь» вне матрицы: до обработчика он доходит только по разрешающему
+  // списку (plugins/permissions.ts), а данные ограничивает сам обработчик.
+  if (user.role === 'member') return;
 
   const overrides = await app.permissions.get();
   if (isAllowed(overrides, user.role, page, action)) return;

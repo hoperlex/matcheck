@@ -4,7 +4,12 @@
  *     истории; чужому объекту — нет;
  *   - дельта отправителю после приёмки на объекте получателя (другой объект!) —
  *     заявка приезжает уже «Принято»; быстрый холостой путь её не теряет;
- *   - дельта без изменений — пустой раздел.
+ *   - дельта без изменений — пустой раздел;
+ *   - поля связи для планшета 1.0.43 (этап 2b-0): у приёмки и отгрузки по заявке в
+ *     /sync, в ответе сохранения и в GET по id есть `transfer` и у строк —
+ *     `transferItemId` (у добавленной руками — null); получатель со свежей базой
+ *     видит госномер и время рейса в ссылке заявки на отгрузку, хотя саму
+ *     отгрузку чужого объекта ему не отдают.
  *
  * Запуск: TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5444/<база>
  */
@@ -26,13 +31,30 @@ vi.mock('../../src/routes/events.js', async (importOriginal) => ({
 
 const { transferRoutes } = await import('../../src/routes/transfers.js');
 const { syncRoutes } = await import('../../src/routes/sync.js');
+const { deliveryRoutes } = await import('../../src/routes/deliveries.js');
+const { shipmentRoutes } = await import('../../src/routes/shipments.js');
 const { hasDeltaChanges } = await import('../../src/domain/sync/delta-changes.js');
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
 const RUN = String(Date.now()).slice(-6);
 
-type SyncTransfer = { id: string; state: string; items: { id: string; receivedQty: string | null }[]; events?: unknown };
+type SyncTransfer = {
+  id: string;
+  displayId: number;
+  state: string;
+  items: { id: string; receivedQty: string | null }[];
+  shipment?: { id: string; auto: boolean; vehiclePlate?: string | null; shippedAt?: string | null } | null;
+  events?: unknown;
+};
+type SyncOperation = {
+  id: string;
+  transfer?: { id: string; displayId: number; duplicate: boolean; auto?: boolean } | null;
+  items: { nameRaw: string; lineNo: number; transferItemId?: string | null }[];
+};
+type SyncBody = { transfers?: SyncTransfer[]; deliveries: SyncOperation[]; shipments: SyncOperation[] };
+const linesOf = (op: SyncOperation | undefined) =>
+  [...(op?.items ?? [])].sort((a, b) => a.lineNo - b.lineNo).map((i) => [i.nameRaw, i.transferItemId]);
 
 suite('перемещение в /sync планшета (реальный PostgreSQL)', { timeout: 120_000 }, () => {
   let app: FastifyInstance;
@@ -54,7 +76,7 @@ suite('перемещение в /sync планшета (реальный Postgr
     ({ id, role, siteId, contractorCustomerId: null, siteIds: [], sessionId: randomUUID() }) as unknown as AuthUser;
   let currentUser: AuthUser = user(managerA, 'manager');
 
-  const syncAs = async (id: string, site: string, since?: Date) => {
+  const syncBody = async (id: string, site: string, since?: Date) => {
     currentUser = user(id, 'inspector_kpp', site);
     const res = await app.inject({
       method: 'GET',
@@ -62,7 +84,14 @@ suite('перемещение в /sync планшета (реальный Postgr
       headers: { 'x-client-type': 'mobile' },
     });
     expect(res.statusCode).toBe(200);
-    return (res.json() as { transfers?: SyncTransfer[] }).transfers ?? [];
+    return res.json() as SyncBody;
+  };
+  const syncAs = async (id: string, site: string, since?: Date) =>
+    (await syncBody(id, site, since)).transfers ?? [];
+  // Сохранение пишет created_by_session_id (FK на sessions) — пользователь без сессии.
+  const tablet = async (id: string, site: string, url: string, payload: object) => {
+    currentUser = { ...user(id, 'inspector_kpp', site), sessionId: undefined } as AuthUser;
+    return app.inject({ method: 'POST', url, payload, headers: { 'x-client-type': 'mobile' } });
   };
 
   beforeAll(async () => {
@@ -87,6 +116,8 @@ suite('перемещение в /sync планшета (реальный Postgr
     );
     await app.register(transferRoutes);
     await app.register(syncRoutes);
+    await app.register(deliveryRoutes);
+    await app.register(shipmentRoutes);
     await app.ready();
 
     await sql`INSERT INTO sites (id, code, name) VALUES
@@ -205,5 +236,121 @@ suite('перемещение в /sync планшета (реальный Postgr
     await sql`DELETE FROM transfer_events WHERE event_key = ${`future:${RUN}`}`;
     await sql`UPDATE deliveries SET updated_at = ${after} WHERE transfer_id = ${id}`;
     expect(await hasDeltaChanges(db, { since: later, siteId: siteA })).toBe(true);
+  });
+
+  it('поля связи для планшета: transfer и transferItemId у операций, госномер рейса у получателя', async () => {
+    const id = randomUUID();
+    transferIds.push(id);
+    const plate = `А${RUN.slice(-3)}ВС77`;
+    currentUser = user(managerA, 'manager');
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v1/transfers',
+      payload: {
+        id,
+        fromSiteId: siteA,
+        toSiteId: siteB,
+        fromMolId: molA,
+        toMolId: molB,
+        items: [
+          { nameRaw: 'Опалубка', unit: 'шт', qty: '40' },
+          { nameRaw: 'Труба', unit: 'шт', qty: '12' },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(200);
+    const { displayId, items: lines } = created.json() as SyncTransfer;
+    const [l1, l2] = [lines[0]!.id, lines[1]!.id];
+    currentUser = user(managerB, 'manager');
+    expect(
+      (await app.inject({ method: 'POST', url: `/api/v1/transfers/${id}/approve`, payload: {} })).statusCode,
+    ).toBe(200);
+
+    // Отправитель, 1 этап: отгрузка по заявке с госномером. Ответ сохранения —
+    // то, что планшет кладёт в Room.
+    const shipmentId = randomUUID();
+    const shipped = await tablet(kppA, siteA, '/api/v1/shipments', {
+      id: shipmentId,
+      statusCode: 'shipped',
+      kind: 'transfer',
+      siteId: siteA,
+      destSiteId: siteB,
+      transferId: id,
+      vehiclePlate: plate,
+      shippedAt: new Date().toISOString(),
+      items: [
+        { nameRaw: 'Опалубка', qtyActual: '40', unit: 'шт', lineNo: 1, transferItemId: l1 },
+        { nameRaw: 'Труба', qtyActual: '12', unit: 'шт', lineNo: 2, transferItemId: l2 },
+      ],
+    });
+    expect(shipped.statusCode, shipped.body).toBe(200);
+    const shippedDto = shipped.json() as SyncOperation;
+    expect(shippedDto.transfer).toEqual({ id, displayId, duplicate: false, auto: false });
+    expect(linesOf(shippedDto)).toEqual([
+      ['Опалубка', l1],
+      ['Труба', l2],
+    ]);
+
+    // Получатель со свежей базой: отгрузку чужого объекта ему не отдают, но в
+    // заявке «В пути» есть госномер и время рейса.
+    const forB = await syncBody(kppB, siteB);
+    expect(forB.shipments.some((s) => s.id === shipmentId)).toBe(false);
+    const transferForB = forB.transfers?.find((t) => t.id === id);
+    expect(transferForB).toMatchObject({
+      state: 'shipped',
+      shipment: { id: shipmentId, auto: false, vehiclePlate: plate },
+    });
+    expect(transferForB!.shipment!.shippedAt).toEqual(expect.any(String));
+
+    // Получатель, 1 этап: строки заявки + добавленная руками (у неё связи нет).
+    const deliveryId = randomUUID();
+    const arrived = await tablet(kppB, siteB, '/api/v1/deliveries', {
+      id: deliveryId,
+      statusCode: 'filled',
+      siteId: siteB,
+      recipientMolId: molB,
+      transferId: id,
+      vehiclePlate: plate,
+      items: [
+        { nameRaw: 'Опалубка', qtyPlanned: '40', qtyActual: null, unit: 'шт', lineNo: 1, transferItemId: l1 },
+        { nameRaw: 'Труба', qtyPlanned: '12', qtyActual: null, unit: 'шт', lineNo: 2, transferItemId: l2 },
+        { nameRaw: 'Коробка без заявки', qtyActual: '1', unit: 'шт', lineNo: 3 },
+      ],
+    });
+    expect(arrived.statusCode, arrived.body).toBe(200);
+    const arrivedDto = arrived.json() as SyncOperation;
+    const deliveryLines = [
+      ['Опалубка', l1],
+      ['Труба', l2],
+      ['Коробка без заявки', null],
+    ];
+    expect(arrivedDto.transfer).toEqual({ id, displayId, duplicate: false });
+    expect(linesOf(arrivedDto)).toEqual(deliveryLines);
+
+    // Второй планшет получателя (свежая база) продолжает рейс: приёмка по заявке и
+    // строки заявки отличимы от своих.
+    const delivery = (await syncBody(kppB, siteB)).deliveries.find((d) => d.id === deliveryId);
+    expect(delivery?.transfer).toEqual({ id, displayId, duplicate: false });
+    expect(linesOf(delivery)).toEqual(deliveryLines);
+
+    // Второй планшет отправителя (свежая база): своя отгрузка по заявке.
+    const shipment = (await syncBody(kppA, siteA)).shipments.find((s) => s.id === shipmentId);
+    expect(shipment?.transfer).toEqual({ id, displayId, duplicate: false, auto: false });
+    expect(linesOf(shipment)).toEqual([
+      ['Опалубка', l1],
+      ['Труба', l2],
+    ]);
+
+    // GET по id (карточка операции) — та же связь строк.
+    currentUser = user(managerA, 'manager');
+    const getDelivery = await app.inject({ method: 'GET', url: `/api/v1/deliveries/${deliveryId}` });
+    expect(getDelivery.statusCode).toBe(200);
+    expect(linesOf(getDelivery.json() as SyncOperation)).toEqual(deliveryLines);
+    const getShipment = await app.inject({ method: 'GET', url: `/api/v1/shipments/${shipmentId}` });
+    expect(getShipment.statusCode).toBe(200);
+    expect(linesOf(getShipment.json() as SyncOperation)).toEqual([
+      ['Опалубка', l1],
+      ['Труба', l2],
+    ]);
   });
 });

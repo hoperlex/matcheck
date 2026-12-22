@@ -67,7 +67,8 @@
           "inspector_kpp",
           "contractor",
           "monitor",
-          "observer"
+          "observer",
+          "member"
         ]
       },
       "UserDto": {
@@ -88,7 +89,8 @@
               "inspector_kpp",
               "contractor",
               "monitor",
-              "observer"
+              "observer",
+              "member"
             ]
           },
           "isActive": {
@@ -109,6 +111,13 @@
             }
           },
           "contractorCustomerId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "responsiblePersonId": {
             "type": [
               "string",
               "null"
@@ -204,7 +213,8 @@
                   "inspector_kpp",
                   "contractor",
                   "monitor",
-                  "observer"
+                  "observer",
+                  "member"
                 ]
               },
               "isActive": {
@@ -225,6 +235,13 @@
                 }
               },
               "contractorCustomerId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "responsiblePersonId": {
                 "type": [
                   "string",
                   "null"
@@ -407,6 +424,13 @@
             "format": "uuid"
           },
           "sourceDocumentItemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "transferItemId": {
             "type": [
               "string",
               "null"
@@ -1128,6 +1152,13 @@
                   "format": "uuid"
                 },
                 "sourceDocumentItemId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "transferItemId": {
                   "type": [
                     "string",
                     "null"
@@ -2879,6 +2910,13 @@
                         ],
                         "format": "uuid"
                       },
+                      "transferItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
                       "itemKind": {
                         "type": "string",
                         "enum": [
@@ -4368,6 +4406,13 @@
                       ],
                       "format": "uuid"
                     },
+                    "transferItemId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    },
                     "itemKind": {
                       "type": "string",
                       "enum": [
@@ -5328,6 +5373,13 @@
             ],
             "format": "uuid"
           },
+          "transferItemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
           "itemKind": {
             "type": "string",
             "enum": [
@@ -5801,6 +5853,13 @@
                   "format": "uuid"
                 },
                 "sourceDocumentItemId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "transferItemId": {
                   "type": [
                     "string",
                     "null"
@@ -7024,6 +7083,13 @@
                         ],
                         "format": "uuid"
                       },
+                      "transferItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
                       "itemKind": {
                         "type": "string",
                         "enum": [
@@ -7958,6 +8024,13 @@
                       "format": "uuid"
                     },
                     "sourceDocumentItemId": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    },
+                    "transferItemId": {
                       "type": [
                         "string",
                         "null"
@@ -13491,6 +13564,13 @@
                         ],
                         "format": "uuid"
                       },
+                      "transferItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
                       "itemKind": {
                         "type": "string",
                         "enum": [
@@ -14701,6 +14781,13 @@
                         "format": "uuid"
                       },
                       "sourceDocumentItemId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uuid"
+                      },
+                      "transferItemId": {
                         "type": [
                           "string",
                           "null"
@@ -17764,6 +17851,18 @@
                     },
                     "auto": {
                       "type": "boolean"
+                    },
+                    "vehiclePlate": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "shippedAt": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -17908,6 +18007,25 @@
                           "string",
                           "null"
                         ]
+                      },
+                      "sourceKey": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "purpose": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "enum": [
+                          "own_forces",
+                          "realization",
+                          "tolling_act",
+                          "contractor_materials",
+                          "realization_tolling"
+                        ]
                       }
                     },
                     "required": [
@@ -17923,7 +18041,9 @@
                       "qty",
                       "comment",
                       "shippedQty",
-                      "receivedQty"
+                      "receivedQty",
+                      "sourceKey",
+                      "purpose"
                     ]
                   }
                 },

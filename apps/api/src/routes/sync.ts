@@ -28,6 +28,7 @@ import {
   sourceDocuments,
   statuses,
   suppliers,
+  transfers as transfersTable,
   units,
   users,
 } from '../db/schema.js';
@@ -615,6 +616,26 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
             .where(sql_in(shipmentSources.shipmentId, shIds))
         : [];
 
+      // Заявки на перемещение, по которым оформлены операции страницы (этап 2b-0):
+      // номер П-N для поля `transfer` — как в GET /deliveries и /shipments. Без него
+      // второй планшет объекта не узнал бы, что приёмка или отгрузка — по заявке.
+      const opTransferIds = Array.from(
+        new Set(
+          [...dRows.map((d) => d.transferId), ...shRows.map((s) => s.transferId)].filter(
+            (id): id is string => id !== null,
+          ),
+        ),
+      );
+      const transferDisplayIdById = new Map(
+        (opTransferIds.length
+          ? await app.db
+              .select({ id: transfersTable.id, displayId: transfersTable.displayId })
+              .from(transfersTable)
+              .where(sql_in(transfersTable.id, opTransferIds))
+          : []
+        ).map((t) => [t.id, Number(t.displayId)]),
+      );
+
       // ── deletedIds (журнал hard-delete для офлайн-клиента) ──
       // Возвращаем только при дельта-sync (since != null) — на initial-sync
       // клиент стартует с нуля, история удалений не нужна. Для inspector_kpp
@@ -1021,6 +1042,14 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
             (d.sourceShipmentId ? srcShipmentById.get(d.sourceShipmentId)?.siteId : null) ?? null,
           sourceShipmentSiteCode:
             (d.sourceShipmentId ? srcShipmentById.get(d.sourceShipmentId)?.siteCode : null) ?? null,
+          transfer:
+            d.transferId && transferDisplayIdById.has(d.transferId)
+              ? {
+                  id: d.transferId,
+                  displayId: transferDisplayIdById.get(d.transferId)!,
+                  duplicate: d.transferDuplicate,
+                }
+              : null,
           items: dItems
             .filter((i) => i.deliveryId === d.id)
             .map((i) => ({
@@ -1032,6 +1061,9 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
               // упал бы на валидации, а просто обнулил бы атрибуцию в Room.
               sourceDocumentId: i.sourceDocumentId,
               sourceDocumentItemId: i.sourceDocumentItemId,
+              // Строка заявки — то же правило: без неё планшет не отличит строки
+              // заявки от добавленных вручную.
+              transferItemId: i.transferItemId,
               itemKind: i.itemKind,
               materialId: i.materialId,
               assetId: i.assetId,
@@ -1103,6 +1135,15 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
           sourceDocumentIds: shSources
             .filter((x) => x.shipmentId === s.id)
             .map((x) => x.sourceDocumentId),
+          transfer:
+            s.transferId && transferDisplayIdById.has(s.transferId)
+              ? {
+                  id: s.transferId,
+                  displayId: transferDisplayIdById.get(s.transferId)!,
+                  duplicate: s.transferDuplicate,
+                  auto: s.autoFromDeliveryId !== null,
+                }
+              : null,
           items: shItems
             .filter((i) => i.shipmentId === s.id)
             .map((i) => ({
@@ -1110,6 +1151,7 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
               // Зеркало приёмки — см. комментарий выше.
               sourceDocumentId: i.sourceDocumentId,
               sourceDocumentItemId: i.sourceDocumentItemId,
+              transferItemId: i.transferItemId,
               itemKind: i.itemKind,
               materialId: i.materialId,
               assetId: i.assetId,

@@ -43,6 +43,7 @@ import { deliveryRoutes } from './routes/deliveries.js';
 import { shipmentRoutes } from './routes/shipments.js';
 import { transferRoutes } from './routes/transfers.js';
 import { reportRoutes } from './routes/reports.js';
+import { warehouseRoutes } from './routes/warehouses.js';
 import { statusRoutes } from './routes/statuses.js';
 import { photoRoutes } from './routes/photos.js';
 import { syncRoutes } from './routes/sync.js';
@@ -155,6 +156,7 @@ export async function buildServer() {
   await app.register(shipmentRoutes);
   await app.register(transferRoutes);
   await app.register(reportRoutes);
+  await app.register(warehouseRoutes);
   await app.register(statusRoutes);
   await app.register(photoRoutes);
   await app.register(syncRoutes);
