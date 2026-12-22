@@ -326,15 +326,19 @@ describe('УПД «только услуги»', () => {
     );
   }
 
-  it('без поиска — свёрнутой группой «Только услуги» под списком, с меткой', async () => {
+  it('без поиска — свёрнутой группой «Только услуги» НАД списком, с меткой', async () => {
     mockCandidates({
       '/deliveries/d1/edo-candidates': { ...candidates, items: [...candidates.items, delivery] },
     });
     show();
-    await screen.findByText('EXP-1');
+    const firstMaterial = await screen.findByText('EXP-1');
     expect(screen.queryByText('201/21128511-1')).toBeNull();
 
-    fireEvent.click(screen.getByText('Только услуги (1)'));
+    const group = screen.getByText('Только услуги — доставка и другие доп. услуги (1)');
+    // Группа видна без прокрутки: стоит раньше строк УПД на материалы, а не под списком.
+    expect(group.compareDocumentPosition(firstMaterial) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(group);
     expect(await screen.findByText('201/21128511-1')).toBeTruthy();
     expect(screen.getByText('только услуги')).toBeTruthy();
     // Состав определён — прежней пометки «требует проверки» нет.
@@ -355,14 +359,14 @@ describe('УПД «только услуги»', () => {
 
     expect(await screen.findByText('201/21128511-1')).toBeTruthy();
     expect(screen.getByText('только услуги')).toBeTruthy();
-    expect(screen.queryByText(/Только услуги \(/)).toBeNull();
+    expect(screen.queryByText(/^Только услуги — /)).toBeNull();
   });
 
   it('если кроме услуг ничего не найдено — показаны сразу, а не в свёрнутой группе', async () => {
     mockCandidates({ '/deliveries/d1/edo-candidates': { ...candidates, items: [delivery] } });
     show();
     expect(await screen.findByText('201/21128511-1')).toBeTruthy();
-    expect(screen.queryByText(/Только услуги \(/)).toBeNull();
+    expect(screen.queryByText(/^Только услуги — /)).toBeNull();
   });
 });
 

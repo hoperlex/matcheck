@@ -778,29 +778,15 @@ export function LinkEdoDocumentModal({
           allowClear
           enterButton="Найти"
         />
-        <Table<Candidate>
-          {...tableProps}
-          dataSource={mainItems}
-          loading={candidates.isLoading || busy}
-          // Без своего вертикального скролла: прокручивается тело окна
-          // (ModalLookStyle), иначе под подсказками выходил скролл в скролле.
-          scroll={{ x: 950 }}
-          pagination={{ pageSize: 20, showSizeChanger: false }}
-          locale={{
-            emptyText: query
-              ? /^\d{3,9}$/.test(query)
-                ? `УПД с номером ${query} среди доступных документов ЭДО не найдена.`
-                : 'По запросу УПД не найдены'
-              : 'УПД рядом с датой приёмки в реестре ЭДО не найдены. Попробуйте поиск по номеру или поставщику.',
-          }}
-        />
+        {/* Группа «только услуги» — над списком УПД на материалы: внизу, под длинным списком и
+            переключателем страниц, её не находили (владелец 22.12: «не вижу, где привязать УПД с доставкой»). */}
         {servicesOnly.length > 0 && (
           <Collapse
             size="small"
             items={[
               {
                 key: 'services',
-                label: `Только услуги (${servicesOnly.length})`,
+                label: `Только услуги — доставка и другие доп. услуги (${servicesOnly.length})`,
                 children: (
                   <Space direction="vertical" size={8} style={{ width: '100%' }}>
                     <Typography.Text type="secondary">
@@ -818,6 +804,22 @@ export function LinkEdoDocumentModal({
             ]}
           />
         )}
+        <Table<Candidate>
+          {...tableProps}
+          dataSource={mainItems}
+          loading={candidates.isLoading || busy}
+          // Без своего вертикального скролла: прокручивается тело окна
+          // (ModalLookStyle), иначе под подсказками выходил скролл в скролле.
+          scroll={{ x: 950 }}
+          pagination={{ pageSize: 20, showSizeChanger: false }}
+          locale={{
+            emptyText: query
+              ? /^\d{3,9}$/.test(query)
+                ? `УПД с номером ${query} среди доступных документов ЭДО не найдена.`
+                : 'По запросу УПД не найдены'
+              : 'УПД рядом с датой приёмки в реестре ЭДО не найдены. Попробуйте поиск по номеру или поставщику.',
+          }}
+        />
         {strangers.length > 0 && (
           <Collapse
             size="small"
