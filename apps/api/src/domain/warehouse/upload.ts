@@ -239,7 +239,12 @@ function holderColumns(h: HolderRef): { molId: string | null; contractorCustomer
   throw new WarehouseError(400, 'holder_not_uploadable', 'Остатки загружаются МОЛ или подрядчику из справочника');
 }
 
-function requestHash(h: HolderRef, input: WarehouseUploadCreate): string {
+/**
+ * Хеш тела сохранения: повтор с тем же id и тем же телом — та же загрузка. Экспортирован
+ * для разового импорта из 1С (scripts/import-warehouse-1c.ts): сухой прогон по нему
+ * отличает «уже записано» от «id занят другим содержимым».
+ */
+export function uploadRequestHash(h: HolderRef, input: WarehouseUploadCreate): string {
   const body = {
     holder: holderRef(h),
     asOfDate: input.asOfDate,
@@ -260,14 +265,19 @@ function requestHash(h: HolderRef, input: WarehouseUploadCreate): string {
   return createHash('sha256').update(JSON.stringify(body)).digest('hex');
 }
 
-export async function saveUpload(
-  db: Db,
+/**
+ * Проверки загрузки до записи: держатель, начало учёта, дата, ОС = 1, объекты.
+ * allowArchivedSites — только для разового импорта из 1С (решение владельца 22.12.2026:
+ * остатки на архивных объектах грузятся, как в 1С); ручная загрузка — только активные.
+ */
+export async function validateUpload(
+  ex: Exec,
   h: HolderRef,
   input: WarehouseUploadCreate,
-  actorId: string,
   start: Date | null,
-): Promise<{ id: string; changed: boolean }> {
-  const cols = holderColumns(h);
+  opts: { allowArchivedSites?: boolean } = {},
+): Promise<void> {
+  holderColumns(h);
   if (!start) throw new WarehouseError(409, 'not_started', 'Учёт ещё не начат — сначала задайте дату начала учёта');
   const asOf = mskDayStart(input.asOfDate);
   if (asOf < start) {
@@ -283,45 +293,70 @@ export async function saveUpload(
   const siteIds = [...new Set(input.rows.map((r) => r.siteId))];
   if (siteIds.length) {
     const found = await rows<{ id: string }>(
-      db,
-      sql`SELECT id FROM sites WHERE id = ANY(${sql.param(siteIds)}::uuid[]) AND is_active`,
+      ex,
+      sql`SELECT id FROM sites WHERE id = ANY(${sql.param(siteIds)}::uuid[])
+            ${opts.allowArchivedSites ? sql`` : sql`AND is_active`}`,
     );
     if (found.length !== siteIds.length) {
       throw new WarehouseError(400, 'site_not_found', 'Объект строки не найден или в архиве');
     }
   }
-  const hash = requestHash(h, input);
-  return db.transaction(async (tx) => {
-    // Загрузки одного держателя — по очереди: порядок на одну дату решает created_at.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`warehouse:${holderRef(h)}`}, 0))`);
-    const [existing] = await rows<{ request_hash: string }>(
-      tx,
-      sql`SELECT request_hash FROM warehouse_uploads WHERE id = ${input.id}`,
+}
+
+/**
+ * Запись загрузки внутри транзакции вызывающего: блокировка держателя, идемпотентность
+ * по id + хешу тела (повтор — changed: false, другое тело — 409), вставка строк пачками.
+ * Проверки — validateUpload, до вызова.
+ */
+export async function writeUploadTx(
+  tx: Exec,
+  h: HolderRef,
+  input: WarehouseUploadCreate,
+  actorId: string | null,
+): Promise<{ id: string; changed: boolean }> {
+  const cols = holderColumns(h);
+  const asOf = mskDayStart(input.asOfDate);
+  const hash = uploadRequestHash(h, input);
+  // Загрузки одного держателя — по очереди: порядок на одну дату решает created_at.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`warehouse:${holderRef(h)}`}, 0))`);
+  const [existing] = await rows<{ request_hash: string }>(
+    tx,
+    sql`SELECT request_hash FROM warehouse_uploads WHERE id = ${input.id}`,
+  );
+  if (existing) {
+    if (existing.request_hash === hash) return { id: input.id, changed: false };
+    throw new WarehouseError(409, 'upload_id_conflict', 'Загрузка с этим id уже сохранена с другим содержимым');
+  }
+  await tx.execute(sql`
+    INSERT INTO warehouse_uploads (id, mol_id, contractor_customer_id, as_of, file_name, sha256, request_hash,
+                                   rows_count, comment, uploaded_by_user_id)
+    VALUES (${input.id}, ${cols.molId}, ${cols.contractorCustomerId}, ${asOf.toISOString()}::timestamptz,
+            ${input.fileName ?? null}, ${input.sha256 ?? null}, ${hash}, ${input.rows.length},
+            ${input.comment ?? null}, ${actorId})`);
+  for (let i = 0; i < input.rows.length; i += 500) {
+    const chunk = input.rows.slice(i, i + 500);
+    const values = chunk.map(
+      (r, j) => sql`(${input.id}, ${i + j + 1}, ${r.siteId}, ${r.itemKind}::item_kind, ${r.nameRaw}, ${r.unit},
+                     ${canonQty(String(r.qty))}::numeric, ${r.inventoryNumber ?? null}, ${r.serialNumber ?? null},
+                     ${r.purpose ?? null})`,
     );
-    if (existing) {
-      if (existing.request_hash === hash) return { id: input.id, changed: false };
-      throw new WarehouseError(409, 'upload_id_conflict', 'Загрузка с этим id уже сохранена с другим содержимым');
-    }
     await tx.execute(sql`
-      INSERT INTO warehouse_uploads (id, mol_id, contractor_customer_id, as_of, file_name, sha256, request_hash,
-                                     rows_count, comment, uploaded_by_user_id)
-      VALUES (${input.id}, ${cols.molId}, ${cols.contractorCustomerId}, ${asOf.toISOString()}::timestamptz,
-              ${input.fileName ?? null}, ${input.sha256 ?? null}, ${hash}, ${input.rows.length},
-              ${input.comment ?? null}, ${actorId})`);
-    for (let i = 0; i < input.rows.length; i += 500) {
-      const chunk = input.rows.slice(i, i + 500);
-      const values = chunk.map(
-        (r, j) => sql`(${input.id}, ${i + j + 1}, ${r.siteId}, ${r.itemKind}::item_kind, ${r.nameRaw}, ${r.unit},
-                       ${canonQty(String(r.qty))}::numeric, ${r.inventoryNumber ?? null}, ${r.serialNumber ?? null},
-                       ${r.purpose ?? null})`,
-      );
-      await tx.execute(sql`
-        INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, item_kind, name_raw, unit, qty,
-                                            inventory_number, serial_number, purpose)
-        VALUES ${sql.join(values, sql`, `)}`);
-    }
-    return { id: input.id, changed: true };
-  });
+      INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, item_kind, name_raw, unit, qty,
+                                          inventory_number, serial_number, purpose)
+      VALUES ${sql.join(values, sql`, `)}`);
+  }
+  return { id: input.id, changed: true };
+}
+
+export async function saveUpload(
+  db: Db,
+  h: HolderRef,
+  input: WarehouseUploadCreate,
+  actorId: string,
+  start: Date | null,
+): Promise<{ id: string; changed: boolean }> {
+  await validateUpload(db, h, input, start);
+  return db.transaction((tx) => writeUploadTx(tx, h, input, actorId));
 }
 
 type UploadRow = {
@@ -398,7 +433,7 @@ export async function listUploads(db: Db, opts: { holder?: HolderRef; id?: strin
 }
 
 /** Отмена загрузки: снова действует предыдущая (или ноль). Повтор — без изменений. */
-export async function cancelUpload(db: Db, id: string, actorId: string): Promise<{ changed: boolean }> {
+export async function cancelUpload(db: Exec, id: string, actorId: string | null): Promise<{ changed: boolean }> {
   const done = await rows<{ id: string }>(
     db,
     sql`UPDATE warehouse_uploads SET cancelled_at = clock_timestamp(), cancelled_by_user_id = ${actorId}

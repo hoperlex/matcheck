@@ -14,7 +14,7 @@ const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Начало учёта: день и момент (начало дня МСК); не задано — null. */
 export async function readWarehouseStart(
-  db: Db,
+  db: Pick<Db, 'select'>,
 ): Promise<{ startDate: string | null; start: Date | null }> {
   const raw = await getSetting<unknown>(WAREHOUSE_START_KEY, null, db);
   const day = typeof raw === 'string' && DAY_RE.test(raw) ? raw : null;

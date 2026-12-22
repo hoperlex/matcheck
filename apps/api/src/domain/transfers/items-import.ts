@@ -115,6 +115,11 @@ export async function unitResolver(db: DbOrTx): Promise<(raw: string) => string 
     .select({ code: units.code, name: units.name })
     .from(units)
     .where(eq(units.isActive, true));
+  return buildUnitResolver(unitRows);
+}
+
+/** То же по готовому списку единиц (код, название) — без базы, для разборов и тестов. */
+export function buildUnitResolver(unitRows: { code: string; name: string }[]): (raw: string) => string | null {
   const unitByKey = new Map<string, string>();
   for (const u of unitRows) {
     unitByKey.set(norm(u.code), u.code);

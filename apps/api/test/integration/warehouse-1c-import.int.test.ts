@@ -1,0 +1,382 @@
+/**
+ * Разовый импорт остатков МОЛ из 1С (scripts/import-warehouse-1c.ts, план
+ * temp/warehouse-1c/plan-2026-12-22.md) на настоящем PostgreSQL:
+ *   - dry-run ничего не пишет; без верного --confirm запись не идёт;
+ *   - apply: по загрузке на МОЛ на начало дня, архивный объект можно, копии убраны,
+ *     остатки «Складов» — из файла; повторный apply ничего не меняет (идемпотентность);
+ *   - база изменилась после dry-run — отказ «fingerprint», ничего не записано;
+ *   - второй импорт в то же время — «busy»;
+ *   - --cancel отменяет загрузки импорта (снова действует прежняя), повтор — 0 изменений;
+ *   - ручная загрузка на архивный объект по-прежнему запрещена.
+ *
+ * Запуск: TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5444/<база>
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import XLSX from 'xlsx';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import postgres from 'postgres';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import * as schema from '../../src/db/schema.js';
+import type { Db } from '../../src/db/client.js';
+import { mskDayEnd, mskDayStart, mskToday } from '../../src/domain/warehouse/key.js';
+import { loadHolders, loadPositions } from '../../src/domain/warehouse/ledger.js';
+import { saveUpload, type WarehouseError } from '../../src/domain/warehouse/upload.js';
+import { WAREHOUSE_START_KEY } from '../../src/domain/warehouse/member-options.js';
+import { ONEC_COLUMNS, readOnecSheet } from '../../src/domain/warehouse/onec-import/parse.js';
+import {
+  FINGERPRINT_SHOWN,
+  OWNER_OBJECT_MAP,
+} from '../../src/domain/warehouse/onec-import/plan.js';
+import {
+  ONEC_IMPORT_LOCK_KEY,
+  OnecImportError,
+  runOnecImport,
+} from '../../src/domain/warehouse/onec-import/apply.js';
+
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
+const suite = TEST_DATABASE_URL ? describe : describe.skip;
+const RUN = String(Date.now()).slice(-6);
+const START = '2026-02-01';
+
+type Cells = (string | number | null)[];
+function xlsxFile(rows: Cells[]): {
+  name: string;
+  sha256: string;
+  sheet: ReturnType<typeof readOnecSheet>;
+} {
+  const ws = XLSX.utils.aoa_to_sheet([ONEC_COLUMNS.map((c) => c.header), ...rows]);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'TDSheet');
+  const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  return {
+    name: `ostatki-${RUN}.xlsx`,
+    sha256: createHash('sha256').update(buffer).digest('hex'),
+    sheet: readOnecSheet(buffer),
+  };
+}
+
+suite(
+  'склады: разовый импорт остатков МОЛ из 1С (реальный PostgreSQL)',
+  { timeout: 120_000 },
+  () => {
+    let sql: ReturnType<typeof postgres>;
+    let db: Db;
+    const today = mskToday();
+    const siteActive = randomUUID();
+    const siteArchived = randomUUID();
+    const molA = randomUUID();
+    const molBLocal = randomUUID();
+    const molBFot = randomUUID();
+    const cc = randomUUID();
+    const admin = randomUUID();
+    const createdOwnerSites: string[] = [];
+    const P = (s: string) => `${s} ${RUN}`;
+    const objActive = P('ОБЪЕКТ 1С АКТИВНЫЙ');
+    const objArchived = P('ОБЪЕКТ 1С АРХИВНЫЙ');
+    const nameA = P('Импортов Иван Иванович');
+    const nameB = P('Дублев Пётр Петрович');
+    const outsider = P('Посторонний Сидор Сидорович');
+    const tgl = OWNER_OBJECT_MAP.find((o) => o.code === 'ТГЛ')!.onecName;
+
+    // Файл: копии строк, ОС на архивном объекте, объект не из MatCheck, количество ≤ 0,
+    // человек не из справочника, ФИО с другим регистром и «ё».
+    const rows: Cells[] = [
+      ['10.08', P('Анкер забивной (шт)'), 'Склад 1', nameA, 'g-a', objActive, 'o-1', 100, 163],
+      ['10.08', P('Анкер забивной (шт)'), 'Склад 1', nameA, 'g-a', objActive, 'o-1', 100, 163],
+      ['10.08', P('Анкер забивной (шт)'), 'Склад 2', nameA, 'g-a', objActive, 'o-1', 50, 7],
+      [
+        '10.08',
+        P('Болт М10х40 (кг) (см)'),
+        'Склад 1',
+        nameA,
+        'g-a',
+        objActive,
+        'o-1',
+        1,
+        0.28000000000000003,
+      ],
+      [
+        '01.08',
+        `${RUN} Ноутбук Dell (см) (93643)`,
+        'Склад 1',
+        nameA,
+        'g-a',
+        objArchived,
+        'o-2',
+        1,
+        1,
+      ],
+      ['10.08', P('Труба (м)'), 'СМ', nameA, 'g-a', 'СЛУЖБА МЕХАНИЗАЦИИ', 'o-3', 1, 5],
+      ['10.09', P('Противовес (шт)'), 'Склад 1', nameA, 'g-a', objActive, 'o-1', -10, -28],
+      [
+        '10.08',
+        P('Профиль (м)'),
+        'Склад',
+        nameB.toUpperCase().replace('Ё', 'Е'),
+        'g-b',
+        tgl,
+        'o-4',
+        1,
+        12.5,
+      ],
+      ['10.08', P('Профиль (м)'), 'Склад', outsider, 'g-c', objActive, 'o-1', 1, 3],
+    ];
+    const file = xlsxFile(rows);
+    const load = (over: Partial<Parameters<typeof runOnecImport>[2]> = {}, f = file) =>
+      runOnecImport(db, f, { mode: 'load', asOfDate: today, apply: false, ...over });
+    const uploadsOf = (mol: string) =>
+      sql<
+        {
+          id: string;
+          as_of: Date;
+          rows_count: number;
+          file_name: string;
+          comment: string;
+          cancelled_at: Date | null;
+          uploaded_by_user_id: string | null;
+        }[]
+      >`
+      SELECT id, as_of, rows_count, file_name, comment, cancelled_at, uploaded_by_user_id
+        FROM warehouse_uploads WHERE mol_id = ${mol} ORDER BY created_at`;
+    const positions = async (mol: string) => {
+      const res = await loadPositions(db, {
+        start: mskDayStart(START),
+        end: mskDayEnd(today),
+        holder: { kind: 'mol', id: mol },
+        current: false,
+        limit: 100,
+        offset: 0,
+      });
+      return res.items
+        .map((i) => [i.site.code, i.name, i.unit, i.qty, i.itemKind, i.inventoryNumber])
+        .sort((a, b) => String(a[1]).localeCompare(String(b[1])));
+    };
+
+    beforeAll(async () => {
+      sql = postgres(TEST_DATABASE_URL!, { max: 4, prepare: false });
+      db = drizzle(sql, { schema, casing: 'snake_case' }) as unknown as Db;
+      await sql`DELETE FROM settings WHERE key = ${WAREHOUSE_START_KEY}`;
+      await sql`INSERT INTO settings (key, value) VALUES (${WAREHOUSE_START_KEY}, ${JSON.stringify(START)}::jsonb)`;
+      await sql`INSERT INTO sites (id, code, name, is_active) VALUES
+      (${siteActive}, ${`1СА${RUN}`}, 'Импорт 1С активный', true),
+      (${siteArchived}, ${`1СБ${RUN}`}, 'Импорт 1С архивный', false)`;
+      // Объекты дополнения владельца должны быть в базе, иначе план с ошибкой.
+      for (const o of OWNER_OBJECT_MAP) {
+        const made = await sql<{ id: string }[]>`
+        INSERT INTO sites (id, code, name) SELECT ${randomUUID()}, ${o.code}, ${`Тест ${o.code}`}
+         WHERE NOT EXISTS (SELECT 1 FROM sites WHERE lower(code) = lower(${o.code})) RETURNING id`;
+        createdOwnerSites.push(...made.map((m) => m.id));
+      }
+      await sql`INSERT INTO responsible_persons (id, full_name, is_active) VALUES
+      (${molA}, ${nameA.toLowerCase()}, true),
+      (${molBLocal}, ${nameB}, true),
+      (${molBFot}, ${nameB}, false)`;
+      await sql`INSERT INTO customer_counterparties (id, inn, name) VALUES (${cc}, ${`77${RUN}0001`}, ${P('Подрядчик 1С')})`;
+      await sql`INSERT INTO customer_counterparty_sites
+      (customer_counterparty_id, site_id, onec_kind, onec_realization_docs, onec_realization_sum,
+       onec_tolling_docs, onec_tolling_sum, onec_objects, onec_loaded_at)
+      VALUES (${cc}, ${siteActive}, 'realization', 1, 0, 0, 0, ${sql.array([objActive])}, now()),
+             (${cc}, ${siteArchived}, 'realization', 1, 0, 0, 0, ${sql.array([objArchived])}, now())`;
+      await sql`INSERT INTO users (id, email, password_hash, role, full_name)
+      VALUES (${admin}, ${`wh1c-${admin}@test`}, 'x', 'admin', 'Админ Импорта')`;
+      // Прежние остатки МОЛ А — ручная загрузка на начало учёта.
+      await saveUpload(
+        db,
+        { kind: 'mol', id: molA },
+        {
+          id: randomUUID(),
+          asOfDate: START,
+          rows: [
+            {
+              siteId: siteActive,
+              itemKind: 'material',
+              nameRaw: P('Старая труба'),
+              unit: 'шт',
+              qty: '10',
+            },
+          ],
+        },
+        admin,
+        mskDayStart(START),
+      );
+    });
+
+    afterAll(async () => {
+      if (!sql) return;
+      await sql`DELETE FROM warehouse_uploads WHERE mol_id IN (${molA}, ${molBLocal}, ${molBFot})`;
+      await sql`DELETE FROM settings WHERE key = ${WAREHOUSE_START_KEY}`;
+      await sql`DELETE FROM customer_counterparties WHERE id = ${cc}`;
+      await sql`DELETE FROM users WHERE id = ${admin}`;
+      await sql`DELETE FROM responsible_persons WHERE id IN (${molA}, ${molBLocal}, ${molBFot}) OR full_name = ${outsider}`;
+      await sql`DELETE FROM sites WHERE id IN (${siteActive}, ${siteArchived})`;
+      if (createdOwnerSites.length)
+        await sql`DELETE FROM sites WHERE id IN ${sql(createdOwnerSites)}`;
+      await sql.end();
+    });
+
+    it('dry-run: план без записи — копии убраны, люди и строки разобраны', async () => {
+      const before = (await uploadsOf(molA)).length;
+      const r = await load();
+      expect(r.applied).toBe(false);
+      const p = r.plan;
+      expect(p.fatal).toEqual([]);
+      expect(p.sheet).toMatchObject({ totalRows: 9, duplicates: 1, uniqueRows: 8 });
+      const mine = p.uploads.filter((u) => [molA, molBLocal].includes(u.mol.id));
+      expect(mine.map((u) => [u.mol.id, u.input.rows.length, u.status])).toEqual(
+        expect.arrayContaining([
+          [molA, 4, 'new'],
+          [molBLocal, 1, 'new'],
+        ]),
+      );
+      expect(p.outside.map((o) => o.name)).toContain(outsider);
+      const skippedA = p.skipped
+        .filter((s) => s.row.person === nameA)
+        .map((s) => s.reason)
+        .sort();
+      expect(skippedA).toEqual(['no_site', 'qty_nonpositive']);
+      expect(p.ops).toBe(p.uploads.length);
+      expect((await uploadsOf(molA)).length).toBe(before);
+    });
+
+    it('без --confirm или с чужим отпечатком — ничего не пишется', async () => {
+      await expect(load({ apply: true })).rejects.toMatchObject({ code: 'fingerprint' });
+      await expect(
+        load({ apply: true, confirm: '0'.repeat(FINGERPRINT_SHOWN) }),
+      ).rejects.toBeInstanceOf(OnecImportError);
+      expect((await uploadsOf(molA)).length).toBe(1);
+    });
+
+    it('база изменилась после dry-run (новый МОЛ) — отказ «fingerprint», откат', async () => {
+      const dry = await load();
+      const extra = randomUUID();
+      await sql`INSERT INTO responsible_persons (id, full_name, is_active) VALUES (${extra}, ${outsider}, true)`;
+      try {
+        await expect(
+          load({ apply: true, confirm: dry.plan.fingerprint.slice(0, FINGERPRINT_SHOWN) }),
+        ).rejects.toMatchObject({
+          code: 'fingerprint',
+        });
+        expect(await sql`SELECT 1 FROM warehouse_uploads WHERE mol_id = ${extra}`).toHaveLength(0);
+        expect((await uploadsOf(molA)).length).toBe(1);
+      } finally {
+        await sql`DELETE FROM responsible_persons WHERE id = ${extra}`;
+      }
+    });
+
+    it('второй импорт в то же время — «busy»', async () => {
+      const dry = await load();
+      const reserved = await sql.reserve();
+      try {
+        await reserved`SELECT pg_advisory_lock(hashtext(${ONEC_IMPORT_LOCK_KEY}))`;
+        await expect(
+          load({ apply: true, confirm: dry.plan.fingerprint.slice(0, FINGERPRINT_SHOWN) }),
+        ).rejects.toMatchObject({
+          code: 'busy',
+        });
+      } finally {
+        await reserved`SELECT pg_advisory_unlock(hashtext(${ONEC_IMPORT_LOCK_KEY}))`;
+        reserved.release();
+      }
+    });
+
+    it('apply: загрузка на начало дня, архивный объект, остатки из файла; повтор — 0 изменений', async () => {
+      const dry = await load({ actorEmail: `WH1C-${admin}@test` });
+      const r = await load({
+        apply: true,
+        confirm: dry.plan.fingerprint.slice(0, FINGERPRINT_SHOWN),
+        actorEmail: `wh1c-${admin}@test`,
+      });
+      expect(r.applied).toBe(true);
+      expect(r.changed).toBe(dry.plan.ops);
+
+      const ups = await uploadsOf(molA);
+      expect(ups).toHaveLength(2);
+      const imported = ups[1]!;
+      expect(new Date(imported.as_of).toISOString()).toBe(mskDayStart(today).toISOString());
+      expect(imported).toMatchObject({
+        rows_count: 4,
+        file_name: file.name,
+        uploaded_by_user_id: admin,
+        cancelled_at: null,
+      });
+      expect(imported.comment).toContain('Остатки из 1С');
+      // Дубль ФИО: загрузка — на активную локальную запись, не на неактивную ФОТ.
+      expect(await uploadsOf(molBLocal)).toHaveLength(1);
+      expect(await uploadsOf(molBFot)).toHaveLength(0);
+
+      expect(await positions(molA)).toEqual([
+        ['1СБ' + RUN, `${RUN} Ноутбук Dell (см)`, 'шт', '1', 'asset', '93643'],
+        ['1СА' + RUN, P('Анкер забивной'), 'шт', '170', 'material', null],
+        ['1СА' + RUN, P('Болт М10х40 (см)'), 'кг', '0.28', 'material', null],
+      ]);
+      const holders = await loadHolders(db, {
+        start: mskDayStart(START),
+        end: mskDayEnd(today),
+        kind: 'mol',
+        q: RUN,
+        limit: 50,
+        offset: 0,
+      });
+      const rowA = holders.items.find((h) => h.id === molA)!;
+      expect(rowA).toMatchObject({ positions: 3, lastMovementKind: 'upload' });
+      expect(rowA.sites.map((s) => s.code).sort()).toEqual(['1СА' + RUN, '1СБ' + RUN]);
+
+      // Повтор: план пуст, запись ничего не меняет.
+      const again = await load();
+      expect(again.plan.ops).toBe(0);
+      expect(again.plan.uploads.every((u) => u.status === 'same')).toBe(true);
+      const r2 = await load({
+        apply: true,
+        confirm: again.plan.fingerprint.slice(0, FINGERPRINT_SHOWN),
+      });
+      expect(r2.changed).toBe(0);
+      expect(await uploadsOf(molA)).toHaveLength(2);
+    });
+
+    it('--cancel: загрузки импорта отменены, снова действует прежняя; повтор — 0 изменений', async () => {
+      const dry = await load({ mode: 'cancel' });
+      expect(dry.plan.ops).toBe(dry.plan.uploads.length);
+      const r = await load({
+        mode: 'cancel',
+        apply: true,
+        confirm: dry.plan.fingerprint.slice(0, FINGERPRINT_SHOWN),
+      });
+      expect(r.changed).toBe(dry.plan.ops);
+      const ups = await uploadsOf(molA);
+      expect(ups[0]!.cancelled_at).toBeNull();
+      expect(ups[1]!.cancelled_at).not.toBeNull();
+      expect(await positions(molA)).toEqual([
+        ['1СА' + RUN, P('Старая труба'), 'шт', '10', 'material', null],
+      ]);
+
+      const again = await load({ mode: 'cancel' });
+      expect(again.plan.ops).toBe(0);
+      const r2 = await load({
+        mode: 'cancel',
+        apply: true,
+        confirm: again.plan.fingerprint.slice(0, FINGERPRINT_SHOWN),
+      });
+      expect(r2.changed).toBe(0);
+      // Загрузка после отмены — «записана и отменена», сама не восстанавливается.
+      expect((await load()).plan.uploads.find((u) => u.mol.id === molA)!.status).toBe('cancelled');
+    });
+
+    it('ручная загрузка на архивный объект по-прежнему запрещена', async () => {
+      await expect(
+        saveUpload(
+          db,
+          { kind: 'mol', id: molA },
+          {
+            id: randomUUID(),
+            asOfDate: today,
+            rows: [
+              { siteId: siteArchived, itemKind: 'material', nameRaw: 'X', unit: 'шт', qty: '1' },
+            ],
+          },
+          admin,
+          mskDayStart(START),
+        ),
+      ).rejects.toMatchObject({ code: 'site_not_found' } satisfies Partial<WarehouseError>);
+    });
+  },
+);
