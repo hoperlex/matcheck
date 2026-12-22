@@ -59,7 +59,8 @@ const FALLBACK_KEYS: string[][] = [
 // Строки УПД из ЭДО в карточке приёмки (`useDeliveryEdoItems`): ключ
 // ['delivery-edo-items', deliveryId, matchId], `staleTime: Infinity`, фокус не
 // перечитывает — каждое чтение это поход в хранилище. Поэтому общим префиксом их не
-// сбрасываем, а перечитываем только «незавершённые» (см. isEdoItemsUnfinished).
+// сбрасываем, а перечитываем только «незавершённые» (см. isEdoItemsUnfinished) и строки с версией
+// правок вида (см. isEdoItemsRefreshableOnUpdate).
 const EDO_ITEMS_KEY = 'delivery-edo-items';
 
 /** Метка в сообщении BroadcastChannel: предикат не передать, его считает принимающая вкладка. */
@@ -98,6 +99,23 @@ export function isEdoItemsUnfinished(query: { state: { data?: unknown } }): bool
   return (data?.items ?? []).some((item) => item.categoryStatus === 'pending');
 }
 
+/**
+ * Нужно ли перечитать строки УПД после события `delivery_updated` этой приёмки: «незавершённые»
+ * (см. `isEdoItemsUnfinished`) ИЛИ с версией правок «доп. услуга / материал» (`marksVersion`,
+ * новый сервер). Правку вида строк делают в другой приёмке той же УПД или другой человек, а
+ * сервер при этом шлёт `delivery_updated` каждой приёмке документа — без этого менеджер без права
+ * «Проверка» (у него нет состояния ②, по версии которого строки сбрасываются) видел бы старые
+ * метки, тип УПД и разбивку итога до перезагрузки. Платим походом в хранилище за каждое
+ * событие приёмки, но только для открытых (активных) запросов: закрытые лишь помечаются
+ * устаревшими.
+ */
+export function isEdoItemsRefreshableOnUpdate(query: { state: { data?: unknown } }): boolean {
+  const data = query.state.data as { marksVersion?: unknown } | undefined;
+  return (
+    isEdoItemsUnfinished(query) || (typeof data?.marksVersion === 'string' && !!data.marksVersion)
+  );
+}
+
 const RECONNECT_MIN_MS = 5000;
 const RECONNECT_MAX_MS = 30000;
 
@@ -132,7 +150,9 @@ export function setupInvalidation(
       if (evt.data?.type === 'invalidate') {
         qc.invalidateQueries({
           queryKey: evt.data.key,
-          ...(evt.data.filter === EDO_UNFINISHED_FILTER ? { predicate: isEdoItemsUnfinished } : {}),
+          ...(evt.data.filter === EDO_UNFINISHED_FILTER
+            ? { predicate: isEdoItemsRefreshableOnUpdate }
+            : {}),
         }).catch(() => undefined);
       }
     };
@@ -144,7 +164,7 @@ export function setupInvalidation(
   // одинаковые приходящие пачкой события (10 delivery_updated подряд
   // → 1 invalidate ['deliveries']).
   const pending = new Set<string>();
-  // То же для строк УПД из ЭДО: ключи, к которым применяется isEdoItemsUnfinished.
+  // То же для строк УПД из ЭДО: ключи, к которым применяется isEdoItemsRefreshableOnUpdate.
   const pendingEdoItems = new Set<string>();
   let timer: number | null = null;
 
@@ -167,7 +187,7 @@ export function setupInvalidation(
     const edoKeys = Array.from(pendingEdoItems, (s) => JSON.parse(s) as string[]);
     pendingEdoItems.clear();
     for (const key of edoKeys) {
-      qc.invalidateQueries({ queryKey: key, predicate: isEdoItemsUnfinished }).catch(
+      qc.invalidateQueries({ queryKey: key, predicate: isEdoItemsRefreshableOnUpdate }).catch(
         () => undefined,
       );
       bc?.postMessage({ type: 'invalidate', key, filter: EDO_UNFINISHED_FILTER });

@@ -430,13 +430,32 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['PATCH /api/v1/deliveries/:id/dispatcher-check', st('operations.deliveries', 'review')],
   ['POST /api/v1/deliveries/bulk-dispatcher-check', st('operations.deliveries', 'review')],
   // Два этапа диспетчера: ① — dispatcher-check выше, ② «Проверено» и состояние
-  // для карточки — то же действие «Проверка».
-  ['GET /api/v1/deliveries/:id/dispatcher', st('operations.deliveries', 'review')],
-  ['POST /api/v1/deliveries/:id/dispatcher-verify', st('operations.deliveries', 'review')],
-  ['DELETE /api/v1/deliveries/:id/dispatcher-verify', st('operations.deliveries', 'review')],
-  // Разметка строк УПД «доп. услуга / материал» — часть проверки диспетчера (как ②).
-  ['PUT /api/v1/deliveries/:id/edo-matches/:matchId/items/:key/expense', st('operations.deliveries', 'review')],
-  ['PUT /api/v1/deliveries/:id/edo-matches/:matchId/expense-all', st('operations.deliveries', 'review')],
+  // для карточки — то же действие «Проверка». Расширение — только ролям без скоупа
+  // строк (UNSCOPED): иначе выданный инспектору КПП «Проверять» снял бы allow-list
+  // маршрута, а сверки siteId в `verifyDelivery` и у состояния нет — он ставил бы ②
+  // на приёмках любых объектов (решение владельца 21.12.2026, план ред. 3, B2).
+  [
+    'GET /api/v1/deliveries/:id/dispatcher',
+    st('operations.deliveries', 'review', { expandableBy: UNSCOPED }),
+  ],
+  [
+    'POST /api/v1/deliveries/:id/dispatcher-verify',
+    st('operations.deliveries', 'review', { expandableBy: UNSCOPED }),
+  ],
+  [
+    'DELETE /api/v1/deliveries/:id/dispatcher-verify',
+    st('operations.deliveries', 'review', { expandableBy: UNSCOPED }),
+  ],
+  // Разметка строк УПД «доп. услуга / материал» — часть проверки диспетчера (как ②) и
+  // с тем же ограничением расширения: `writeMarks` объект приёмки не сверяет.
+  [
+    'PUT /api/v1/deliveries/:id/edo-matches/:matchId/items/:key/expense',
+    st('operations.deliveries', 'review', { expandableBy: UNSCOPED }),
+  ],
+  [
+    'PUT /api/v1/deliveries/:id/edo-matches/:matchId/expense-all',
+    st('operations.deliveries', 'review', { expandableBy: UNSCOPED }),
+  ],
   // Группы приёмок (рейсы одной поставки): «Проверять», как «Диспетчер» —
   // по умолчанию менеджер и мониторинг. Привязка УПД к группе идёт прежним
   // POST …/edo-matches/batch со своим правом (link_source).

@@ -8,13 +8,16 @@ import { describe, expect, it } from 'vitest';
 import { formatMoneyRu } from '../../shared/utils/formatRu';
 import {
   deliveriesAccusative,
+  edoLineSplit,
   edoTotals,
   factTotals,
   formatPartialSum,
+  lineSplitText,
+  lineSplitWarning,
   sharedFactTotals,
   type FactRow,
 } from './edoSectionTotals';
-import type { EdoItemsResponse } from './useDeliveryEdoItems';
+import type { EdoItem, EdoItemsResponse } from './useDeliveryEdoItems';
 
 const row = (over: Partial<FactRow> = {}): FactRow => ({
   qtyActual: null,
@@ -162,5 +165,164 @@ describe('sharedFactTotals — факт этой приёмки и соседе�
       '22 приёмки',
       '25 приёмок',
     ]);
+  });
+});
+
+describe('edoLineSplit — разбивка по строкам: материалы и доп. услуги', () => {
+  const plain = (text: string) => text.replace(/[\u00a0\u202f]/g, ' ');
+  const material: EdoItem['expense'] = { key: 'p0', auto: null, mark: null, effective: null };
+  const service: EdoItem['expense'] = {
+    key: 'p1',
+    auto: { kind: 'delivery', source: 'xml' },
+    mark: null,
+    effective: { kind: 'delivery', source: 'xml' },
+  };
+  /** Документ со строками `[сумма без НДС, доп. услуга ли]`; итог документа — по умолчанию их сумма. */
+  const split = (
+    lines: readonly (readonly [number | null, boolean])[],
+    totalExVat?: number | null,
+  ): EdoItemsResponse => {
+    const base = doc(null, 0);
+    const known = lines.reduce((sum, [value]) => sum + (value ?? 0), 0);
+    return {
+      ...base,
+      totals: {
+        totalSum: null,
+        totalExVat: totalExVat === undefined ? known : totalExVat,
+        vatSum: null,
+      },
+      items: lines.map(([sumExVat, isService], position) => ({
+        ...doc(null, 1).items[0]!,
+        position,
+        sumExVat,
+        expense: isService
+          ? { ...service!, key: `p${position}` }
+          : { ...material!, key: `p${position}` },
+      })),
+    };
+  };
+
+  it('приёмка 22778: материалы и доставка считаются каждая по своим строкам', () => {
+    const result = edoLineSplit([
+      split([
+        [10650, false],
+        [37800, false],
+        [19800, true],
+      ]),
+    ])!;
+    expect(result.total).toEqual({ value: 68250, missing: 0 });
+    expect(result.materials).toEqual({ value: 48450, missing: 0 });
+    expect(result.expenses).toEqual({ value: 19800, missing: 0 });
+    expect(result.mismatch).toBeNull();
+    expect(plain(lineSplitText(result))).toBe(
+      'По строкам: без НДС 68 250,00 ₽ · в т. ч. материалы 48 450,00 ₽ · доп. услуги 19 800,00 ₽',
+    );
+    expect(lineSplitWarning(result)).toBeNull();
+  });
+
+  it('несколько УПД блока складываются; итог документов — Σ итогов', () => {
+    const result = edoLineSplit([split([[100, false]]), split([[50, true]])])!;
+    expect(result.total.value).toBe(150);
+    expect(result.mismatch).toBeNull();
+  });
+
+  it('строка без суммы — неизвестна, а не 0: пометка у своей группы, расхождением не считается', () => {
+    const result = edoLineSplit([
+      split(
+        [
+          [100, false],
+          [null, false],
+          [20, true],
+        ],
+        500,
+      ),
+    ])!;
+    expect(result.total).toEqual({ value: 120, missing: 1 });
+    expect(result.materials).toEqual({ value: 100, missing: 1 });
+    expect(result.expenses).toEqual({ value: 20, missing: 0 });
+    // итог документа 500, строки неполны — сравнивать нечем
+    expect(result.mismatch).toBeNull();
+    expect(plain(lineSplitText(result))).toContain(
+      'материалы 100,00 ₽ (у 1 строки нет суммы без НДС)',
+    );
+  });
+
+  it('у группы все строки без суммы — «—», не 0', () => {
+    const result = edoLineSplit([
+      split([
+        [100, false],
+        [null, true],
+      ]),
+    ])!;
+    expect(result.expenses).toEqual({ value: null, missing: 1 });
+    expect(plain(lineSplitText(result))).toContain('доп. услуги —');
+  });
+
+  it('группа без строк — известный ноль', () => {
+    const result = edoLineSplit([split([[100, false]])])!;
+    expect(result.expenses).toEqual({ value: 0, missing: 0 });
+    expect(plain(lineSplitText(result))).toContain('доп. услуги 0,00 ₽');
+  });
+
+  it('сумма строк не сходится с итогом документа — разница в пометке; копейка к копейке — сходится', () => {
+    const off = edoLineSplit([
+      split(
+        [
+          [100, false],
+          [20, true],
+        ],
+        130,
+      ),
+    ])!;
+    expect(off.mismatch).toBeCloseTo(10, 6);
+    expect(plain(lineSplitWarning(off)!)).toBe(
+      '⚠ сумма строк не сходится с итогом УПД без НДС: разница 10,00 ₽',
+    );
+    // плавающая точка: 5795.55 + 5827.73 = 11623.279999999999, итог 11623.28 — одно и то же
+    const equal = edoLineSplit([
+      split(
+        [
+          [5795.55, false],
+          [5827.73, true],
+        ],
+        11623.28,
+      ),
+    ])!;
+    expect(equal.mismatch).toBeNull();
+  });
+
+  it('у УПД нет итога без НДС — сравнивать нечем', () => {
+    expect(edoLineSplit([split([[100, false]], null)])!.mismatch).toBeNull();
+  });
+
+  it('ни у одной строки нет суммы без НДС (ручная УПД) — разбивки нет, это шум', () => {
+    expect(
+      edoLineSplit([
+        split([
+          [null, false],
+          [null, true],
+        ]),
+      ]),
+    ).toBeNull();
+    // а хоть одна известная сумма — разбивка есть, остальное помечено
+    expect(
+      edoLineSplit([
+        split([
+          [null, false],
+          [10, true],
+        ]),
+      ])!.total,
+    ).toEqual({
+      value: 10,
+      missing: 1,
+    });
+  });
+
+  it('старый сервер (нет вида у строки) или строк нет — разбивки нет', () => {
+    const old = { ...split([[100, false]]), items: [{ ...doc(null, 1).items[0]! }] };
+    expect(edoLineSplit([old])).toBeNull();
+    expect(edoLineSplit([split([[100, false]]), old])).toBeNull();
+    expect(edoLineSplit([doc(null, 0)])).toBeNull();
+    expect(edoLineSplit([])).toBeNull();
   });
 });

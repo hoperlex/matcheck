@@ -345,6 +345,9 @@ const LinkedEdoItemsSchema = z.object({
   documentVersion: z.string().nullable(),
   // Тип УПД по итоговому виду строк; unknown — строки не разобраны.
   composition: DocumentCompositionSchema,
+  // Версия правок «доп. услуга / материал» документа (sha256 троек ключ–правка–название): то же
+  // значение у `legalUpds[].marksVersion` состояния ②; сменилась — правку сделали в другой приёмке.
+  marksVersion: z.string(),
 });
 
 /** Строки и их вид доп. услуги — в один ответ (порядок строк совпадает). */
@@ -355,6 +358,7 @@ function withExpense<T extends { items: object[] }>(
   items: (T['items'][number] & { expense: LineExpenseView })[];
   documentVersion: string | null;
   composition: DocumentExpenseView['composition'];
+  marksVersion: string;
 } {
   const { items, ...rest } = result;
   return {
@@ -365,6 +369,7 @@ function withExpense<T extends { items: object[] }>(
     })),
     documentVersion: expense.documentVersion,
     composition: expense.composition,
+    marksVersion: expense.marksVersion,
   };
 }
 

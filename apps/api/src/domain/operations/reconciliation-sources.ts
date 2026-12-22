@@ -56,6 +56,7 @@ import {
 } from './edo-effective-totals.js';
 import { validInns } from './edo-match.js';
 import { loadEdoSummaryInputs, loadScanDocumentInputs } from './edo-summary-load.js';
+import { docSetKey, loadDocumentCompositions } from '../expenses/composition.js';
 
 // ─── Идентичность пары «документ ↔ УПД ЭДО» ─────────────────────────────────
 
@@ -504,7 +505,13 @@ async function loadEdoSources(
   docs: readonly DocHead[],
 ): Promise<Map<string, EdoSource | null>> {
   const result = new Map<string, EdoSource | null>();
-  const edoInputs = (await loadEdoSummaryInputs(db, [deliveryId])).get(deliveryId) ?? [];
+  const allInputs = (await loadEdoSummaryInputs(db, [deliveryId])).get(deliveryId) ?? [];
+  // УПД целиком из доп. услуг («Доставка» отдельной УПД) строк материалов блока не даёт и пару
+  // с ним не занимает: убираем её ДО `computeEdoSummary` (пары один к одному) и до выбора эталона
+  // блока, иначе при двух УПД блока эталона не было бы. Состав — общая функция (индекс строк и
+  // правки диспетчера, без чтения XML): нет индекса — `unknown`, УПД остаётся. Сводка ЭДО карточки
+  // и итоги списка этим не меняются (план ред. 3, B1.4).
+  const edoInputs = await withoutExpenseOnly(db, allInputs);
   if (edoInputs.length === 0 || docs.length === 0) return result;
 
   // Документы приёмки для правила — как у карточки: связанные плюс упомянутые
@@ -550,6 +557,28 @@ async function loadEdoSources(
     }),
   );
   return result;
+}
+
+/** УПД приёмки без тех, что целиком из доп. услуг (`expenses_only`). */
+async function withoutExpenseOnly(
+  db: Db,
+  inputs: readonly EdoSummaryInput[],
+): Promise<EdoSummaryInput[]> {
+  if (inputs.length === 0) return [];
+  const compositions = await loadDocumentCompositions(db, {
+    exportIds: inputs.filter((e) => e.source === 'export').map((e) => e.documentId),
+    sourceIds: inputs.filter((e) => e.source === 'import').map((e) => e.documentId),
+  });
+  return inputs.filter(
+    (e) =>
+      compositions.get(
+        docSetKey(
+          e.source === 'export'
+            ? { kind: 'export', id: e.documentId }
+            : { kind: 'source', id: e.documentId },
+        ),
+      ) !== 'expenses_only',
+  );
 }
 
 const UNAVAILABLE = { state: 'unavailable' as const, rows: [] as ReconEdoRow[] };

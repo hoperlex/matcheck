@@ -31,6 +31,7 @@ import {
   isOnecExcludedPurpose,
   ONEC_EXCLUDED_PURPOSES,
   type DeliveryPurpose,
+  type DocumentComposition,
   type OnecContract,
   type OnecInvoice,
   type OnecLine,
@@ -64,6 +65,14 @@ import { parseExportSince } from '../onec/queue.js';
 import { add, divRound, format, isZero, mul, parseDec, round, shift, sub, type Dec } from '../onec/money.js';
 import { vatMismatch, vatRateKind, type VatRateKind } from '../onec/vat.js';
 import type { LinkedEdoItemsResult } from '../edo/linked-edo-items.js';
+import {
+  exportComposition,
+  loadIndexedLines,
+  loadMarkSets,
+  sourceComposition,
+  type MarkSets,
+} from '../expenses/composition.js';
+import { marksVersionOf, type ExpenseLineInput } from '../expenses/marks.js';
 import { invoiceStatus, mergeInvoiceMeta, type InvoiceMeta } from '../edo/invoice-meta.js';
 
 /** Версия тела, которое хранит снимок проверки. */
@@ -138,11 +147,26 @@ export type VerifiedUpdInfo = {
   /** Номер — для предупреждения «две УПД с одним номером». */
   number: string | null;
   sectionDocumentId: string | null;
+  /**
+   * Состав УПД (материалы / доп. услуги) — только при `withComposition` (карточка и ②); в лёгкой
+   * сборке для списка и API 1С его нет (`undefined`: состав не считался, на решения не влияет).
+   * Свойство документа, а не приёмки: у общей УПД одинаков во всех приёмках, `linesIn` не влияет.
+   * В тело, отпечаток и хеш снимка не входит.
+   */
+  composition?: DocumentComposition;
+  /** Версия правок «доп. услуга / материал» документа (`marksVersionOf`) — там же, где `composition`. */
+  marksVersion?: string;
 };
 
 export type VerifiedBodyResult = {
   body: VerifiedBody;
   upds: VerifiedUpdInfo[];
+  /**
+   * Строки УПД реестра, прочитанные из XML этой сборкой (по id документа реестра): XML неизменяем,
+   * поэтому ② под блокировкой берёт их же вместо индекса, который мог не записаться. Только полная
+   * сборка с `withComposition`.
+   */
+  exportLines?: ReadonlyMap<string, readonly ExpenseLineInput[]>;
   /**
    * Включена ли автокатегоризация (`sorting.auto_upd_enabled`): причина `categories_pending`
    * действует только при включённой. Нет значения — выключена.
@@ -389,14 +413,35 @@ async function lineOwners(
   return out;
 }
 
+/** Вход состава УПД, загруженный пачкой на все приёмки сборки (`withComposition`). */
+type CompositionCtx = {
+  /** Строки индекса реестра; нет записи — документ не индексирован. */
+  indexLines: ReadonlyMap<string, readonly ExpenseLineInput[]>;
+  marks: MarkSets;
+  /** Строки реестра, уже прочитанные из XML другой сборкой (② под блокировкой). */
+  knownExportLines?: ReadonlyMap<string, readonly ExpenseLineInput[]>;
+};
+
 /**
  * Тела версии 3 для приёмок. `readExport` есть — строки УПД реестра читаются
  * из хранилища (снимок); нет — не читаются (отпечаток, только база).
+ *
+ * `withComposition` — состав каждой УПД и версия её правок (`VerifiedUpdInfo`): нужен ТОЛЬКО
+ * карточке (`dispatcherState`) и ② (`verifyDelivery`); список приёмок и API 1С его не считают
+ * (состав не влияет на устаревание ②, решение ① ред. 3), поэтому по умолчанию — выключен. Вход
+ * грузится пачкой: индекс строк реестра и правки — по одному запросу на все приёмки. Источник строк
+ * реестра: полная сборка — только что прочитанный XML, лёгкая — индекс (нет индекса — `unknown`).
+ * `knownExportLines` — строки реестра, прочитанные раньше (проход ② вне транзакции): XML
+ * неизменяем, а индекс мог не записаться, поэтому проход под блокировкой не должен быть слабее.
  */
 export async function buildVerifiedBodies(
   db: Executor,
   deliveryIds: readonly string[],
-  opts: { readExport?: ReadExportLines } = {},
+  opts: {
+    readExport?: ReadExportLines;
+    withComposition?: boolean;
+    knownExportLines?: ReadonlyMap<string, readonly ExpenseLineInput[]>;
+  } = {},
 ): Promise<Map<string, VerifiedBodyResult>> {
   const out = new Map<string, VerifiedBodyResult>();
   if (!deliveryIds.length) return out;
@@ -444,6 +489,19 @@ export async function buildVerifiedBodies(
     { exportLines: opts.readExport !== undefined },
   );
 
+  let composition: CompositionCtx | undefined;
+  if (opts.withComposition) {
+    const known = opts.knownExportLines;
+    composition = {
+      indexLines: await loadIndexedLines(
+        db,
+        [...exportIds].filter((id) => !known?.has(id)),
+      ),
+      marks: await loadMarkSets(db, { exportIds: [...exportIds], sourceIds: srcList }),
+      knownExportLines: known,
+    };
+  }
+
   for (const [deliveryId, bundle] of bundles) {
     out.set(
       deliveryId,
@@ -453,6 +511,7 @@ export async function buildVerifiedBodies(
         owners,
         categories,
         readExport: opts.readExport,
+        composition,
       }),
     );
   }
@@ -467,6 +526,7 @@ async function buildOne(
     owners: Map<string, { id: string; displayId: number }>;
     categories: BodyCategories;
     readExport?: ReadExportLines;
+    composition?: CompositionCtx;
   },
 ): Promise<VerifiedBodyResult> {
   const { header } = bundle;
@@ -478,6 +538,7 @@ async function buildOne(
 
   const documents: VerifiedDocument[] = [];
   const upds: VerifiedUpdInfo[] = [];
+  const exportLines = new Map<string, readonly ExpenseLineInput[]>();
   for (const edo of bundle.edo) {
     const file = bundle.edoFiles?.get(edo.matchId);
     const legal = file?.legalUpload === true;
@@ -514,6 +575,10 @@ async function buildOne(
     let rows: UpdRow[] = [];
     // Реквизиты счёта-фактуры из шапки XML реестра (только полная сборка ②).
     let xmlInvoice: InvoiceMeta | undefined;
+    // Строки XML реестра, прочитанные этой сборкой, — вход состава (полный режим). Только при
+    // разобранном XML: исход чтения иной (сбой, предел) — состав из индекса или `unknown`,
+    // никогда не `empty` из пустого `items`.
+    let freshLines: readonly ExpenseLineInput[] | null = null;
     if (edo.exportDocumentId) {
       if (ctx.readExport && !linesIn) {
         const result = await ctx.readExport(edo);
@@ -523,13 +588,16 @@ async function buildOne(
           state = result.state === 'incomplete' ? 'incomplete' : 'ready';
           rows = rowsFromExport(result);
           xmlInvoice = result.header;
+          freshLines = result.items;
         }
       } else if (ctx.readExport && linesIn) {
         // Общая УПД: строки уходят с другой приёмкой, но счёт-фактура — свойство
         // документа, шапка нужна и здесь. Сбой чтения ② не блокирует: строк здесь
         // нет, реквизиты тогда — из реестра (функция), без КПП и даты исправления.
+        // Состав — тоже свойство документа: строки, если XML разобран, нужны для него.
         const result = await ctx.readExport(edo);
         xmlInvoice = result.header;
+        if (result.state === 'ready' || result.state === 'incomplete') freshLines = result.items;
       } else if (!linesIn) {
         state = 'not_read';
       }
@@ -607,6 +675,26 @@ async function buildOne(
       invoice,
       ...(categorization ? { categorization } : {}),
     });
+    let composition: DocumentComposition | undefined;
+    let marksVersion: string | undefined;
+    const compCtx = ctx.composition;
+    if (compCtx) {
+      if (edo.exportDocumentId) {
+        const lines = freshLines ?? compCtx.knownExportLines?.get(edo.exportDocumentId);
+        composition = exportComposition(edo.exportDocumentId, lines, compCtx.indexLines, compCtx.marks);
+        if (freshLines) exportLines.set(edo.exportDocumentId, freshLines);
+      } else if (edo.sourceDocumentId) {
+        // Сырые строки позиций (как `loadExpenseLines`), а не `rows`: у них номер строки подменён
+        // на порядковый, а ПрТовРаб — null; у общей УПД (`linesIn`) `rows` пуст, состав — нет.
+        composition = sourceComposition(
+          edo.sourceDocumentId,
+          ctx.statusById.get(edo.sourceDocumentId),
+          ctx.linesBySource.get(edo.sourceDocumentId),
+          compCtx.marks,
+        );
+      }
+      marksVersion = marksVersionOf(compCtx.marks.get(ownerKey)?.values() ?? []);
+    }
     upds.push({
       key,
       matchId: edo.matchId,
@@ -615,6 +703,7 @@ async function buildOne(
       state,
       number: edo.number,
       sectionDocumentId: section,
+      ...(composition ? { composition, marksVersion } : {}),
     });
   }
   documents.sort((a, b) => a.key.localeCompare(b.key));
@@ -636,7 +725,12 @@ async function buildOne(
     documents,
     totals: bodyTotals(documents),
   };
-  return { body, upds, autoUpdEnabled: ctx.categories.enabled };
+  return {
+    body,
+    upds,
+    autoUpdEnabled: ctx.categories.enabled,
+    ...(ctx.composition && ctx.readExport ? { exportLines } : {}),
+  };
 }
 
 /** Итоги приёмки: строки документов, кроме ссылок на чужие строки (linesIn). */

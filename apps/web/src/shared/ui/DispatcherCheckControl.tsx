@@ -1,9 +1,12 @@
+import { useEffect, useRef } from 'react';
 import { Button, Popconfirm, Space, Tag, Tooltip, Typography, message } from 'antd';
 import { ArrowRightOutlined, CheckSquareFilled, CheckSquareOutlined } from '@ant-design/icons';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { DispatcherState } from '@matcheck/contracts';
 import { api } from '../../services/api';
+import { useAuthStore } from '../../stores/auth';
 import { usePermissions } from '../hooks/usePermissions';
+import { isDispatcherRole } from '../utils/dispatcherRoles';
 import { formatDateRu } from '../utils/formatRu';
 import { DISPATCHER_COLOR, DISPATCHER_STALE_COLOR } from './operationStatusIcon';
 
@@ -38,15 +41,27 @@ export function DispatcherCheckControl({
   checkedAt,
   checkedByUserEmail,
   pendingDeletion,
+  onState,
+  onOnlyExpenses,
 }: {
   id: string;
   statusCode: string;
   checkedAt: string | null | undefined;
   checkedByUserEmail: string | null | undefined;
   pendingDeletion: boolean;
+  /**
+   * Пришло (новое) состояние ②. Карточка сверяет по нему версии правок «доп. услуга / материал»
+   * с закэшированными строками УПД: состояние перечитывается при фокусе, строки — нет.
+   */
+  onState?: (state: DispatcherState) => void;
+  /** ② отказала с причиной `only_expenses` (422): строки УПД в карточке нужно перечитать. */
+  onOnlyExpenses?: () => void;
 }) {
   const { can } = usePermissions();
-  const canManage = can('operations.deliveries', 'review');
+  // Ячейка «Проверка» и роль из allow-list маршрутов (admin/manager/monitor): выданное инспектору
+  // review показало бы ② и ответило бы 403.
+  const role = useAuthStore((s) => s.user?.role);
+  const canManage = isDispatcherRole(role) && can('operations.deliveries', 'review');
   const qc = useQueryClient();
 
   // Ключ под ['deliveries', …]: любое обновление приёмки (своё, SSE) перечитает
@@ -63,6 +78,15 @@ export function DispatcherCheckControl({
         ? CATEGORIES_POLL_MS
         : false,
   });
+
+  // Колбэки карточки — через ref: новая функция на каждый рендер не должна повторять вызов.
+  const onStateRef = useRef(onState);
+  onStateRef.current = onState;
+  const onOnlyExpensesRef = useRef(onOnlyExpenses);
+  onOnlyExpensesRef.current = onOnlyExpenses;
+  useEffect(() => {
+    if (state.data && Array.isArray(state.data.legalUpds)) onStateRef.current?.(state.data);
+  }, [state.data]);
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ['deliveries'] });
@@ -86,6 +110,9 @@ export function DispatcherCheckControl({
     },
     onError: (err: Error) => {
       message.error(err.message);
+      // 422 `only_expenses`: к приёмке привязаны только доп. услуги. Состояние ② перечитает
+      // `refresh`, строки УПД — карточка (там состав мог быть неизвестен до чтения файла).
+      if ((err as { code?: string }).code === 'only_expenses') onOnlyExpensesRef.current?.();
       refresh();
     },
   });
@@ -135,6 +162,9 @@ export function DispatcherCheckControl({
   const blockers = data?.blockers ?? [];
   const warnings = data?.warnings ?? [];
   const legalUpds = data?.legalUpds ?? [];
+  // ② уже стоит, а к приёмке привязаны только УПД доп. услуг (правку сделали после проверки или УПД
+  // «только услуги» привязали позже): новая ② недоступна — предупреждаем рядом с отметкой.
+  const onlyExpenses = blockers.find((b) => b.code === 'only_expenses');
   const canVerify = !!data && blockers.length === 0 && !busy;
   const stage2Button = (
     <Button
@@ -238,6 +268,15 @@ export function DispatcherCheckControl({
         </Typography.Text>
       ) : (
         <Typography.Text type="secondary">диспетчер не отметил</Typography.Text>
+      )}
+      {verified && onlyExpenses && (
+        <Tooltip title={onlyExpenses.message}>
+          <span>
+            <Typography.Text type="warning" style={{ fontSize: 12 }}>
+              после проверки к приёмке привязаны только доп. услуги
+            </Typography.Text>
+          </span>
+        </Tooltip>
       )}
       {stale && (
         <Tooltip title="После «Проверено» поменялось то, что уходит в 1С (признак, получатель, договор, УПД или её строки). Проверьте и отметьте ② снова — до этого изменения в 1С не уйдут.">

@@ -183,6 +183,22 @@ export function dispatcherBlockers(
       message: `Укажите получателя — подрядчика или МОЛ (${noRecipient.map(labelOf).join(', ')})`,
     });
   }
+  // Только доп. услуги: среди УПД, которые уходят в 1С, есть УПД целиком из доп. услуг
+  // (доставка, работы, услуги), а материалов нет ни в одной — в 1С ушла бы «доставка без материалов».
+  // `unknown` (строки не прочитаны, не индексированы, ручная УПД ещё распознаётся) и `empty` не
+  // блокируют: по ним решать нельзя. Состав считается только в карточке и на ②.
+  const toOnec = result.body.documents.filter((d) => !isOnecExcludedPurpose(d.purpose));
+  const compositionOfDoc = (d: (typeof toOnec)[number]) =>
+    result.upds.find((u) => u.key === d.key)?.composition ?? 'unknown';
+  if (toOnec.length > 0 && toOnec.every((d) => compositionOfDoc(d) === 'expenses_only')) {
+    out.push({
+      code: 'only_expenses',
+      message:
+        toOnec.length === result.body.documents.length
+          ? 'У приёмки только УПД с доп. услугами (доставка, работы, услуги) — привяжите УПД на материалы; если это материалы — отметьте строки «Это материал»'
+          : 'В 1С ушла бы только УПД доп. услуг — если она к материалам подрядчика, поставьте и ей признак «Материалы подрядчика»',
+    });
+  }
   // Категории строк ещё определяются: причина действует, пока функция включена (выключенная
   // категоризация документы не берёт — причина висела бы вечно). Только УПД, которые уходят в 1С.
   // Снимается сама, когда документ закрылся: ② перечитывается по SSE `delivery_updated`, а у ролей
@@ -207,12 +223,14 @@ export function dispatcherWarnings(
   scanBlocks: readonly ScanBlock[],
 ): Note<DispatcherWarningCode>[] {
   const out: Note<DispatcherWarningCode>[] = [];
+  // УПД доп. услуг («Доставка» отдельной УПД) блок скана материалов не закрывает: материалов в ней нет.
+  const covering = result.upds.filter((u) => u.composition !== 'expenses_only');
   const wholeNumbers = new Set(
-    result.upds.filter((u) => !u.sectionDocumentId && u.number).map((u) => u.number!.trim()),
+    covering.filter((u) => !u.sectionDocumentId && u.number).map((u) => u.number!.trim()),
   );
   for (const block of scanBlocks) {
     const covered =
-      result.upds.some((u) => u.sectionDocumentId === block.id) ||
+      covering.some((u) => u.sectionDocumentId === block.id) ||
       (block.number !== null && wholeNumbers.has(block.number.trim()));
     if (!covered) {
       out.push({
@@ -287,7 +305,10 @@ export async function loadScanBlocks(ex: Executor, deliveryId: string): Promise<
 export async function dispatcherState(db: Db, deliveryId: string): Promise<DispatcherState | null> {
   const header = (await loadDispatcherHeaders(db, [deliveryId])).get(deliveryId);
   if (!header) return null;
-  const result = (await buildVerifiedBodies(db, [deliveryId])).get(deliveryId);
+  // Состав УПД нужен причине `only_expenses` и предупреждению о блоках; в отпечаток он не входит.
+  const result = (await buildVerifiedBodies(db, [deliveryId], { withComposition: true })).get(
+    deliveryId,
+  );
   if (!result) return null;
   const fingerprint = verificationFingerprint(result.body);
   const blockers = dispatcherBlockers(header, result);
@@ -306,6 +327,8 @@ export async function dispatcherState(db: Db, deliveryId: string): Promise<Dispa
     warnings,
     legalUpds: result.upds.map((u) => ({
       key: u.key,
+      matchId: u.matchId,
+      marksVersion: u.marksVersion ?? '',
       label: u.label,
       operator: u.operator,
       state: u.state === 'processing' ? 'processing' : u.state === 'failed' ? 'failed' : 'ready',
@@ -365,9 +388,14 @@ export async function verifyDelivery(
 ): Promise<{ changed: boolean; siteId: string }> {
   const header = (await loadDispatcherHeaders(db, [input.deliveryId])).get(input.deliveryId);
   if (!header) throw new DispatcherVerifyError(404, 'not_found', 'Приёмка не найдена');
-  const full = (await buildVerifiedBodies(db, [input.deliveryId], { readExport: input.readExport })).get(
-    input.deliveryId,
-  );
+  // Полный проход: состав УПД реестра — по только что прочитанным строкам XML (индекс мог не
+  // записаться: сбой записи только в лог), поэтому «только доп. услуги» ловится и без индекса.
+  const full = (
+    await buildVerifiedBodies(db, [input.deliveryId], {
+      readExport: input.readExport,
+      withComposition: true,
+    })
+  ).get(input.deliveryId);
   if (!full) throw new DispatcherVerifyError(404, 'not_found', 'Приёмка не найдена');
   const storage = full.upds.find((u) => u.state === 'storage_failed');
   if (storage) {
@@ -395,7 +423,15 @@ export async function verifyDelivery(
       input.deliveryId,
     );
     if (!locked) throw new DispatcherVerifyError(404, 'not_found', 'Приёмка не найдена');
-    const live = (await buildVerifiedBodies(tx, [input.deliveryId])).get(input.deliveryId)!;
+    // Правки диспетчера читаются здесь, под блокировкой приёмок документа (их же берёт запись
+    // правки): либо правка уже видна и `only_expenses` откажет, либо ② встала раньше правки.
+    // Строки реестра — те, что прочитал полный проход (XML неизменяем).
+    const live = (
+      await buildVerifiedBodies(tx, [input.deliveryId], {
+        withComposition: true,
+        knownExportLines: full.exportLines,
+      })
+    ).get(input.deliveryId)!;
     const lockedBlocker = dispatcherBlockers(locked, live)[0];
     if (lockedBlocker) {
       throw new DispatcherVerifyError(

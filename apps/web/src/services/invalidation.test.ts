@@ -9,7 +9,11 @@
  */
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isEdoItemsUnfinished, setupInvalidation } from './invalidation';
+import {
+  isEdoItemsRefreshableOnUpdate,
+  isEdoItemsUnfinished,
+  setupInvalidation,
+} from './invalidation';
 
 class FakeEventSource {
   static last: FakeEventSource | null = null;
@@ -191,6 +195,39 @@ describe('строки УПД из ЭДО в открытой карточке (
     });
   });
 
+  describe('isEdoItemsRefreshableOnUpdate — «незавершённые» и строки с версией правок вида', () => {
+    it.each([
+      [
+        'версия правок есть у спокойного done — правку мог сделать другой',
+        { ...doc('done'), marksVersion: 'v1' },
+      ],
+      [
+        'версия правок есть у старого документа без категорий — менеджер без права «Проверка»',
+        { state: 'ready', categorization: null, items: [], marksVersion: 'v1' },
+      ],
+      ['незавершённые — как раньше, версии нет', doc('pending')],
+    ])('перечитываем: %s', (_name, data) => {
+      expect(isEdoItemsRefreshableOnUpdate(edoQuery(data))).toBe(true);
+    });
+
+    it.each([
+      ['версии нет — старый сервер', { state: 'ready', categorization: null, items: [] }],
+      ['пустая версия', { state: 'ready', categorization: null, items: [], marksVersion: '' }],
+      ['ответа ещё нет', undefined],
+      ['спокойный done без версии', doc('done', [{ categoryStatus: 'classified' }])],
+    ])('не трогаем: %s', (_name, data) => {
+      expect(isEdoItemsRefreshableOnUpdate(edoQuery(data))).toBe(false);
+    });
+
+    it('«незавершённость» отдельно от версии: isEdoItemsUnfinished версию правок не смотрит', () => {
+      expect(
+        isEdoItemsUnfinished(
+          edoQuery({ state: 'ready', categorization: null, items: [], marksVersion: 'v1' }),
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe('SSE delivery_updated', () => {
     let invalidateQueries: ReturnType<typeof vi.fn>;
     let teardown: () => void;
@@ -205,13 +242,13 @@ describe('строки УПД из ЭДО в открытой карточке (
         .map(([arg]) => arg as { queryKey: string[]; predicate?: unknown })
         .filter((arg) => arg.queryKey[0] === 'delivery-edo-items');
 
-    it('событие с приёмкой: сбрасывается только её ключ и только с предикатом «незавершённые»', () => {
+    it('событие с приёмкой: сбрасывается только её ключ и только с предикатом «незавершённые или с версией правок»', () => {
       FakeEventSource.last!.emit('delivery_updated', { type: 'delivery_updated', entityId: 'd1' });
       vi.advanceTimersByTime(500);
       const calls = edoCalls();
       expect(calls).toHaveLength(1);
       expect(calls[0]!.queryKey).toEqual(['delivery-edo-items', 'd1']);
-      expect(calls[0]!.predicate).toBe(isEdoItemsUnfinished);
+      expect(calls[0]!.predicate).toBe(isEdoItemsRefreshableOnUpdate);
     });
 
     it('пачка событий одной приёмки склеивается в одно перечитывание', () => {
@@ -231,7 +268,7 @@ describe('строки УПД из ЭДО в открытой карточке (
       vi.advanceTimersByTime(500);
       const calls = edoCalls();
       expect(calls.map((c) => c.queryKey)).toEqual([['delivery-edo-items']]);
-      expect(calls[0]!.predicate).toBe(isEdoItemsUnfinished);
+      expect(calls[0]!.predicate).toBe(isEdoItemsRefreshableOnUpdate);
     });
 
     it.each(['delivery_deleted', 'shipment_updated', 'source_document_updated'])(
@@ -284,6 +321,53 @@ describe('строки УПД из ЭДО в открытой карточке (
       expect(calls('d1/manual')).toBe(1);
       expect(calls('d2/pending')).toBe(0);
       observers.forEach((unsubscribe) => unsubscribe());
+      qc.clear();
+    });
+  });
+
+  describe('SSE delivery_updated: правка вида строк в другой приёмке той же УПД', () => {
+    it('настоящий QueryClient: открытые строки с версией правок перечитываются, остальное — как раньше', async () => {
+      const qc = new QueryClient();
+      const teardown = setupInvalidation(qc);
+      const observers: (() => void)[] = [];
+      const queryFns = new Map<string, ReturnType<typeof vi.fn>>();
+      const open = (deliveryId: string, matchId: string, data: unknown) => {
+        const key = ['delivery-edo-items', deliveryId, matchId];
+        qc.setQueryData(key, data);
+        const queryFn = vi.fn().mockResolvedValue(data);
+        queryFns.set(`${deliveryId}/${matchId}`, queryFn);
+        observers.push(
+          new QueryObserver(qc, { queryKey: key, queryFn, staleTime: Infinity }).subscribe(
+            () => undefined,
+          ),
+        );
+      };
+      // спокойный документ реестра с категориями и с версией правок: раньше не перечитывался
+      open('d1', 'calm-marked', {
+        ...doc('done', [{ categoryStatus: 'classified' }]),
+        marksVersion: 'v1',
+      });
+      // старый документ без категорий (менеджер без права «Проверка»), но с версией правок
+      open('d1', 'old-marked', {
+        state: 'ready',
+        categorization: null,
+        items: [],
+        marksVersion: 'v1',
+      });
+      // сервер версии не присылал — как раньше, не трогаем
+      open('d1', 'old-plain', { state: 'ready', categorization: null, items: [] });
+      open('d2', 'calm-marked', { ...doc('done'), marksVersion: 'v1' });
+
+      FakeEventSource.last!.emit('delivery_updated', { entityId: 'd1' });
+      await vi.advanceTimersByTimeAsync(500);
+
+      const calls = (id: string) => queryFns.get(id)!.mock.calls.length;
+      expect(calls('d1/calm-marked')).toBe(1);
+      expect(calls('d1/old-marked')).toBe(1);
+      expect(calls('d1/old-plain')).toBe(0);
+      expect(calls('d2/calm-marked')).toBe(0);
+      observers.forEach((unsubscribe) => unsubscribe());
+      teardown();
       qc.clear();
     });
   });
@@ -342,7 +426,7 @@ describe('строки УПД из ЭДО в открытой карточке (
       );
       expect(withFilter).toEqual({
         queryKey: ['delivery-edo-items', 'd1'],
-        predicate: isEdoItemsUnfinished,
+        predicate: isEdoItemsRefreshableOnUpdate,
       });
       expect(plain).toEqual({ queryKey: ['deliveries'] });
     });
