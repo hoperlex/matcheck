@@ -701,6 +701,12 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/transfers/:id', st('operations.transfers', 'view')],
   ['POST /api/v1/transfers', st('operations.transfers', 'create')],
   ['PATCH /api/v1/transfers/:id', st('operations.transfers', 'edit')],
+  // Предпросмотр «Что изменится»: ничего не пишет; права — как у создания и у подтверждения.
+  ['POST /api/v1/transfers/preview', st('operations.transfers', 'create')],
+  ['POST /api/v1/transfers/:id/preview', st('operations.deliveries', 'create')],
+  // Подтверждённая передача на одном объекте: исправить количество, отменить передачу.
+  ['POST /api/v1/transfers/:id/correct', st('operations.transfers', 'review')],
+  ['POST /api/v1/transfers/:id/revoke', st('operations.transfers', 'delete')],
   ['POST /api/v1/transfers/:id/approve', st('operations.transfers', 'review')],
   ['POST /api/v1/transfers/:id/reject', st('operations.transfers', 'review')],
   ['POST /api/v1/transfers/:id/cancel', st('operations.transfers', 'delete')],
@@ -969,6 +975,8 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['PUT /api/v1/warehouses/settings', always(WAREHOUSE_ADMIN_ONLY, { matrixOnly: NO })],
   ['GET /api/v1/warehouses', WAREHOUSE_VIEW],
   ['GET /api/v1/warehouses/items', WAREHOUSE_VIEW],
+  ['GET /api/v1/warehouses/sites', WAREHOUSE_VIEW],
+  ['GET /api/v1/warehouses/sites/:id', WAREHOUSE_VIEW],
   ['GET /api/v1/warehouses/holders/:holder', WAREHOUSE_VIEW],
   ['GET /api/v1/warehouses/holders/:holder/history', WAREHOUSE_VIEW],
   ['GET /api/v1/warehouses/trail', WAREHOUSE_VIEW],

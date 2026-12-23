@@ -25,6 +25,7 @@ export const MEMBER_ROUTES: ReadonlySet<string> = new Set<string>([
   'GET /api/v1/transfers',
   'GET /api/v1/transfers/:id',
   'POST /api/v1/transfers',
+  'POST /api/v1/transfers/preview',
   'PATCH /api/v1/transfers/:id',
   'POST /api/v1/transfers/:id/cancel',
   'POST /api/v1/transfers/:id/attachments',

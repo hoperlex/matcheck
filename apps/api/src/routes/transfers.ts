@@ -21,10 +21,15 @@ import {
   TransferShipSchema,
   TransferApproveSchema,
   TransferCancelSchema,
+  TransferCardPreviewSchema,
+  TransferCorrectSchema,
   TransferCreateSchema,
   TransferListQuerySchema,
   TransferListResponseSchema,
+  TransferPreviewResponseSchema,
+  TransferPreviewSchema,
   TransferRejectSchema,
+  TransferRevokeSchema,
   TransferSchema,
   TransferUpdateSchema,
 } from '@matcheck/contracts';
@@ -60,6 +65,8 @@ import {
 } from '../domain/transfers/attachments.js';
 import { itemsTemplate, parseItemsXlsx } from '../domain/transfers/items-import.js';
 import { assertMemberTransferBody } from '../domain/transfers/member.js';
+import { correctTransfer, revokeTransfer } from '../domain/transfers/corrections.js';
+import { previewTransfer, previewTransferCard } from '../domain/transfers/preview.js';
 
 type MultipartFile = { filename: string; toBuffer: () => Promise<Buffer> };
 type MultipartRequest = {
@@ -173,6 +180,22 @@ export function notifyTransferCascade(
   }
 }
 
+/**
+ * Отказ перемещения (TransferError) из маршрутов приёмок и отгрузок — ответ с кодом и
+ * текстом; остальные ошибки идут прежним путём. Действует только на маршруты этого
+ * плагина (Fastify наследует обработчик по контексту).
+ */
+export function handleTransferErrors(app: FastifyInstance): void {
+  app.setErrorHandler((err, _req, reply) => {
+    if (!(err instanceof TransferError)) throw err;
+    return reply.code(err.status).send({
+      error: err.code,
+      message: err.message,
+      ...(err.extra ? { details: err.extra } : {}),
+    });
+  });
+}
+
 export async function transferRoutes(app: FastifyInstance): Promise<void> {
   const r = app.withTypeProvider<ZodTypeProvider>();
 
@@ -274,6 +297,48 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
+  // «Что изменится»: проверка и остатки «было → станет», ничего не пишет.
+  r.post(
+    '/api/v1/transfers/preview',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')],
+      schema: {
+        body: TransferPreviewSchema,
+        response: { 200: TransferPreviewResponseSchema, ...errorResponses },
+      },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'create');
+      try {
+        await assertMemberTransferBody(app, req.body, req.user!);
+        return await previewTransfer(app.db, req.body, actorOf(req));
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
+  r.post(
+    '/api/v1/transfers/:id/preview',
+    {
+      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'inspector_kpp')],
+      schema: {
+        params: IdParams,
+        body: TransferCardPreviewSchema,
+        response: { 200: TransferPreviewResponseSchema, ...errorResponses },
+      },
+    },
+    async (req, reply) => {
+      // Для окон «Согласовать» и «Подтвердить»: право — как у подтверждения.
+      await assertPermission(req, 'operations.deliveries', 'create');
+      try {
+        return await previewTransferCard(app.db, req.params.id, req.body, actorOf(req));
+      } catch (err) {
+        return sendError(reply, err);
+      }
+    },
+  );
+
   r.patch(
     '/api/v1/transfers/:id',
     {
@@ -330,6 +395,13 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   );
   decision('/api/v1/transfers/:id/reject', TransferRejectSchema, 'review', (id, input, actor) =>
     rejectTransfer(app.db, id, input, actor),
+  );
+  // Подтверждённая передача на одном объекте (corrections.ts).
+  decision('/api/v1/transfers/:id/correct', TransferCorrectSchema, 'review', (id, input, actor) =>
+    correctTransfer(app.db, id, input, actor),
+  );
+  decision('/api/v1/transfers/:id/revoke', TransferRevokeSchema, 'delete', (id, input, actor) =>
+    revokeTransfer(app.db, id, input, actor),
   );
   // Отмена — и Пользователю: своя заявка, пока не согласована (service.ts).
   decision(

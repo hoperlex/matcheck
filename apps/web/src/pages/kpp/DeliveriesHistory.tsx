@@ -1843,6 +1843,7 @@ function bulkSkipMessage(skipped: BulkDeleteResponse['skipped']): string {
     forbidden: 'нет прав',
     has_references: 'есть привязки',
     system_readonly: 'системные записи',
+    transfer_locked: 'меняются в карточке перемещения',
     internal_error: 'другая ошибка',
   };
   return Array.from(counts.entries())

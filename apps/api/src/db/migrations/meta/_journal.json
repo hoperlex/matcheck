@@ -1233,6 +1233,13 @@
       "when": 1800400000000,
       "tag": "0176_warehouse_account_code",
       "breakpoints": true
+    },
+    {
+      "idx": 177,
+      "version": "7",
+      "when": 1800500000000,
+      "tag": "0177_transfer_sides",
+      "breakpoints": true
     }
   ]
 }

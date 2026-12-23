@@ -23,7 +23,7 @@ import {
   customType,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
-import type { EdoInventoryReport, RdCheck, UpdValidation } from '@matcheck/contracts';
+import type { EdoInventoryReport, MaterialType, RdCheck, UpdValidation } from '@matcheck/contracts';
 import type { QtyRepairTrace } from '../domain/edo/qty-repair.js';
 import type { Torg12QtyTrace } from '../domain/edo/torg12-qty.js';
 import type { QtyScaleTrace } from '../domain/edo/qty-scale.js';
@@ -2930,7 +2930,7 @@ export const shipments = pgTable(
           AND ${t.destSiteId} IS NULL)
         OR (${t.kind} = 'transfer'
           AND ${t.destSiteId} IS NOT NULL
-          AND ${t.destSiteId} <> ${t.siteId}
+          AND (${t.destSiteId} <> ${t.siteId} OR ${t.transferId} IS NOT NULL)
           AND ((${t.receiverCounterpartyId} IS NOT NULL) <> (${t.receiverMolId} IS NOT NULL)))
         OR (${t.kind} = 'writeoff'
           AND ${t.receiverCounterpartyId} IS NULL
@@ -3026,6 +3026,8 @@ export const shipmentItems = pgTable(
 // отменено). Факты — отгрузка и приёмка — живут в shipments/deliveries и ссылаются
 // на заявку (transfer_id). state — кэш функции фактов (domain/transfers/state.ts).
 
+export type TransferSideKindDb = 'central' | 'mol' | 'contractor';
+export type TransferCustodyDb = 'owner' | 'su10';
 export type TransferOwnerKindDb = 'mol' | 'contractor';
 export type TransferStateDb =
   | 'requested'
@@ -3064,6 +3066,22 @@ export const transfers = pgTable(
       () => customerCounterparties.id,
       { onDelete: 'restrict' },
     ),
+    // Стороны (0177): central — Центральный склад объекта, mol, contractor. NULL — запись
+    // прежнего вида, стороны выводятся из ownerKind (domain/transfers/movements.ts).
+    fromKind: varchar('from_kind', { length: 16 }).$type<TransferSideKindDb>(),
+    toKind: varchar('to_kind', { length: 16 }).$type<TransferSideKindDb>(),
+    fromContractorId: uuid('from_contractor_id').references(() => customerCounterparties.id, {
+      onDelete: 'restrict',
+    }),
+    toContractorId: uuid('to_contractor_id').references(() => customerCounterparties.id, {
+      onDelete: 'restrict',
+    }),
+    // «Через Центральный склад»: чей склад (объект отправителя или получателя) и его МОЛ.
+    viaCentral: boolean('via_central').notNull().default(false),
+    viaSiteId: uuid('via_site_id').references(() => sites.id, { onDelete: 'restrict' }),
+    viaMolId: uuid('via_mol_id').references(() => responsiblePersons.id, { onDelete: 'restrict' }),
+    // Материал подрядчика на складе: owner — остаётся за ним, su10 — передаётся СУ-10.
+    centralCustody: varchar('central_custody', { length: 8 }).$type<TransferCustodyDb>(),
     comment: text('comment'),
     createdByUserId: uuid('created_by_user_id').references(() => users.id, {
       onDelete: 'set null',
@@ -3101,11 +3119,55 @@ export const transfers = pgTable(
     index('transfers_contractor_idx')
       .on(t.contractorCustomerId)
       .where(sql`${t.contractorCustomerId} is not null`),
-    check('transfers_sites_differ_chk', sql`${t.fromSiteId} <> ${t.toSiteId}`),
+    index('transfers_from_contractor_idx')
+      .on(t.fromContractorId)
+      .where(sql`${t.fromContractorId} is not null`),
+    index('transfers_to_contractor_idx')
+      .on(t.toContractorId)
+      .where(sql`${t.toContractorId} is not null`),
+    index('transfers_via_mol_idx').on(t.viaMolId).where(sql`${t.viaMolId} is not null`),
+    check(
+      'transfers_sites_differ_chk',
+      sql`${t.fromSiteId} <> ${t.toSiteId}
+          OR (${t.fromKind} IS NOT NULL AND ${t.toKind} IS NOT NULL
+            AND NOT (${t.fromKind} = 'central' AND ${t.toKind} = 'central')
+            AND NOT (${t.fromKind} = 'mol' AND ${t.toKind} = 'mol' AND ${t.fromMolId} = ${t.toMolId})
+            AND NOT (${t.fromKind} = 'contractor' AND ${t.toKind} = 'contractor'
+              AND ${t.fromContractorId} = ${t.toContractorId}))`,
+    ),
+    check(
+      'transfers_sides_chk',
+      sql`(${t.fromKind} IS NULL AND ${t.toKind} IS NULL AND ${t.fromContractorId} IS NULL
+            AND ${t.toContractorId} IS NULL AND NOT ${t.viaCentral} AND ${t.centralCustody} IS NULL)
+          OR (${t.fromKind} IS NOT NULL AND ${t.toKind} IS NOT NULL
+            AND ${t.fromKind} IN ('central', 'mol', 'contractor')
+            AND ${t.toKind} IN ('central', 'mol', 'contractor')
+            AND (${t.fromKind} <> 'central' OR (${t.fromMolId} IS NULL AND ${t.fromContractorId} IS NULL))
+            AND (${t.fromKind} <> 'mol' OR (${t.fromMolId} IS NOT NULL AND ${t.fromContractorId} IS NULL))
+            AND (${t.fromKind} <> 'contractor' OR ${t.fromContractorId} IS NOT NULL)
+            AND (${t.toKind} <> 'central' OR ${t.toContractorId} IS NULL)
+            AND (${t.toKind} <> 'mol' OR (${t.toMolId} IS NOT NULL AND ${t.toContractorId} IS NULL))
+            AND (${t.toKind} <> 'contractor' OR ${t.toContractorId} IS NOT NULL))`,
+    ),
+    check(
+      'transfers_via_chk',
+      sql`(NOT ${t.viaCentral} AND ${t.viaSiteId} IS NULL AND ${t.viaMolId} IS NULL)
+          OR (${t.viaCentral} AND ${t.fromKind} <> 'central' AND ${t.toKind} <> 'central'
+            AND ${t.viaSiteId} IS NOT NULL AND ${t.viaSiteId} IN (${t.fromSiteId}, ${t.toSiteId}))`,
+    ),
+    check(
+      'transfers_custody_chk',
+      sql`${t.centralCustody} IS NULL
+          OR (${t.centralCustody} IN ('owner', 'su10') AND (${t.toKind} = 'central' OR ${t.viaCentral})
+            AND (${t.centralCustody} <> 'su10' OR ${t.approvedAt} IS NULL
+              OR (${t.toKind} = 'central' AND ${t.toMolId} IS NOT NULL)
+              OR (${t.viaCentral} AND ${t.viaMolId} IS NOT NULL)))`,
+    ),
     check('transfers_owner_kind_chk', sql`${t.ownerKind} IN ('mol', 'contractor')`),
     check(
       'transfers_owner_chk',
-      sql`(${t.ownerKind} = 'mol' AND ${t.fromMolId} IS NOT NULL AND ${t.toMolId} IS NOT NULL
+      sql`${t.fromKind} IS NOT NULL
+          OR (${t.ownerKind} = 'mol' AND ${t.fromMolId} IS NOT NULL AND ${t.toMolId} IS NOT NULL
             AND ${t.contractorCustomerId} IS NULL)
           OR (${t.ownerKind} = 'contractor' AND ${t.contractorCustomerId} IS NOT NULL)`,
     ),
@@ -3148,9 +3210,29 @@ export const transferItems = pgTable(
     sourceKey: text('source_key'),
     // Признак позиции (давальческий, реализация…) — переносится на сторону получателя.
     purpose: varchar('purpose', { length: 24 }),
+    // Отправитель «склад» (0177): чья это позиция — МОЛ или подрядчика; иначе NULL.
+    holderMolId: uuid('holder_mol_id').references(() => responsiblePersons.id, {
+      onDelete: 'restrict',
+    }),
+    holderContractorId: uuid('holder_contractor_id').references(() => customerCounterparties.id, {
+      onDelete: 'restrict',
+    }),
+    // Строка берётся из части «на хранении» (только позиция подрядчика).
+    fromStorage: boolean('from_storage').notNull().default(false),
+    // Типы материала у отправителя — пишет сервер, получатель наследует их.
+    typeCodes: text('type_codes').array().$type<MaterialType[]>(),
   },
   (t) => [
     uniqueIndex('transfer_items_line_unique').on(t.transferId, t.lineNo),
+    index('transfer_items_holder_mol_idx').on(t.holderMolId).where(sql`${t.holderMolId} is not null`),
+    index('transfer_items_holder_contractor_idx')
+      .on(t.holderContractorId)
+      .where(sql`${t.holderContractorId} is not null`),
+    check(
+      'transfer_items_holder_chk',
+      sql`NOT (${t.holderMolId} IS NOT NULL AND ${t.holderContractorId} IS NOT NULL)
+          AND (NOT ${t.fromStorage} OR ${t.holderContractorId} IS NOT NULL)`,
+    ),
     check('transfer_items_qty_chk', sql`${t.qty} > 0`),
     check('transfer_items_asset_qty_chk', sql`${t.itemKind} <> 'asset' OR ${t.qty} = 1`),
     check('transfer_items_name_chk', sql`btrim(${t.nameRaw}) <> ''`),

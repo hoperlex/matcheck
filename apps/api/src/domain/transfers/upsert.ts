@@ -28,6 +28,7 @@ import {
 import type { transferItems } from '../../db/schema.js';
 import { appendTransferEvent } from './events.js';
 import { markShipmentPendingBySystem } from './pending.js';
+import { assertTrip, isSameSite } from './sides.js';
 import {
   PURPOSE_TRANSFER,
   createAutoShipment,
@@ -74,11 +75,18 @@ export async function linkForCreate(
   transferId: string | null | undefined,
   siteId: string,
   actorUserId: string | null,
+  source: 'tablet' | 'portal',
 ): Promise<CreateLink | null> {
   if (!transferId) return null;
   const t = await lockTransferRow(tx, transferId);
   if (!t) return null;
   if ((kind === 'delivery' ? t.toSiteId : t.fromSiteId) !== siteId) return null;
+  // Переход на одном объекте рейсом не оформляют. Планшету такие заявки не приходят, но
+  // его факт не отклоняется никогда — операция сохраняется обычной, без связи.
+  if (isSameSite(t)) {
+    if (source === 'portal') assertTrip(t);
+    return null;
+  }
   const facts = await loadFacts(tx, transferId);
   const primary = kind === 'delivery' ? facts.delivery : facts.shipment;
   let duplicate = !!primary;
@@ -224,6 +232,19 @@ export async function shipmentForcedFields(tx: Tx, t: TransferRow) {
     receiverMolId: recipient.molId,
     receiverCounterpartyId: recipient.counterpartyId,
   };
+}
+
+/**
+ * Получатель приёмки по заявке — из заявки: планшет шлёт того, кто в УПД, или никого.
+ * Не определён (подрядчика нет среди операционных контрагентов) — остаётся присланный.
+ */
+export async function deliveryForcedRecipient(
+  tx: Tx,
+  t: TransferRow,
+): Promise<{ contractorId: string | null; recipientMolId: string | null } | null> {
+  const r = await recipientOf(tx, t);
+  if (!r.molId && !r.counterpartyId) return null;
+  return { contractorId: r.counterpartyId, recipientMolId: r.molId };
 }
 
 async function statusCodeOf(tx: Tx, kind: OperationKind, id: string) {

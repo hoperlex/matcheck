@@ -18,6 +18,7 @@ import type { TransferMakePrimary } from '@matcheck/contracts';
 import { deliveries, shipments, statuses } from '../../db/schema.js';
 import type { Db } from '../../db/client.js';
 import { hardDeleteShipmentInTx } from '../operations/shipment-hard-delete.js';
+import { guardDependents } from './dependents.js';
 import { appendTransferEvent } from './events.js';
 import { createAutoShipment, ensureAssets, loadItems, operationQty } from './facts.js';
 import { markShipmentPendingBySystem } from './pending.js';
@@ -33,6 +34,7 @@ import {
   type TransferRow,
   type Tx,
 } from './service.js';
+import { assertTrip, isSameSite } from './sides.js';
 import { followAutoShipment, lockTransferRow, type OperationKind } from './upsert.js';
 
 type EventSource = 'portal' | 'tablet';
@@ -55,7 +57,11 @@ export function mergeTouched(...parts: (CascadeTouched | null | undefined)[]): C
 
 class TransferLockRace extends Error {}
 
-async function transferIdOf(tx: Tx, kind: OperationKind, id: string): Promise<string | null | undefined> {
+async function transferIdOf(
+  tx: Tx,
+  kind: OperationKind,
+  id: string,
+): Promise<string | null | undefined> {
   const [r] =
     kind === 'delivery'
       ? await tx.select({ t: deliveries.transferId }).from(deliveries).where(eq(deliveries.id, id))
@@ -63,7 +69,11 @@ async function transferIdOf(tx: Tx, kind: OperationKind, id: string): Promise<st
   return r ? r.t : undefined;
 }
 
-async function lockOperation(tx: Tx, kind: OperationKind, id: string): Promise<string | null | undefined> {
+async function lockOperation(
+  tx: Tx,
+  kind: OperationKind,
+  id: string,
+): Promise<string | null | undefined> {
   const [r] =
     kind === 'delivery'
       ? await tx
@@ -84,12 +94,15 @@ async function lockOperation(tx: Tx, kind: OperationKind, id: string): Promise<s
  * операция. transfer_id операции меняется только с пустого на заявку (привязка) —
  * если это случилось между чтением и блокировкой, транзакция повторяется.
  * Операции нет — fn получает null вместо заявки и сам решает, что ответить.
+ *
+ * Изменение приёмки по заявке — под проверкой зависимых движений (dependents.ts).
  */
 export async function inOperationTx<T>(
   db: Db,
   kind: OperationKind,
   id: string,
   fn: (tx: Tx, transfer: TransferRow | null) => Promise<T>,
+  ctx: { source?: EventSource; actorUserId?: string | null } = {},
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -97,8 +110,15 @@ export async function inOperationTx<T>(
         const before = await transferIdOf(tx, kind, id);
         const t = before ? await lockTransferRow(tx, before) : null;
         const locked = await lockOperation(tx, kind, id);
-        if (locked !== undefined && (locked ?? null) !== (before ?? null)) throw new TransferLockRace();
-        return fn(tx, t);
+        if (locked !== undefined && (locked ?? null) !== (before ?? null))
+          throw new TransferLockRace();
+        if (!t || kind !== 'delivery') return fn(tx, t);
+        return guardDependents(
+          tx,
+          t,
+          { source: ctx.source ?? 'portal', deliveryId: id, actorUserId: ctx.actorUserId ?? null },
+          () => fn(tx, t),
+        );
       });
     } catch (err) {
       if (err instanceof TransferLockRace && attempt < 2) continue;
@@ -156,7 +176,11 @@ async function recompute(tx: Tx, t: TransferRow): Promise<void> {
   const [fresh] = await tx.execute<{ state: TransferRow['state'] }>(
     sql`SELECT state FROM transfers WHERE id = ${t.id}`,
   );
-  await storeState(tx, { ...t, state: fresh?.state ?? t.state }, stateOf(t, await loadFacts(tx, t.id)));
+  await storeState(
+    tx,
+    { ...t, state: fresh?.state ?? t.state },
+    stateOf(t, await loadFacts(tx, t.id)),
+  );
 }
 
 // ─── Автоотгрузка по подтверждённой приёмке ────────────────────────────────
@@ -173,7 +197,8 @@ export async function ensureAutoShipment(
 ): Promise<TouchedOperation | null> {
   const facts = await loadFacts(tx, t.id);
   if (facts.shipment) return null;
-  if (facts.delivery?.id !== deliveryId || facts.delivery.statusCode !== 'confirmed_mol') return null;
+  if (facts.delivery?.id !== deliveryId || facts.delivery.statusCode !== 'confirmed_mol')
+    return null;
   const received = await operationQty(tx, 'delivery', deliveryId);
 
   const [prev] = await tx
@@ -247,6 +272,24 @@ export async function ensureAutoShipment(
 export async function afterOperationMarked(
   tx: Tx,
   t: TransferRow,
+  ...rest: MarkArgs
+): Promise<CascadeTouched> {
+  assertTrip(t);
+  return markCascade(tx, t, ...rest);
+}
+
+type MarkArgs = [
+  kind: OperationKind,
+  id: string,
+  markedAt: Date,
+  actorUserId: string | null,
+  source?: EventSource,
+];
+
+/** Событие, автоотгрузка и статус после пометки; «Отменить передачу» зовёт напрямую. */
+export async function markCascade(
+  tx: Tx,
+  t: TransferRow,
   kind: OperationKind,
   id: string,
   markedAt: Date,
@@ -308,6 +351,14 @@ export async function beforeOperationUnmarked(
   actorUserId: string | null,
 ): Promise<{ patch: { transferDuplicate?: true }; touched: CascadeTouched }> {
   const touched = emptyTouched();
+  if (isSameSite(t) && t.cancelledAt) {
+    throw new TransferError(
+      409,
+      'transfer_cancelled',
+      'Передача отменена — чтобы передать материал, создайте новое перемещение',
+    );
+  }
+  assertTrip(t);
   const op = await opRow(tx, kind, id);
   if (!op || op.duplicate) return { patch: {}, touched };
   const facts = await loadFacts(tx, t.id);
@@ -382,6 +433,8 @@ export async function beforeOperationHardDeleted(
   const touched = emptyTouched();
   const op = await opRow(tx, kind, id);
   if (!op) return touched;
+  // Окончательно удалить можно только операции отменённой передачи (уже помеченные).
+  if (isSameSite(t) && !op.pendingAt) assertTrip(t);
   await appendTransferEvent(tx, {
     transferId: t.id,
     eventKey: `reverted:${kind}:${id}:deleted`,
@@ -450,129 +503,166 @@ export async function makePrimary(
 ): Promise<CommandResult> {
   return db.transaction(async (tx) => {
     const t = await lockTransfer(tx, id, actor);
-    const side = input.side;
-    if (actor.role === 'inspector_kpp' && actor.siteId !== (side === 'shipment' ? t.fromSiteId : t.toSiteId)) {
-      throw new TransferError(403, 'foreign_site', 'Основную операцию выбирают на своём объекте');
-    }
-    if (side === 'delivery') {
-      await tx.select({ id: deliveries.id }).from(deliveries).where(eq(deliveries.id, input.operationId)).for('update');
-    } else {
-      await tx.select({ id: shipments.id }).from(shipments).where(eq(shipments.id, input.operationId)).for('update');
-    }
-    const op = await opRow(tx, side, input.operationId);
-    const opTransfer = op ? await transferIdOf(tx, side, op.id) : undefined;
-    if (!op || opTransfer !== id) {
-      throw new TransferError(404, 'operation_not_found', 'Операция не относится к этой заявке');
-    }
-    if (!op.duplicate) {
-      if (op.pendingAt) {
-        throw new TransferError(409, 'pending_deletion', 'Операция помечена на удаление — сначала снимите пометку');
-      }
-      return { id, changed: false };
-    }
-    if (op.pendingAt) {
-      throw new TransferError(409, 'pending_deletion', 'Операция помечена на удаление — сначала снимите пометку');
-    }
-    if (side === 'shipment' && op.autoFrom) {
-      throw new TransferError(409, 'auto_shipment', 'Автоотгрузку нельзя сделать основной');
-    }
+    const change = () => swapPrimary(tx, t, input, actor);
+    if (input.side !== 'delivery') return change();
+    return guardDependents(
+      tx,
+      t,
+      { source: 'portal', deliveryId: input.operationId, actorUserId: actor.id },
+      change,
+    );
+  });
+}
 
-    const now = new Date();
-    const touched: TouchedOperation[] = [];
-    const facts = await loadFacts(tx, id);
-    const current = side === 'delivery' ? facts.delivery : facts.shipment;
-    if (current) {
-      if (side === 'shipment' && facts.shipment?.auto) {
-        const marked = await markShipmentPendingBySystem(
-          tx,
-          id,
-          current.id,
-          now,
-          actor.id,
-          `Заменена отгрузкой №${op.displayId}`,
-          { auto: true, cause: 'replaced_by_primary', byShipmentId: op.id },
-        );
-        if (marked) touched.push({ kind: 'shipment', id: marked.id, siteId: marked.siteId });
-      } else if (side === 'delivery') {
-        await tx
-          .update(deliveries)
-          .set({ transferDuplicate: true, version: sql`${deliveries.version} + 1`, updatedAt: now })
-          .where(eq(deliveries.id, current.id));
-        touched.push({ kind: 'delivery', id: current.id, siteId: t.toSiteId });
-      } else {
-        await tx
-          .update(shipments)
-          .set({ transferDuplicate: true, version: sql`${shipments.version} + 1`, updatedAt: now })
-          .where(eq(shipments.id, current.id));
-        touched.push({ kind: 'shipment', id: current.id, siteId: t.fromSiteId });
-      }
+async function swapPrimary(
+  tx: Tx,
+  t: TransferRow,
+  input: TransferMakePrimary,
+  actor: TransferActor,
+): Promise<CommandResult> {
+  const id = t.id;
+  const side = input.side;
+  assertTrip(t);
+  if (
+    actor.role === 'inspector_kpp' &&
+    actor.siteId !== (side === 'shipment' ? t.fromSiteId : t.toSiteId)
+  ) {
+    throw new TransferError(403, 'foreign_site', 'Основную операцию выбирают на своём объекте');
+  }
+  if (side === 'delivery') {
+    await tx
+      .select({ id: deliveries.id })
+      .from(deliveries)
+      .where(eq(deliveries.id, input.operationId))
+      .for('update');
+  } else {
+    await tx
+      .select({ id: shipments.id })
+      .from(shipments)
+      .where(eq(shipments.id, input.operationId))
+      .for('update');
+  }
+  const op = await opRow(tx, side, input.operationId);
+  const opTransfer = op ? await transferIdOf(tx, side, op.id) : undefined;
+  if (!op || opTransfer !== id) {
+    throw new TransferError(404, 'operation_not_found', 'Операция не относится к этой заявке');
+  }
+  if (!op.duplicate) {
+    if (op.pendingAt) {
+      throw new TransferError(
+        409,
+        'pending_deletion',
+        'Операция помечена на удаление — сначала снимите пометку',
+      );
     }
-    if (side === 'delivery') {
+    return { id, changed: false };
+  }
+  if (op.pendingAt) {
+    throw new TransferError(
+      409,
+      'pending_deletion',
+      'Операция помечена на удаление — сначала снимите пометку',
+    );
+  }
+  if (side === 'shipment' && op.autoFrom) {
+    throw new TransferError(409, 'auto_shipment', 'Автоотгрузку нельзя сделать основной');
+  }
+
+  const now = new Date();
+  const touched: TouchedOperation[] = [];
+  const facts = await loadFacts(tx, id);
+  const current = side === 'delivery' ? facts.delivery : facts.shipment;
+  if (current) {
+    if (side === 'shipment' && facts.shipment?.auto) {
+      const marked = await markShipmentPendingBySystem(
+        tx,
+        id,
+        current.id,
+        now,
+        actor.id,
+        `Заменена отгрузкой №${op.displayId}`,
+        { auto: true, cause: 'replaced_by_primary', byShipmentId: op.id },
+      );
+      if (marked) touched.push({ kind: 'shipment', id: marked.id, siteId: marked.siteId });
+    } else if (side === 'delivery') {
       await tx
         .update(deliveries)
-        .set({ transferDuplicate: false, version: sql`${deliveries.version} + 1`, updatedAt: now })
-        .where(eq(deliveries.id, op.id));
+        .set({ transferDuplicate: true, version: sql`${deliveries.version} + 1`, updatedAt: now })
+        .where(eq(deliveries.id, current.id));
+      touched.push({ kind: 'delivery', id: current.id, siteId: t.toSiteId });
     } else {
       await tx
         .update(shipments)
-        .set({ transferDuplicate: false, version: sql`${shipments.version} + 1`, updatedAt: now })
-        .where(eq(shipments.id, op.id));
+        .set({ transferDuplicate: true, version: sql`${shipments.version} + 1`, updatedAt: now })
+        .where(eq(shipments.id, current.id));
+      touched.push({ kind: 'shipment', id: current.id, siteId: t.fromSiteId });
     }
-    touched.push({ kind: side, id: op.id, siteId: op.siteId });
+  }
+  if (side === 'delivery') {
+    await tx
+      .update(deliveries)
+      .set({ transferDuplicate: false, version: sql`${deliveries.version} + 1`, updatedAt: now })
+      .where(eq(deliveries.id, op.id));
+  } else {
+    await tx
+      .update(shipments)
+      .set({ transferDuplicate: false, version: sql`${shipments.version} + 1`, updatedAt: now })
+      .where(eq(shipments.id, op.id));
+  }
+  touched.push({ kind: side, id: op.id, siteId: op.siteId });
 
-    if (side === 'delivery') {
-      const [auto] = await tx
-        .select({ id: shipments.id, siteId: shipments.siteId })
-        .from(shipments)
-        .where(
-          and(
-            eq(shipments.transferId, id),
-            isNotNull(shipments.autoFromDeliveryId),
-            ne(shipments.autoFromDeliveryId, op.id),
-            isNull(shipments.pendingDeletionAt),
-            eq(shipments.transferDuplicate, false),
-          ),
-        )
-        .for('update');
-      if (auto && op.statusCode === 'confirmed_mol') {
-        await tx
-          .update(shipments)
-          .set({ autoFromDeliveryId: op.id, version: sql`${shipments.version} + 1`, updatedAt: now })
-          .where(eq(shipments.id, auto.id));
-        await followAutoShipment(tx, auto.id, op.id, await operationQty(tx, 'delivery', op.id));
-        touched.push({ kind: 'shipment', id: auto.id, siteId: auto.siteId });
-      } else if (auto) {
-        const marked = await markShipmentPendingBySystem(
-          tx,
-          id,
-          auto.id,
-          now,
-          actor.id,
-          `Основной стала неподтверждённая приёмка №${op.displayId}`,
-          { auto: true, cause: 'primary_not_confirmed', byDeliveryId: op.id },
-        );
-        if (marked) touched.push({ kind: 'shipment', id: marked.id, siteId: marked.siteId });
-      } else if (op.statusCode === 'confirmed_mol') {
-        const created = await ensureAutoShipment(tx, t, op.id, actor.id);
-        if (created) touched.push(created);
-      }
+  if (side === 'delivery') {
+    const [auto] = await tx
+      .select({ id: shipments.id, siteId: shipments.siteId })
+      .from(shipments)
+      .where(
+        and(
+          eq(shipments.transferId, id),
+          isNotNull(shipments.autoFromDeliveryId),
+          ne(shipments.autoFromDeliveryId, op.id),
+          isNull(shipments.pendingDeletionAt),
+          eq(shipments.transferDuplicate, false),
+        ),
+      )
+      .for('update');
+    if (auto && op.statusCode === 'confirmed_mol') {
+      await tx
+        .update(shipments)
+        .set({ autoFromDeliveryId: op.id, version: sql`${shipments.version} + 1`, updatedAt: now })
+        .where(eq(shipments.id, auto.id));
+      await followAutoShipment(tx, auto.id, op.id, await operationQty(tx, 'delivery', op.id));
+      touched.push({ kind: 'shipment', id: auto.id, siteId: auto.siteId });
+    } else if (auto) {
+      const marked = await markShipmentPendingBySystem(
+        tx,
+        id,
+        auto.id,
+        now,
+        actor.id,
+        `Основной стала неподтверждённая приёмка №${op.displayId}`,
+        { auto: true, cause: 'primary_not_confirmed', byDeliveryId: op.id },
+      );
+      if (marked) touched.push({ kind: 'shipment', id: marked.id, siteId: marked.siteId });
+    } else if (op.statusCode === 'confirmed_mol') {
+      const created = await ensureAutoShipment(tx, t, op.id, actor.id);
+      if (created) touched.push(created);
     }
+  }
 
-    await appendTransferEvent(tx, {
-      transferId: id,
-      eventKey: `primary:${side}:${op.id}:${current?.id ?? 'none'}`,
-      event: 'primary_changed',
-      source: 'portal',
-      actorUserId: actor.id,
-      ...(side === 'delivery' ? { deliveryId: op.id } : { shipmentId: op.id }),
-      details: {
-        side,
-        displayId: op.displayId,
-        previousId: current?.id ?? null,
-        previousDisplayId: current?.displayId ?? null,
-      },
-    });
-    await recompute(tx, t);
-    return { id, changed: true, touched };
+  await appendTransferEvent(tx, {
+    transferId: id,
+    eventKey: `primary:${side}:${op.id}:${current?.id ?? 'none'}`,
+    event: 'primary_changed',
+    source: 'portal',
+    actorUserId: actor.id,
+    ...(side === 'delivery' ? { deliveryId: op.id } : { shipmentId: op.id }),
+    details: {
+      side,
+      displayId: op.displayId,
+      previousId: current?.id ?? null,
+      previousDisplayId: current?.displayId ?? null,
+    },
   });
+  await recompute(tx, t);
+  return { id, changed: true, touched };
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { decimalString } from './decimal-string.js';
 import { DeliveryPurposeSchema, ItemKindSchema } from './deliveries.js';
+import { MaterialTypeSchema, WarehouseTypeFilterSchema } from './material-types.js';
 
 // Перемещения между объектами (0172): заявка → согласование → отгрузка → приёмка.
 // Заявка — отдельный документ; отгрузка и приёмка — обычные операции со ссылкой на
@@ -36,6 +37,42 @@ export const TRANSFER_ACTIVE_STATES: readonly TransferState[] = [
 /** mol — материалы на МОЛ компании; contractor — материалы подрядчика. */
 export const TransferOwnerKindSchema = z.enum(['mol', 'contractor']);
 export type TransferOwnerKind = z.infer<typeof TransferOwnerKindSchema>;
+
+/**
+ * Сторона перемещения (0177): central — Центральный склад объекта (материалы его МОЛ и
+ * подрядчиков), mol — МОЛ, contractor — подрядчик из справочника заказчика. Стороны — в
+ * любом сочетании, в том числе на одном объекте (переход по документам, без вывоза).
+ */
+export const TransferSideKindSchema = z.enum(['central', 'mol', 'contractor']);
+export type TransferSideKind = z.infer<typeof TransferSideKindSchema>;
+
+/**
+ * Материал подрядчика, сданный на Центральный склад: owner — остаётся за подрядчиком
+ * (хранение), su10 — передаётся СУ-10 (числится на МОЛ склада).
+ */
+export const TransferCustodySchema = z.enum(['owner', 'su10']);
+export type TransferCustody = z.infer<typeof TransferCustodySchema>;
+
+export const TransferSideInputSchema = z.object({
+  kind: TransferSideKindSchema,
+  siteId: z.string().uuid(),
+  /** kind='mol' — обязателен; «Куда: склад» — принимающий МОЛ. */
+  molId: z.string().uuid().nullable().optional(),
+  /** kind='contractor' — обязателен (customer_counterparties). */
+  contractorId: z.string().uuid().nullable().optional(),
+});
+export type TransferSideInput = z.infer<typeof TransferSideInputSchema>;
+
+/** Чья позиция, когда отправитель — Центральный склад: МОЛ или подрядчик, ровно один. */
+export const TransferLineHolderSchema = z
+  .object({
+    molId: z.string().uuid().nullable().optional(),
+    contractorId: z.string().uuid().nullable().optional(),
+  })
+  .refine((h) => !!h.molId !== !!h.contractorId, {
+    message: 'Укажите, чья позиция: МОЛ или подрядчик',
+  });
+export type TransferLineHolder = z.infer<typeof TransferLineHolderSchema>;
 
 export const TransferEventSourceSchema = z.enum(['portal', 'tablet', 'system']);
 export type TransferEventSource = z.infer<typeof TransferEventSourceSchema>;
@@ -80,13 +117,30 @@ export const TransferItemInputSchema = z.object({
   sourceKey: z.string().trim().min(1).max(2000).nullable().optional(),
   /** Признак позиции (давальческий, реализация…), переносится получателю. */
   purpose: DeliveryPurposeSchema.nullable().optional(),
+  /** Отправитель — Центральный склад: чья это позиция (обязательно). */
+  holder: TransferLineHolderSchema.nullable().optional(),
+  /** Со склада, позиция подрядчика: взять из части «на хранении». */
+  fromStorage: z.boolean().optional(),
 });
 export type TransferItemInput = z.infer<typeof TransferItemInputSchema>;
 
+/**
+ * Стороны — from/to (0177). Прежние поля (ownerKind, fromSiteId, toSiteId, МОЛ,
+ * contractorCustomerId) принимаются от портала прежней сборки и переводятся в стороны;
+ * если переданы from/to, прежние не читаются.
+ */
 const TransferBodyShape = {
+  from: TransferSideInputSchema.optional(),
+  to: TransferSideInputSchema.optional(),
+  /** Передача через Центральный склад (стороны — не склад). */
+  viaCentral: z.boolean().optional(),
+  /** Склад какого объекта: отправителя или получателя. */
+  viaSiteId: z.string().uuid().nullable().optional(),
+  viaMolId: z.string().uuid().nullable().optional(),
+  centralCustody: TransferCustodySchema.nullable().optional(),
   ownerKind: TransferOwnerKindSchema.default('mol'),
-  fromSiteId: z.string().uuid(),
-  toSiteId: z.string().uuid(),
+  fromSiteId: z.string().uuid().optional(),
+  toSiteId: z.string().uuid().optional(),
   fromMolId: z.string().uuid().nullable().optional(),
   toMolId: z.string().uuid().nullable().optional(),
   contractorCustomerId: z.string().uuid().nullable().optional(),
@@ -94,24 +148,48 @@ const TransferBodyShape = {
   items: z.array(TransferItemInputSchema).min(1).max(500),
 };
 
+type SidesInput = { from?: unknown; to?: unknown; fromSiteId?: string; toSiteId?: string };
+
+/** «Откуда» и «Куда» обязательны — новым или прежним видом. */
+const sidesPresent = (v: SidesInput, ctx: z.RefinementCtx) => {
+  for (const [side, legacy, label] of [
+    ['from', 'fromSiteId', 'Откуда'],
+    ['to', 'toSiteId', 'Куда'],
+  ] as const) {
+    const present = v.from || v.to ? v[side] : v[legacy];
+    if (!present) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [side], message: `Укажите «${label}»` });
+    }
+  }
+};
+
 /**
  * Создание заявки. id обязателен и создаётся клиентом при открытии формы: повтор
  * того же запроса (двойное нажатие, обрыв связи) возвращает уже созданную заявку,
  * а не вторую.
  */
-export const TransferCreateSchema = z.object({ id: z.string().uuid(), ...TransferBodyShape });
+export const TransferCreateSchema = z
+  .object({ id: z.string().uuid(), ...TransferBodyShape })
+  .superRefine(sidesPresent);
 export type TransferCreate = z.infer<typeof TransferCreateSchema>;
 
 /** Правка заявки — только пока нет фактов; после согласования снимает его. */
-export const TransferUpdateSchema = z.object({
-  ...TransferBodyShape,
-  baseVersion: z.number().int().positive(),
-});
+export const TransferUpdateSchema = z
+  .object({
+    ...TransferBodyShape,
+    baseVersion: z.number().int().positive(),
+  })
+  .superRefine(sidesPresent);
 export type TransferUpdate = z.infer<typeof TransferUpdateSchema>;
 
 export const TransferApproveSchema = z.object({
   /** Согласующий может уточнить МОЛ-получателя (видно в истории). */
   toMolId: z.string().uuid().nullable().optional(),
+  /** «Через склад»: МОЛ склада, если автор оставил его согласующему. */
+  viaMolId: z.string().uuid().nullable().optional(),
+  centralCustody: TransferCustodySchema.nullable().optional(),
+  /** Версия открытой карточки: на одном объекте обязательна. */
+  version: z.number().int().positive().optional(),
 });
 export type TransferApprove = z.infer<typeof TransferApproveSchema>;
 
@@ -127,6 +205,44 @@ export type TransferCancel = z.infer<typeof TransferCancelSchema>;
 
 const RefSchema = z.object({ id: z.string().uuid(), name: z.string() });
 const SiteRefSchema = z.object({ id: z.string().uuid(), code: z.string(), name: z.string() });
+
+/** Держатель: МОЛ или подрядчик. */
+const HolderRefSchema = z.object({
+  kind: z.enum(['mol', 'contractor']),
+  id: z.string().uuid(),
+  name: z.string(),
+});
+export type TransferHolder = z.infer<typeof HolderRefSchema>;
+
+/** Сторона в карточке и списке. */
+export const TransferSideSchema = z.object({
+  kind: TransferSideKindSchema,
+  site: SiteRefSchema,
+  /** МОЛ стороны; у склада-получателя — принимающий МОЛ (null — ещё не указан). */
+  mol: RefSchema.nullable(),
+  contractor: RefSchema.extend({ inn: z.string().nullable() }).nullable(),
+});
+export type TransferSide = z.infer<typeof TransferSideSchema>;
+
+/**
+ * Движение материала: из него складываются остатки в «Складах», бланки и обмен с 1С.
+ * move — меняется держатель или объект; storage — держатель тот же, меняется часть
+ * («свободно» ↔ «на хранении»). holder null — МОЛ склада ещё не выбран.
+ */
+const MovementEndSchema = z.object({
+  holder: HolderRefSchema.nullable(),
+  siteId: z.string().uuid(),
+  storage: z.boolean(),
+});
+export const TransferMovementSchema = z.object({
+  seq: z.number().int(),
+  kind: z.enum(['move', 'storage']),
+  transferItemId: z.string().uuid(),
+  lineNo: z.number().int(),
+  from: MovementEndSchema,
+  to: MovementEndSchema,
+});
+export type TransferMovement = z.infer<typeof TransferMovementSchema>;
 
 export const TransferItemSchema = z.object({
   id: z.string().uuid(),
@@ -148,6 +264,12 @@ export const TransferItemSchema = z.object({
   /** Строка выбрана со склада отправителя (ключ позиции); null — введена вручную. */
   sourceKey: z.string().nullable(),
   purpose: DeliveryPurposeSchema.nullable(),
+  /** Отправитель — склад: чья позиция; иначе null. */
+  holder: HolderRefSchema.nullable(),
+  /** Берётся из части «на хранении». */
+  fromStorage: z.boolean(),
+  /** Типы материала у отправителя; пусто — неизвестен. */
+  types: z.array(MaterialTypeSchema),
 });
 export type TransferItem = z.infer<typeof TransferItemSchema>;
 
@@ -176,6 +298,8 @@ export const TransferFlagsSchema = z.object({
   autoShipment: z.boolean(),
   /** Есть повторное оформление с планшета (для сверки). */
   hasDuplicate: z.boolean(),
+  /** Принятое на планшете уменьшили, а материал уже передан дальше — нужно исправить. */
+  stockWarning: z.boolean(),
 });
 export type TransferFlags = z.infer<typeof TransferFlagsSchema>;
 
@@ -190,12 +314,24 @@ export const TransferAllowedActionsSchema = z.object({
   approve: z.boolean(),
   reject: z.boolean(),
   cancel: z.boolean(),
+  /** «Исправить количество» и «Отменить передачу» — подтверждённая на одном объекте. */
+  correct: z.boolean(),
+  revoke: z.boolean(),
 });
 export type TransferAllowedActions = z.infer<typeof TransferAllowedActionsSchema>;
 
 const TransferHeaderShape = {
   id: z.string().uuid(),
   displayId: z.number().int(),
+  /** Стороны (0177); прежние поля ниже остаются для старых клиентов. */
+  from: TransferSideSchema,
+  to: TransferSideSchema,
+  /** Один объект: переход по документам, без вывоза и КПП. */
+  sameSite: z.boolean(),
+  viaCentral: z.boolean(),
+  viaSite: SiteRefSchema.nullable(),
+  viaMol: RefSchema.nullable(),
+  centralCustody: TransferCustodySchema.nullable(),
   ownerKind: TransferOwnerKindSchema,
   state: TransferStateSchema,
   flags: TransferFlagsSchema,
@@ -261,6 +397,8 @@ export const TransferSchema = z.object({
     }),
   ),
   items: z.array(TransferItemSchema),
+  /** Движения по строкам — по заявленному; порядок seq. */
+  movements: z.array(TransferMovementSchema),
   attachments: z.array(TransferAttachmentSchema),
   events: z.array(TransferEventSchema),
   allowedActions: TransferAllowedActionsSchema,
@@ -277,6 +415,11 @@ export const TransferListItemSchema = z.object({
 });
 export type TransferListItem = z.infer<typeof TransferListItemSchema>;
 
+/** z.coerce.boolean считает 'false' истиной — в запросе только true/false/1/0. */
+const queryBool = z
+  .enum(['true', 'false', '1', '0'])
+  .transform((v) => v === 'true' || v === '1');
+
 export const TransferListQuerySchema = z.object({
   /** Объект: заявки, где он отправитель или получатель (с direction — одна сторона). */
   siteId: z.string().uuid().optional(),
@@ -284,7 +427,20 @@ export const TransferListQuerySchema = z.object({
   /** active — «В работе», closed — «Завершённые», all — все. */
   bucket: z.enum(['active', 'closed', 'all']).default('active'),
   state: TransferStateSchema.optional(),
-  /** Номер (П-12 или 12), название объекта, ФИО МОЛ. */
+  /** Кто: `mol:<id>` или `contractor:<id>` — сторона или держатель строки склада. */
+  holder: z
+    .string()
+    .regex(/^(mol|contractor):[0-9a-f-]{36}$/i, 'Неверный держатель')
+    .optional(),
+  /** true — одна из сторон «Центральный склад» (с siteId — этого объекта). */
+  central: queryBool.optional(),
+  /** Только «через Центральный склад». */
+  viaCentral: queryBool.optional(),
+  /** Наименование позиции (вместе с type и holder — по одной строке). */
+  item: z.string().trim().min(1).max(200).optional(),
+  /** Тип материала: asset/material — по виду строки, коды типов, none — не указан. */
+  type: WarehouseTypeFilterSchema.optional(),
+  /** Номер (П-12 или 12), название объекта, ФИО МОЛ, подрядчик. */
   q: z.string().trim().min(1).max(200).optional(),
   limit: z.coerce.number().int().positive().max(200).default(50),
   offset: z.coerce.number().int().nonnegative().default(0),
@@ -347,6 +503,8 @@ export type TransferArrive = z.infer<typeof TransferArriveSchema>;
  */
 export const TransferReceiveSchema = z.object({
   deliveryId: z.string().uuid(),
+  /** Версия открытой карточки: при передаче на одном объекте обязательна. */
+  version: z.number().int().positive().optional(),
   arrivedAt: isoDateTime,
   ...FactHeaderShape,
   items: z.array(TransferFactLineSchema).min(1).max(500),
@@ -392,6 +550,102 @@ export const TransferMakePrimarySchema = z.object({
   operationId: z.string().uuid(),
 });
 export type TransferMakePrimary = z.infer<typeof TransferMakePrimarySchema>;
+
+// ─── Предпросмотр «Что изменится» и исправление переданного (0177) ──────────
+
+/**
+ * То же тело, что у создания (id не нужен); transferId — правка открытой заявки: её
+ * собственный резерв не считается. Ничего не записывает.
+ */
+export const TransferPreviewSchema = z
+  .object({ ...TransferBodyShape, transferId: z.string().uuid().optional() })
+  .superRefine(sidesPresent);
+export type TransferPreview = z.infer<typeof TransferPreviewSchema>;
+
+/**
+ * «Что изменится» для сохранённой заявки — согласующему и подтверждающему: с тем, что они
+ * выбирают в своём окне (МОЛ склада, за кем остаётся материал, принятое количество).
+ */
+export const TransferCardPreviewSchema = z.object({
+  toMolId: z.string().uuid().nullable().optional(),
+  viaMolId: z.string().uuid().nullable().optional(),
+  centralCustody: TransferCustodySchema.nullable().optional(),
+  items: z.array(TransferFactLineSchema).max(500).optional(),
+});
+export type TransferCardPreview = z.infer<typeof TransferCardPreviewSchema>;
+
+/**
+ * ok — хватает; not_enough — запрошено больше доступного; unknown — позиции у отправителя
+ * нет («приход не заведён»); ambiguous — подходят несколько позиций, выберите.
+ */
+export const TransferStockStatusSchema = z.enum(['ok', 'not_enough', 'unknown', 'ambiguous']);
+export type TransferStockStatus = z.infer<typeof TransferStockStatusSchema>;
+
+/**
+ * before/after — null, если остаток держателя этому пользователю не показывается (чужой
+ * склад) или держатель ещё не выбран; delta известна всегда.
+ */
+const BalanceChangeSchema = z.object({
+  before: z.string().nullable(),
+  after: z.string().nullable(),
+  delta: z.string(),
+});
+
+export const TransferPreviewResponseSchema = z.object({
+  sameSite: z.boolean(),
+  lines: z.array(
+    z.object({
+      lineNo: z.number().int(),
+      status: TransferStockStatusSchema,
+      /** Доступно в той части, из которой берётся строка; null — позиции нет. */
+      available: z.string().nullable(),
+      /** Ключ и признак, к которым привязана строка, введённая вручную. */
+      sourceKey: z.string().nullable(),
+      purpose: DeliveryPurposeSchema.nullable(),
+      types: z.array(MaterialTypeSchema),
+      /** Позиции на выбор (status = ambiguous). */
+      candidates: z.array(
+        z.object({
+          key: z.string(),
+          name: z.string(),
+          unit: z.string(),
+          purpose: DeliveryPurposeSchema.nullable(),
+          inventoryNumber: z.string().nullable(),
+          available: z.string(),
+        }),
+      ),
+    }),
+  ),
+  /** «Было → станет» по держателям; holder null — МОЛ склада выберет согласующий. */
+  changes: z.array(
+    z.object({
+      holder: HolderRefSchema.nullable(),
+      site: SiteRefSchema,
+      name: z.string(),
+      unit: z.string(),
+      purpose: DeliveryPurposeSchema.nullable(),
+      qty: BalanceChangeSchema,
+      /** Из них на хранении на Центральном складе; null — не менялось и нет. */
+      stored: BalanceChangeSchema.nullable(),
+    }),
+  ),
+});
+export type TransferPreviewResponse = z.infer<typeof TransferPreviewResponseSchema>;
+
+/** «Исправить количество» подтверждённой передачи на одном объекте. */
+export const TransferCorrectSchema = z.object({
+  version: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(1000),
+  items: z.array(TransferFactLineSchema).min(1).max(500),
+});
+export type TransferCorrect = z.infer<typeof TransferCorrectSchema>;
+
+/** «Отменить передачу» подтверждённой передачи на одном объекте. */
+export const TransferRevokeSchema = z.object({
+  version: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(1000),
+});
+export type TransferRevoke = z.infer<typeof TransferRevokeSchema>;
 
 // ─── Позиции из Excel (этап 1c) ─────────────────────────────────────────────
 

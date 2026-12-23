@@ -17,6 +17,7 @@ export * from './units.js';
 export * from './shipments.js';
 export * from './transfers.js';
 export * from './reports.js';
+export * from './material-types.js';
 export * from './warehouse.js';
 export * from './source-documents.js';
 export * from './statuses.js';

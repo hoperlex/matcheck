@@ -64,6 +64,8 @@ export async function ensureOriginTransfer(tx: Tx, a: OriginInput): Promise<bool
       id: a.shipmentId,
       displayId: sql`nextval('transfers_display_id_seq')`,
       ownerKind: 'mol',
+      fromKind: 'mol',
+      toKind: 'mol',
       fromSiteId: a.siteId,
       fromMolId: senderMolId,
       toSiteId: destSiteId,

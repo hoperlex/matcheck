@@ -35,10 +35,15 @@ import {
 import type { Db } from '../../db/client.js';
 import { purposeOnInsert } from '../operations/delivery-purpose.js';
 import { appendTransferEvent } from './events.js';
+import { loadMovements } from './movements.js';
 import { markShipmentPendingBySystem } from './pending.js';
+import { assertTrip, isSameSite, sidesOf } from './sides.js';
+import { parseHolder } from '../warehouse/key.js';
 import {
   TransferError,
+  assertFreshVersion,
   canonQty,
+  checkStockAtReceipt,
   factsPresent,
   loadFacts,
   lockTransfer,
@@ -139,25 +144,36 @@ export async function ensureAssets(tx: Tx, items: ItemRow[]): Promise<ItemRow[]>
   return out;
 }
 
-/** Получатель в операциях: МОЛ заявки или операционный контрагент подрядчика по ИНН. */
+/**
+ * Получатель в операциях — держатель, у которого груз окажется в конце (movements.ts; он
+ * у всех строк один): МОЛ или операционный контрагент подрядчика по ИНН. У сданного на
+ * хранение — подрядчик-владелец.
+ */
 export async function recipientOf(
   tx: DbOrTx,
   t: TransferRow,
 ): Promise<{ molId: string | null; counterpartyId: string | null }> {
-  if (t.ownerKind === 'mol') return { molId: t.toMolId, counterpartyId: null };
+  const last = (await loadMovements(tx, t.id)).at(-1)?.to.holder ?? null;
+  const s = sidesOf(t);
+  const h = last ? parseHolder(last) : null;
+  // Строк нет (рейс с планшета до разбора состава) — по стороне-получателю.
+  const molId = h ? (h.kind === 'mol' ? h.id : null) : s.toKind === 'contractor' ? null : s.toMolId;
+  if (molId) return { molId, counterpartyId: null };
+  const contractorId = h?.kind === 'contractor' ? h.id : s.toContractorId;
+  if (!contractorId) return { molId: null, counterpartyId: null };
   const rows = await tx.execute<{ id: string }>(sql`
     SELECT c.id FROM counterparties c
     JOIN customer_counterparties cc
       ON regexp_replace(coalesce(c.inn, ''), '[^0-9]', '', 'g')
        = regexp_replace(coalesce(cc.inn, ''), '[^0-9]', '', 'g')
-    WHERE cc.id = ${t.contractorCustomerId}
+    WHERE cc.id = ${contractorId}
       AND regexp_replace(coalesce(c.inn, ''), '[^0-9]', '', 'g') !~ '^0*$'
     ORDER BY c.id LIMIT 1`);
   return { molId: null, counterpartyId: [...rows][0]?.id ?? null };
 }
 
 /** Количество по строкам заявки из запроса; null — «не сверено». */
-function factQty(items: ItemRow[], lines: TransferFactLine[]): Map<string, string | null> {
+export function factQty(items: ItemRow[], lines: TransferFactLine[]): Map<string, string | null> {
   const byId = new Map(items.map((i) => [i.id, i]));
   const out = new Map<string, string | null>();
   for (const l of lines) {
@@ -332,6 +348,7 @@ export async function shipTransfer(
 ): Promise<CommandResult> {
   return db.transaction(async (tx) => {
     const t = await lockTransfer(tx, id, actor);
+    assertTrip(t);
     assertSiteActor(actor, t.fromSiteId, 'Отгрузку');
     const facts = await loadFacts(tx, id);
     let items = await loadItems(tx, id);
@@ -596,6 +613,7 @@ export async function arriveTransfer(
 ): Promise<CommandResult> {
   return db.transaction(async (tx) => {
     const t = await lockTransfer(tx, id, actor);
+    assertTrip(t);
     assertSiteActor(actor, t.toSiteId, 'Прибытие');
     const facts = await loadFacts(tx, id);
     if (facts.delivery) {
@@ -637,6 +655,20 @@ export async function arriveTransfer(
   });
 }
 
+/** Подтвердить больше заявленного на одном объекте нельзя: согласовали не это. */
+export function assertNotOver(items: ItemRow[], received: Map<string, string | null>): void {
+  const over = items.filter((i) => Number(received.get(i.id) ?? 0) > Number(i.qty));
+  if (!over.length) return;
+  throw new TransferError(
+    400,
+    'over_requested',
+    over
+      .map((i) => `${i.nameRaw}: в заявке ${canonQty(i.qty)}, указано ${received.get(i.id)}`)
+      .join('; '),
+    { lines: over.map((i) => i.lineNo) },
+  );
+}
+
 export async function receiveTransfer(
   db: Db,
   id: string,
@@ -655,8 +687,10 @@ export async function receiveTransfer(
         items: unchecked.map((i) => i.nameRaw),
       });
     }
-    const at = timeOf(input.arrivedAt);
     const now = new Date();
+    // На одном объекте приезда нет: момент передачи — подтверждение.
+    const sameSite = isSameSite(t);
+    const at = sameSite ? now : timeOf(input.arrivedAt);
     const touched: TouchedOperation[] = [];
     let deliveryId: string;
     let started: 'portal' | 'existing';
@@ -672,7 +706,9 @@ export async function receiveTransfer(
         throw new TransferError(
           409,
           'already_received',
-          'Приёмка уже подтверждена — количество исправляют в карточке приёмки',
+          sameSite
+            ? 'Передача уже подтверждена — количество меняет «Исправить количество» в карточке перемещения'
+            : 'Приёмка уже подтверждена — количество исправляют в карточке приёмки',
           { deliveryId },
         );
       }
@@ -727,6 +763,18 @@ export async function receiveTransfer(
       started = 'existing';
     } else {
       assertOpen(t);
+      if (sameSite) {
+        // Между объектами факт с КПП принимается и без согласования; на одном объекте
+        // фактом становится само согласованное решение.
+        if (!t.approvedAt) {
+          throw new TransferError(409, 'not_approved', 'Сначала перемещение должен согласовать другой сотрудник');
+        }
+        assertFreshVersion(t, input.version);
+        assertNotOver(items, received);
+        await checkStockAtReceipt(tx, t, items, received);
+      } else if (input.version !== undefined) {
+        assertFreshVersion(t, input.version);
+      }
       deliveryId = input.deliveryId;
       await assertFreeId(tx, 'delivery', deliveryId);
       items = await ensureAssets(tx, items);
@@ -928,6 +976,7 @@ export async function linkTransfer(
   return db.transaction(async (tx) => {
     const t = await lockTransfer(tx, id, actor);
     const side = input.side;
+    assertTrip(t);
     assertSiteActor(actor, side === 'shipment' ? t.fromSiteId : t.toSiteId, 'Привязку');
     const facts = await loadFacts(tx, id);
     const existing = side === 'shipment' ? facts.shipment : facts.delivery;

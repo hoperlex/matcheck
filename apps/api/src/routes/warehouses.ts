@@ -19,6 +19,9 @@ import {
   WarehousePositionsResponseSchema,
   WarehouseSettingsSchema,
   WarehouseSettingsUpdateSchema,
+  WarehouseSiteResponseSchema,
+  WarehouseSitesQuerySchema,
+  WarehouseSitesResponseSchema,
   WarehouseTrailQuerySchema,
   WarehouseTrailResponseSchema,
   WarehouseTransferOptionsSchema,
@@ -53,6 +56,7 @@ import {
   loadUnmatched,
   type LedgerFilter,
 } from '../domain/warehouse/ledger.js';
+import { loadSiteCard, loadSiteRows } from '../domain/warehouse/sites.js';
 import {
   WarehouseError,
   cancelUpload,
@@ -248,6 +252,52 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
         loadUnmatched(app.db, f),
       ]);
       return { ...empty, sites: pos.sites, items: pos.items, total: pos.total, typeCounts: pos.typeCounts, unmatched };
+    },
+  );
+
+  // ─── Объекты ──────────────────────────────────────────────────────────────
+  app.get(
+    '/api/v1/warehouses/sites',
+    {
+      preHandler: [app.authenticate, app.authorize(...VIEW_ROLES)],
+      schema: {
+        querystring: WarehouseSitesQuerySchema,
+        response: { 200: WarehouseSitesResponseSchema, 400: ErrorResponseSchema },
+      },
+    },
+    async (req) => {
+      const st = await startInfo();
+      const date = req.query.date ?? mskToday();
+      const items = await loadSiteRows(app.db, {
+        start: st.start,
+        end: mskDayEnd(date),
+        siteIds: sitesFor(req.user, undefined),
+        q: req.query.q,
+      });
+      return { started: st.started, startDate: st.startDate, date, items };
+    },
+  );
+
+  app.get(
+    '/api/v1/warehouses/sites/:id',
+    {
+      preHandler: [app.authenticate, app.authorize(...VIEW_ROLES)],
+      schema: {
+        params: IdParams,
+        querystring: WarehouseSitesQuerySchema.pick({ date: true }),
+        response: { 200: WarehouseSiteResponseSchema, 404: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const st = await startInfo();
+      const date = req.query.date ?? mskToday();
+      const scope = sitesFor(req.user, undefined);
+      const card =
+        scope && !scope.includes(req.params.id)
+          ? null
+          : await loadSiteCard(app.db, req.params.id, { start: st.start, end: mskDayEnd(date) });
+      if (!card) return reply.code(404).send({ error: 'not_found', message: 'Объект не найден' });
+      return { started: st.started, startDate: st.startDate, date, ...card };
     },
   );
 

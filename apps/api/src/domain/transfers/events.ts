@@ -27,6 +27,9 @@ export type TransferEventName =
   | 'duplicate'
   | 'reverted'
   | 'primary_changed'
+  | 'corrected'
+  | 'revoked'
+  | 'stock_warning'
   | 'attachment_added'
   | 'attachment_removed';
 

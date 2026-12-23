@@ -48,6 +48,8 @@ const ENFORCED = [
   'GET /api/v1/warehouses/settings',
   'GET /api/v1/warehouses',
   'GET /api/v1/warehouses/items',
+  'GET /api/v1/warehouses/sites',
+  'GET /api/v1/warehouses/sites/:id',
   'GET /api/v1/warehouses/holders/:holder',
   'GET /api/v1/warehouses/holders/:holder/history',
   'GET /api/v1/warehouses/trail',

@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { UserRoleSchema } from './auth.js';
+import { ContractorSiteKindSchema } from './customer-counterparties.js';
 import { DeliveryPurposeSchema, ItemKindSchema } from './deliveries.js';
 import { decimalString } from './decimal-string.js';
+import { MaterialTypeSchema, WarehouseTypeFilterSchema } from './material-types.js';
 
 /**
  * Склады (план temp/warehouse/plan-2026-12-17.md): остатки держателей на дату.
@@ -82,8 +84,17 @@ export const WarehouseHolderTransitSchema = z.object({
 });
 export type WarehouseHolderTransit = z.infer<typeof WarehouseHolderTransitSchema>;
 
-/** Вид записи книги (без пометки «отгружено»): загрузка, приёмка, получено, передано. */
-export const WarehouseMoveKindSchema = z.enum(['upload', 'receipt', 'transfer_in', 'transfer_out']);
+/**
+ * Вид записи книги (без пометки «отгружено»): загрузка, приёмка, получено, передано,
+ * storage — подрядчик сдал своё на хранение или забрал («числится» то же).
+ */
+export const WarehouseMoveKindSchema = z.enum([
+  'upload',
+  'receipt',
+  'transfer_in',
+  'transfer_out',
+  'storage',
+]);
 export type WarehouseMoveKind = z.infer<typeof WarehouseMoveKindSchema>;
 
 /**
@@ -129,39 +140,60 @@ export const WarehouseHoldersResponseSchema = z.object({
 });
 export type WarehouseHoldersResponse = z.infer<typeof WarehouseHoldersResponseSchema>;
 
-// ─── Тип материала ──────────────────────────────────────────────────────────
-//
-// Тип позиции — от строк действующей загрузки остатков из 1С (счёт 1С → тип считает
-// сервер, сам счёт наружу не отдаётся). У приёмок и ручных загрузок типа нет: «—».
-// Одна позиция может числиться на двух счетах — тогда типов два, количество общее.
+// ─── Объекты: Центральный склад = материалы МОЛ (СУ-10) + материалы подрядчиков ─
 
-export const MATERIAL_TYPES = [
-  'construction_equipment',
-  'office_equipment',
-  'construction_materials',
-  'office_materials',
-  'low_value',
-  'workwear',
-] as const;
-export const MaterialTypeSchema = z.enum(MATERIAL_TYPES);
-export type MaterialType = z.infer<typeof MaterialTypeSchema>;
+const StockCountSchema = z.object({
+  /** Позиций с остатком, из них ОС. */
+  positions: z.number().int(),
+  assets: z.number().int(),
+});
 
-export const MATERIAL_TYPE_LABELS: Record<MaterialType, string> = {
-  construction_equipment: 'Строительное оборудование',
-  office_equipment: 'Офисное оборудование',
-  construction_materials: 'Строительные материалы',
-  office_materials: 'Офисные материалы',
-  low_value: 'МБП',
-  workwear: 'Спецодежда',
-};
+export const WarehouseSitesQuerySchema = z.object({
+  date: Day.optional(),
+  /** Код или название объекта. */
+  q: z.string().trim().max(200).optional(),
+});
+export type WarehouseSitesQuery = z.infer<typeof WarehouseSitesQuerySchema>;
 
-/**
- * Значения фильтра «Тип»: `asset` и `material` — по виду позиции (все ОС / все материалы,
- * в том числе без типа), коды типов — по типам позиции, `none` — тип неизвестен.
- */
-export const WAREHOUSE_TYPE_FILTERS = ['asset', 'material', ...MATERIAL_TYPES, 'none'] as const;
-export const WarehouseTypeFilterSchema = z.enum(WAREHOUSE_TYPE_FILTERS);
-export type WarehouseTypeFilter = z.infer<typeof WarehouseTypeFilterSchema>;
+export const WarehouseSiteRowSchema = SiteRef.extend({
+  /** Материалы МОЛ (СУ-10): сколько МОЛ с остатком и позиций у них. */
+  mols: StockCountSchema.extend({ holders: z.number().int() }),
+  /** Материалы подрядчиков: на объекте (по связи или остатку) и сколько из них с остатком. */
+  contractors: StockCountSchema.extend({ holders: z.number().int(), withStock: z.number().int() }),
+  total: StockCountSchema,
+  /** Рейсов в пути: с объекта и на объект. */
+  inTransitOut: z.number().int(),
+  inTransitIn: z.number().int(),
+});
+export type WarehouseSiteRow = z.infer<typeof WarehouseSiteRowSchema>;
+
+export const WarehouseSitesResponseSchema = z.object({
+  ...StartInfo,
+  date: Day,
+  items: z.array(WarehouseSiteRowSchema),
+});
+export type WarehouseSitesResponse = z.infer<typeof WarehouseSitesResponseSchema>;
+
+export const WarehouseSiteHolderSchema = WarehouseHolderSchema.extend({
+  positions: z.number().int(),
+  assets: z.number().int(),
+  /** Позиций подрядчика, сданных на хранение на Центральный склад. */
+  stored: z.number().int(),
+  /** Вид подрядчика на объекте («Контрагенты → Объекты и вид»); null — связи нет. */
+  siteKind: ContractorSiteKindSchema.nullable(),
+});
+export type WarehouseSiteHolder = z.infer<typeof WarehouseSiteHolderSchema>;
+
+export const WarehouseSiteResponseSchema = z.object({
+  ...StartInfo,
+  date: Day,
+  site: SiteRef,
+  mols: z.array(WarehouseSiteHolderSchema),
+  contractors: z.array(WarehouseSiteHolderSchema),
+  /** Остальные действующие МОЛ: привязки МОЛ к объекту в базе нет. */
+  otherMols: z.array(z.object({ id: z.string().uuid(), name: z.string() })),
+});
+export type WarehouseSiteResponse = z.infer<typeof WarehouseSiteResponseSchema>;
 
 // ─── Позиции ────────────────────────────────────────────────────────────────
 
@@ -176,6 +208,12 @@ export const WarehouseTransitSchema = z.object({
   shippedAt: z.string().nullable(),
 });
 export type WarehouseTransit = z.infer<typeof WarehouseTransitSchema>;
+
+const PartSchema = z.object({
+  qty: z.string(),
+  /** Только на сегодня: за вычетом пути и заявок по этой части. */
+  available: z.string().nullable(),
+});
 
 export const WarehousePositionSchema = z.object({
   /** Ключ складской позиции — его форма кладёт в строку заявки (sourceKey). */
@@ -204,6 +242,13 @@ export const WarehousePositionSchema = z.object({
   /** Только на сегодня: в неотгруженных заявках и доступно для новой заявки. */
   reserved: z.string().nullable(),
   available: z.string().nullable(),
+  /**
+   * Части позиции (0177): stored — подрядчик сдал на Центральный склад, материал остаётся
+   * за ним; free — остальное (у МОЛ всегда всё). free + stored = qty. free бывает меньше
+   * нуля: сдано или передано больше, чем заведено прихода.
+   */
+  free: PartSchema,
+  stored: PartSchema,
 });
 export type WarehousePosition = z.infer<typeof WarehousePositionSchema>;
 
@@ -277,6 +322,8 @@ export const WarehouseEntryKindSchema = z.enum([
   'receipt',
   'transfer_in',
   'transfer_out',
+  /** Сдано на хранение (+) или забрано (−): «числится» не меняется. */
+  'storage',
   /** Не движение: отгрузка по заявке (груз в пути у отправителя). */
   'shipped',
 ]);
@@ -293,6 +340,10 @@ export const WarehouseEntrySchema = z.object({
   purpose: DeliveryPurposeSchema.nullable(),
   /** Со знаком: +приход, −передано; у 'shipped' — отгруженное количество (без знака). */
   qty: z.string(),
+  /** Изменение части «на хранении» со знаком; null — не менялась. */
+  storedQty: z.string().nullable(),
+  /** Перемещение «через Центральный склад». */
+  viaCentral: z.boolean(),
   deliveryId: z.string().uuid().nullable(),
   deliveryDisplayId: z.number().int().nullable(),
   shipmentId: z.string().uuid().nullable(),
@@ -361,15 +412,22 @@ export type WarehouseMeTrailQuery = z.infer<typeof WarehouseMeTrailQuerySchema>;
  */
 export const WarehouseTransferOptionsSchema = z.object({
   holder: WarehouseHolderSchema,
-  /** Откуда: объекты, где у держателя сегодня что-то числится. */
+  /**
+   * Откуда: объекты, где у держателя сегодня что-то числится; у подрядчика — ещё и его
+   * объекты по связи (остатков подрядчиков в MatCheck часто нет).
+   */
   fromSites: z.array(SiteRef),
   /**
    * Куда: у МОЛ — активные объекты; у подрядчика — его объекты из «Контрагенты →
    * Объекты и вид» (действующий вид не «нет»), только активные.
    */
   toSites: z.array(SiteRef),
-  /** МОЛ-получатели (только у держателя-МОЛ; у подрядчика пусто). */
+  /** МОЛ-получатели — действующие. */
   recipients: z.array(z.object({ id: z.string().uuid(), name: z.string() })),
+  /** Подрядчики-получатели и объекты, на которых они есть. */
+  contractors: z.array(
+    z.object({ id: z.string().uuid(), name: z.string(), siteIds: z.array(z.string().uuid()) }),
+  ),
   units: z.array(z.object({ code: z.string(), name: z.string() })),
 });
 export type WarehouseTransferOptions = z.infer<typeof WarehouseTransferOptionsSchema>;

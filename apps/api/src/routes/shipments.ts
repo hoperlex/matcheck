@@ -1,5 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import { notifyTransferCascade, notifyTransferOfOperation } from './transfers.js';
+import { handleTransferErrors, notifyTransferCascade, notifyTransferOfOperation } from './transfers.js';
+import { TransferError } from '../domain/transfers/errors.js';
+import { notSameSiteTransfer } from '../domain/transfers/same-site.js';
+import { assertTrip } from '../domain/transfers/sides.js';
 import { siteInScope, siteScopeCondition, siteScopeOf } from '../lib/site-scope.js';
 import {
   and,
@@ -724,6 +727,7 @@ async function buildShipmentDtosBatch(app: any, ids: string[], viewerRole?: stri
 }
 
 export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
+  handleTransferErrors(rawApp);
   const app = asZod(rawApp);
   /**
    * Условия выборки отгрузок — общий источник правды для списка и экспорта.
@@ -768,6 +772,8 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
     filters.push(
       trash ? isNotNull(shipments.pendingDeletionAt) : isNull(shipments.pendingDeletionAt),
     );
+    // Переход на одном объекте — не приезд машины: он в «Перемещениях» и в «Складах».
+    filters.push(notSameSiteTransfer(shipments.transferId));
     if (status) {
       const statusId = await resolveStatusId(app, status);
       filters.push(eq(shipments.statusId, statusId));
@@ -1834,7 +1840,7 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
       const deleted: string[] = [];
       const skipped: Array<{
         id: string;
-        reason: 'not_found' | 'already_pending' | 'wrong_status' | 'forbidden' | 'internal_error';
+        reason: 'not_found' | 'already_pending' | 'wrong_status' | 'forbidden' | 'transfer_locked' | 'internal_error';
       }> = [];
 
       for (const id of ids) {
@@ -1895,6 +1901,10 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
           });
           deleted.push(id);
         } catch (err) {
+          if (err instanceof TransferError) {
+            skipped.push({ id, reason: 'transfer_locked' });
+            continue;
+          }
           req.log.error({ err, id }, 'bulk-mark-deletion: failed (shipment)');
           skipped.push({ id, reason: 'internal_error' });
         }
@@ -1918,7 +1928,7 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
       const deleted: string[] = [];
       const skipped: Array<{
         id: string;
-        reason: 'not_found' | 'not_pending' | 'forbidden' | 'internal_error';
+        reason: 'not_found' | 'not_pending' | 'forbidden' | 'transfer_locked' | 'internal_error';
       }> = [];
 
       for (const id of ids) {
@@ -1984,6 +1994,10 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
           });
           deleted.push(id);
         } catch (err) {
+          if (err instanceof TransferError) {
+            skipped.push({ id, reason: 'transfer_locked' });
+            continue;
+          }
           req.log.error({ err, id }, 'bulk-unmark-deletion: failed (shipment)');
           skipped.push({ id, reason: 'internal_error' });
         }
@@ -2007,7 +2021,7 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
       const deleted: string[] = [];
       const skipped: Array<{
         id: string;
-        reason: 'not_found' | 'must_mark_first' | 'forbidden' | 'internal_error';
+        reason: 'not_found' | 'must_mark_first' | 'forbidden' | 'transfer_locked' | 'internal_error';
       }> = [];
 
       for (const id of ids) {
@@ -2061,6 +2075,10 @@ export async function shipmentRoutes(rawApp: FastifyInstance): Promise<void> {
           if (done !== true) notifyTransferCascade(app, done.transfer, done.touched);
           deleted.push(id);
         } catch (err) {
+          if (err instanceof TransferError) {
+            skipped.push({ id, reason: 'transfer_locked' });
+            continue;
+          }
           req.log.error({ err, id }, 'bulk-hard-delete: failed (shipment)');
           skipped.push({ id, reason: 'internal_error' });
         }
@@ -2689,6 +2707,7 @@ async function createShipment(
       input.transferId ?? originTransferId,
       input.siteId,
       inspectorId,
+      source,
     );
     const transferForced = transferLink
       ? await shipmentForcedFields(tx, transferLink.transfer)
@@ -2961,6 +2980,7 @@ async function updateShipment(
     // Отгрузка по заявке (0172): заявка — первой блокировкой; вид, «Куда» и
     // получатель — от заявки, что бы ни прислал старый планшет.
     const transferRow = existing.transferId ? await lockTransferRow(tx, existing.transferId) : null;
+    if (transferRow) assertTrip(transferRow);
     const transferForced = transferRow ? await shipmentForcedFields(tx, transferRow) : null;
     // keepReceiver — получателя в форме портала не правили (он сохраняется
     // отдельным PATCH): колонки получателя не пишем, а сочетание присланных вида

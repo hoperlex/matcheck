@@ -48,6 +48,8 @@ export async function loadSyncTransfers(
   const rows = await db.execute<{ id: string }>(sql`
     SELECT t.id FROM transfers t
      WHERE ${scope} AND ${changed}
+       -- Переход на одном объекте — по документам: на планшете ему делать нечего.
+       AND t.from_site_id <> t.to_site_id
      ORDER BY t.updated_at DESC, t.id
      LIMIT ${SYNC_TRANSFERS_LIMIT}`);
   const out: SyncTransfer[] = [];

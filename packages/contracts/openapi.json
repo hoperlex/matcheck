@@ -17569,6 +17569,232 @@
                 "displayId": {
                   "type": "integer"
                 },
+                "from": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "central",
+                        "mol",
+                        "contractor"
+                      ]
+                    },
+                    "site": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "code",
+                        "name"
+                      ]
+                    },
+                    "mol": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name"
+                      ]
+                    },
+                    "contractor": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "inn": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name",
+                        "inn"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "site",
+                    "mol",
+                    "contractor"
+                  ]
+                },
+                "to": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "central",
+                        "mol",
+                        "contractor"
+                      ]
+                    },
+                    "site": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "code",
+                        "name"
+                      ]
+                    },
+                    "mol": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name"
+                      ]
+                    },
+                    "contractor": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "inn": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name",
+                        "inn"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "site",
+                    "mol",
+                    "contractor"
+                  ]
+                },
+                "sameSite": {
+                  "type": "boolean"
+                },
+                "viaCentral": {
+                  "type": "boolean"
+                },
+                "viaSite": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "code",
+                    "name"
+                  ]
+                },
+                "viaMol": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                },
+                "centralCustody": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "owner",
+                    "su10"
+                  ]
+                },
                 "ownerKind": {
                   "type": "string",
                   "enum": [
@@ -17605,6 +17831,9 @@
                     },
                     "hasDuplicate": {
                       "type": "boolean"
+                    },
+                    "stockWarning": {
+                      "type": "boolean"
                     }
                   },
                   "required": [
@@ -17612,7 +17841,8 @@
                     "factAfterClose",
                     "discrepancy",
                     "autoShipment",
-                    "hasDuplicate"
+                    "hasDuplicate",
+                    "stockWarning"
                   ]
                 },
                 "fromSite": {
@@ -18026,6 +18256,50 @@
                           "contractor_materials",
                           "realization_tolling"
                         ]
+                      },
+                      "holder": {
+                        "type": [
+                          "object",
+                          "null"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "mol",
+                              "contractor"
+                            ]
+                          },
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "name": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id",
+                          "name"
+                        ]
+                      },
+                      "fromStorage": {
+                        "type": "boolean"
+                      },
+                      "types": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "construction_equipment",
+                            "office_equipment",
+                            "construction_materials",
+                            "office_materials",
+                            "low_value",
+                            "workwear"
+                          ]
+                        }
                       }
                     },
                     "required": [
@@ -18043,7 +18317,131 @@
                       "shippedQty",
                       "receivedQty",
                       "sourceKey",
-                      "purpose"
+                      "purpose",
+                      "holder",
+                      "fromStorage",
+                      "types"
+                    ]
+                  }
+                },
+                "movements": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "seq": {
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "move",
+                          "storage"
+                        ]
+                      },
+                      "transferItemId": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "lineNo": {
+                        "type": "integer"
+                      },
+                      "from": {
+                        "type": "object",
+                        "properties": {
+                          "holder": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "mol",
+                                  "contractor"
+                                ]
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "id",
+                              "name"
+                            ]
+                          },
+                          "siteId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "storage": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "holder",
+                          "siteId",
+                          "storage"
+                        ]
+                      },
+                      "to": {
+                        "type": "object",
+                        "properties": {
+                          "holder": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "mol",
+                                  "contractor"
+                                ]
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "id",
+                              "name"
+                            ]
+                          },
+                          "siteId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "storage": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "holder",
+                          "siteId",
+                          "storage"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "seq",
+                      "kind",
+                      "transferItemId",
+                      "lineNo",
+                      "from",
+                      "to"
                     ]
                   }
                 },
@@ -18102,6 +18500,13 @@
               "required": [
                 "id",
                 "displayId",
+                "from",
+                "to",
+                "sameSite",
+                "viaCentral",
+                "viaSite",
+                "viaMol",
+                "centralCustody",
                 "ownerKind",
                 "state",
                 "flags",
@@ -18127,6 +18532,7 @@
                 "delivery",
                 "duplicates",
                 "items",
+                "movements",
                 "attachments"
               ]
             }

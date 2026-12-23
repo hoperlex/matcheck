@@ -23,19 +23,28 @@ export async function readWarehouseStart(
 
 type SiteRow = { id: string; code: string; name: string };
 
+/**
+ * Подрядчик есть на объекте: действующий вид — ручной, иначе из 1С; ручное «нет» скрывает
+ * связь (как effectiveKind в domain/contractor-sites/card.ts). ccs — псевдоним связи.
+ */
+export const LINKED_KIND = sql`(CASE WHEN ccs.manual_kind = 'none' THEN NULL
+  ELSE coalesce(ccs.manual_kind, ccs.onec_kind) END)`;
+
 export type TransferOptions = {
   fromSites: SiteRow[];
   toSites: SiteRow[];
   recipients: { id: string; name: string }[];
+  contractors: { id: string; name: string; siteIds: string[] }[];
   units: { code: string; name: string }[];
 };
 
 /**
- * Откуда — объекты, где у держателя сегодня что-то числится (до начала учёта — нигде).
+ * Откуда — объекты, где у держателя сегодня что-то числится (до начала учёта — нигде); у
+ * подрядчика ещё и его объекты по связи: остатков подрядчиков в MatCheck часто нет.
  * Куда — у МОЛ активные объекты; у подрядчика его объекты из «Контрагенты → Объекты и
- * вид» с действующим видом (ручной, иначе из 1С; ручное «нет» скрывает связь — как
- * effectiveKind в domain/contractor-sites/card.ts), только активные.
- * Получатели — активные МОЛ (у подрядчика не нужны). Единицы — активные.
+ * вид» с действующим видом (LINKED_KIND), только активные.
+ * Получатели — Центральный склад, активные МОЛ и подрядчики со своими объектами. Единицы —
+ * активные.
  *
  * holderOpIds — операционные контрагенты подрядчика (expandCustomerCounterpartyToOpIds):
  * без них приход подрядчику не найти.
@@ -46,7 +55,7 @@ export async function loadTransferOptions(
   start: Date | null,
   holderOpIds?: string[],
 ): Promise<TransferOptions> {
-  const fromSites: SiteRow[] = start
+  const stockSites: SiteRow[] = start
     ? (
         await loadPositions(db, {
           start,
@@ -71,24 +80,35 @@ export async function loadTransferOptions(
                 JOIN sites s ON s.id = ccs.site_id
                WHERE ccs.customer_counterparty_id = ${h.id}
                  AND s.is_active
-                 AND ccs.manual_kind IS DISTINCT FROM 'none'
-                 AND coalesce(ccs.manual_kind, ccs.onec_kind) IS NOT NULL
+                 AND ${LINKED_KIND} IS NOT NULL
                ORDER BY s.code`,
     )) as unknown as SiteRow[]),
   ];
-  const recipients =
+  const fromSites =
     h.kind === 'mol'
-      ? [
-          ...((await db.execute(
-            sql`SELECT id, full_name AS name FROM responsible_persons
-                 WHERE is_active ORDER BY full_name`,
-          )) as unknown as { id: string; name: string }[]),
-        ]
-      : [];
+      ? stockSites
+      : [...new Map([...stockSites, ...toSites].map((s) => [s.id, s])).values()].sort((a, b) =>
+          a.code.localeCompare(b.code, 'ru'),
+        );
+  const recipients = [
+    ...((await db.execute(
+      sql`SELECT id, full_name AS name FROM responsible_persons WHERE is_active ORDER BY full_name`,
+    )) as unknown as { id: string; name: string }[]),
+  ];
+  const contractors = [
+    ...((await db.execute(
+      sql`SELECT cc.id, cc.name, array_agg(s.id::text ORDER BY s.code) AS "siteIds"
+            FROM customer_counterparty_sites ccs
+            JOIN customer_counterparties cc ON cc.id = ccs.customer_counterparty_id
+            JOIN sites s ON s.id = ccs.site_id AND s.is_active
+           WHERE ${LINKED_KIND} IS NOT NULL
+           GROUP BY cc.id, cc.name ORDER BY cc.name`,
+    )) as unknown as { id: string; name: string; siteIds: string[] }[]),
+  ];
   const units = [
     ...((await db.execute(
       sql`SELECT code, name FROM units WHERE is_active ORDER BY name`,
     )) as unknown as { code: string; name: string }[]),
   ];
-  return { fromSites, toSites, recipients, units };
+  return { fromSites, toSites, recipients, contractors, units };
 }

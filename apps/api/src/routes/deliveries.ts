@@ -1,5 +1,9 @@
-import type { FastifyInstance } from 'fastify';
-import { notifyTransferCascade, notifyTransferOfOperation } from './transfers.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { handleTransferErrors, notifyTransferCascade, notifyTransferOfOperation } from './transfers.js';
+import { assertNoShortages, warnShortages, watchDependents } from '../domain/transfers/dependents.js';
+import { TransferError } from '../domain/transfers/errors.js';
+import { notSameSiteTransfer } from '../domain/transfers/same-site.js';
+import { assertTrip } from '../domain/transfers/sides.js';
 import { siteInScope, siteScopeCondition, siteScopeOf } from '../lib/site-scope.js';
 import {
   and,
@@ -175,6 +179,7 @@ import { registerDeliveryEdoExpenseRoutes } from './delivery-edo-expenses.js';
 import {
   afterOperationWrite,
   linkForCreate,
+  deliveryForcedRecipient,
   lockTransferRow,
   overridesForCreate,
   overridesForUpdate,
@@ -1099,6 +1104,7 @@ async function buildDeliveryDtosBatch(app: any, ids: string[], viewerRole?: stri
 }
 
 export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
+  handleTransferErrors(rawApp);
   const app = asZod(rawApp);
   /**
    * Условия выборки приёмок — ОДИН источник правды для списка и для экспорта.
@@ -1150,6 +1156,8 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
     filters.push(
       trash ? isNotNull(deliveries.pendingDeletionAt) : isNull(deliveries.pendingDeletionAt),
     );
+    // Переход на одном объекте — не приезд машины: он в «Перемещениях» и в «Складах».
+    filters.push(notSameSiteTransfer(deliveries.transferId));
     if (status) {
       const statusId = await resolveStatusId(app, status);
       filters.push(eq(deliveries.statusId, statusId));
@@ -2347,7 +2355,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
         if (!transfer || !touched) return null;
         await afterOperationHardDeleted(tx, transfer);
         return { transfer, touched };
-      });
+      }, operationCtx(req));
       publishEvent(app, {
         type: 'delivery_deleted',
         entityId: req.params.id,
@@ -2449,7 +2457,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           isMobileClient(req) ? 'tablet' : 'portal',
         );
         return { transfer, touched };
-      });
+      }, operationCtx(req));
       const dto = await buildDeliveryDto(app, existing.id, req.user?.role);
       if (!dto) return reply.code(404).send({ error: 'not_found' });
       publishEvent(app, {
@@ -2540,7 +2548,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           isMobileClient(req) ? 'tablet' : 'portal',
         );
         return { transfer, touched: mergeTouched(pre?.touched, after) };
-      });
+      }, operationCtx(req));
       if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
       const dto = await buildDeliveryDto(app, existing.id, req.user?.role);
       if (!dto) return reply.code(404).send({ error: 'not_found' });
@@ -2572,7 +2580,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       const deleted: string[] = [];
       const skipped: Array<{
         id: string;
-        reason: 'not_found' | 'already_pending' | 'wrong_status' | 'forbidden' | 'internal_error';
+        reason: 'not_found' | 'already_pending' | 'wrong_status' | 'forbidden' | 'transfer_locked' | 'internal_error';
       }> = [];
 
       for (const id of ids) {
@@ -2643,6 +2651,10 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
           deleted.push(id);
         } catch (err) {
+          if (err instanceof TransferError) {
+            skipped.push({ id, reason: 'transfer_locked' });
+            continue;
+          }
           req.log.error({ err, id }, 'bulk-mark-deletion: failed');
           skipped.push({ id, reason: 'internal_error' });
         }
@@ -2666,7 +2678,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       const deleted: string[] = [];
       const skipped: Array<{
         id: string;
-        reason: 'not_found' | 'not_pending' | 'forbidden' | 'internal_error';
+        reason: 'not_found' | 'not_pending' | 'forbidden' | 'transfer_locked' | 'internal_error';
       }> = [];
 
       for (const id of ids) {
@@ -2734,6 +2746,10 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           if (cascade) notifyTransferCascade(app, cascade.transfer, cascade.touched);
           deleted.push(id);
         } catch (err) {
+          if (err instanceof TransferError) {
+            skipped.push({ id, reason: 'transfer_locked' });
+            continue;
+          }
           req.log.error({ err, id }, 'bulk-unmark-deletion: failed');
           skipped.push({ id, reason: 'internal_error' });
         }
@@ -2757,7 +2773,7 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
       const deleted: string[] = [];
       const skipped: Array<{
         id: string;
-        reason: 'not_found' | 'must_mark_first' | 'forbidden' | 'internal_error';
+        reason: 'not_found' | 'must_mark_first' | 'forbidden' | 'transfer_locked' | 'internal_error';
       }> = [];
 
       for (const id of ids) {
@@ -2850,6 +2866,10 @@ export async function deliveryRoutes(rawApp: FastifyInstance): Promise<void> {
           if (done !== true) notifyTransferCascade(app, done.transfer, done.touched);
           deleted.push(id);
         } catch (err) {
+          if (err instanceof TransferError) {
+            skipped.push({ id, reason: 'transfer_locked' });
+            continue;
+          }
           req.log.error({ err, id }, 'bulk-hard-delete: failed');
           skipped.push({ id, reason: 'internal_error' });
         }
@@ -4257,6 +4277,12 @@ async function validateSourceDocumentItemOrigins(
   return validated;
 }
 
+/** Кто меняет приёмку: факт с планшета перемещение не отклоняет (dependents.ts). */
+const operationCtx = (req: FastifyRequest) => ({
+  source: isMobileClient(req) ? ('tablet' as const) : ('portal' as const),
+  actorUserId: req.user?.id ?? null,
+});
+
 async function createDelivery(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   app: any,
@@ -4345,15 +4371,17 @@ async function createDelivery(
       input.transferId,
       input.siteId,
       claimCtx?.actorUserId ?? inspectorId,
+      nameOnlyFallback ? 'tablet' : 'portal',
     );
+    const recipient = (transferLink && (await deliveryForcedRecipient(tx, transferLink.transfer))) ?? {
+      contractorId: input.contractorId ?? null,
+      recipientMolId: input.recipientMolId ?? null,
+    };
     // Получатель — МОЛ → «Свои силы»; подрядчик — вид пары подрядчик × объект
     // из справочника «Объекты и вид» (domain/operations/delivery-purpose.ts).
     const initialPurpose = await purposeOnInsert(
       tx,
-      {
-        contractorId: input.contractorId ?? null,
-        recipientMolId: input.recipientMolId ?? null,
-      },
+      recipient,
       input.siteId ?? null,
       input.purpose,
     );
@@ -4364,8 +4392,7 @@ async function createDelivery(
         statusId,
         siteId: input.siteId,
         supplierId: input.supplierId ?? null,
-        contractorId: input.contractorId ?? null,
-        recipientMolId: input.recipientMolId ?? null,
+        ...recipient,
         purpose: initialPurpose.purpose,
         purposeFromDirectory: initialPurpose.fromDirectory,
         vehiclePlate: input.vehiclePlate ?? null,
@@ -4691,12 +4718,19 @@ async function updateDelivery(
   return await app.db.transaction(async (tx: typeof app.db) => {
     // Приёмка по заявке на перемещение (0172): заявка — первой блокировкой, порядок
     // «заявка → операция» общий с командами портала.
-    if (existing.transferId) await lockTransferRow(tx, existing.transferId);
+    const transferRow = existing.transferId ? await lockTransferRow(tx, existing.transferId) : null;
+    if (transferRow) assertTrip(transferRow);
+    const transferRecipient = transferRow ? await deliveryForcedRecipient(tx, transferRow) : null;
+    const dependents = transferRow ? await watchDependents(tx, transferRow) : null;
     // keepRecipient — получателя в форме портала не правили (он сохраняется
     // отдельным PATCH): колонки получателя не пишем вовсе, иначе устаревшая
     // форма вернула бы прежнее значение. Планшет флаг не шлёт.
-    const nextRecipient: RecipientWrite =
-      input.keepRecipient === true
+    // У приёмки по заявке получатель — из заявки: планшет шлёт того, кто в УПД, или
+    // никого. По заявке не определён — пустое поле клиента прежнего не стирает.
+    const nextRecipient: RecipientWrite = transferRecipient
+      ? transferRecipient
+      : input.keepRecipient === true ||
+          (transferRow && !input.contractorId && !input.recipientMolId)
         ? 'keep'
         : {
             contractorId: input.contractorId ?? null,
@@ -4984,6 +5018,11 @@ async function updateDelivery(
         { kind: 'delivery', id },
         { actorUserId: userId, source: nameOnlyFallback ? 'tablet' : 'portal' },
       );
+      if (transferRow && dependents) {
+        // Портал — отказ, если принятое уже передано дальше; факт с планшета сохраняется.
+        if (nameOnlyFallback) await warnShortages(tx, transferRow, dependents, { deliveryId: id, actorUserId: userId });
+        else await assertNoShortages(tx, dependents);
+      }
     }
   });
 }

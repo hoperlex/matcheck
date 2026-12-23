@@ -1,3 +1,4 @@
+import { notSameSiteTransfer } from '../domain/transfers/same-site.js';
 import type { FastifyInstance } from 'fastify';
 import { desc, eq, getTableColumns, gte, isNull, or, sql as drSql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -528,9 +529,13 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
         .innerJoin(statuses, eq(deliveries.statusId, statuses.id))
         .leftJoin(users, eq(deliveries.confirmedByMolUserId, users.id))
         .where(
-          inspectorOnly && userSiteId
-            ? eqAnd(deliveries.siteId, userSiteId, deliveryWindow)
-            : deliveryWindow,
+          drAnd(
+            // Переход на одном объекте — по документам: планшет о нём не знает.
+            notSameSiteTransfer(deliveries.transferId),
+            inspectorOnly && userSiteId
+              ? eqAnd(deliveries.siteId, userSiteId, deliveryWindow)
+              : deliveryWindow,
+          ),
         )
         .orderBy(desc(deliveries.updatedAt))
         .limit(500);
@@ -592,9 +597,12 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
         .innerJoin(statuses, eq(shipments.statusId, statuses.id))
         .leftJoin(users, eq(shipments.confirmedByMolUserId, users.id))
         .where(
-          inspectorOnly && userSiteId
-            ? eqAnd(shipments.siteId, userSiteId, shipmentWindow)
-            : shipmentWindow,
+          drAnd(
+            notSameSiteTransfer(shipments.transferId),
+            inspectorOnly && userSiteId
+              ? eqAnd(shipments.siteId, userSiteId, shipmentWindow)
+              : shipmentWindow,
+          ),
         )
         .orderBy(desc(shipments.updatedAt))
         .limit(500);
@@ -1279,9 +1287,13 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
             .from(deliveries)
             .innerJoin(statuses, eq(deliveries.statusId, statuses.id))
             .where(
-              inspectorOnly && userSiteId
-                ? eqAnd(deliveries.siteId, userSiteId, delOpenOrRecent)
-                : delOpenOrRecent,
+              // То же условие, что в дельте: иначе сверка вернула бы скрытое.
+              drAnd(
+                notSameSiteTransfer(deliveries.transferId),
+                inspectorOnly && userSiteId
+                  ? eqAnd(deliveries.siteId, userSiteId, delOpenOrRecent)
+                  : delOpenOrRecent,
+              ),
             );
       const shipOpenOrRecent = or(gte(shipments.updatedAt, since), eq(statuses.code, 'shipped'))!;
       const shipRows = noSite
@@ -1291,9 +1303,12 @@ export async function syncRoutes(rawApp: FastifyInstance): Promise<void> {
             .from(shipments)
             .innerJoin(statuses, eq(shipments.statusId, statuses.id))
             .where(
-              inspectorOnly && userSiteId
-                ? eqAnd(shipments.siteId, userSiteId, shipOpenOrRecent)
-                : shipOpenOrRecent,
+              drAnd(
+                notSameSiteTransfer(shipments.transferId),
+                inspectorOnly && userSiteId
+                  ? eqAnd(shipments.siteId, userSiteId, shipOpenOrRecent)
+                  : shipOpenOrRecent,
+              ),
             );
       const sdRows = noSite
         ? []

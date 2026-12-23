@@ -271,7 +271,14 @@ suite('заявки «Пользователя» (реальный PostgreSQL)',
     const lateCancel = await cancel(t.id);
     expect(lateCancel.statusCode).toBe(409);
     const view = (await card(t.id)).json();
-    expect(view.allowedActions).toEqual({ edit: false, approve: false, reject: false, cancel: false });
+    expect(view.allowedActions).toEqual({
+      edit: false,
+      approve: false,
+      reject: false,
+      cancel: false,
+      correct: false,
+      revoke: false,
+    });
   });
 
   it('гонка «согласование против правки»: правка ждёт блокировку и видит согласование — 409', async () => {

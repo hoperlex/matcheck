@@ -203,15 +203,17 @@ suite('«Мои материалы»: /warehouses/me* (реальный PostgreS
     expect(o.units.length).toBeGreaterThan(0);
   });
 
-  it('варианты формы у подрядчика: только его объекты, без скрытых и выключенных, без МОЛ', async () => {
+  it('варианты формы у подрядчика: только его объекты, без скрытых и выключенных; откуда — и без остатка', async () => {
     as({ role: 'member', contractorCustomerId: cc });
     const res = await get('/api/v1/warehouses/me/transfer-options');
     expect(res.statusCode, res.body).toBe(200);
     const o = res.json();
     expect(o.holder.holder).toBe(`contractor:${cc}`);
     expect(o.toSites.map((s: { id: string }) => s.id)).toEqual([siteA]);
-    expect(o.recipients).toEqual([]);
-    expect(o.fromSites).toEqual([]);
+    // Остатка в MatCheck нет — начать заявку можно со своих объектов (0177).
+    expect(o.fromSites.map((s: { id: string }) => s.id)).toEqual([siteA]);
+    expect(o.recipients.map((r: { id: string }) => r.id)).toEqual(expect.arrayContaining([mol, molOther]));
+    expect(o.contractors).toContainEqual(expect.objectContaining({ id: cc, siteIds: [siteA] }));
   });
 
   it('без привязки — 404 not_bound; привязка к подрядчику у менеджера не считается', async () => {

@@ -208,9 +208,10 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
   });
 
   it('проверки тела заявки', async () => {
-    const same = await create(randomUUID(), { toSiteId: siteA });
+    // Один объект разрешён (0177), но держатели должны быть разные.
+    const same = await create(randomUUID(), { toSiteId: siteA, toMolId: molA });
     expect(same.statusCode).toBe(400);
-    expect(same.json().error).toBe('same_site');
+    expect(same.json().error).toBe('same_holder');
 
     const unit = await create(randomUUID(), { items: [{ nameRaw: 'Х', unit: 'штуки', qty: '1' }] });
     expect(unit.statusCode).toBe(400);

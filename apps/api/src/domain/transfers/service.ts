@@ -1,4 +1,5 @@
-// Заявки на перемещение между объектами (0172): команды и чтение.
+// Заявки на перемещение (0172, стороны — 0177): команды и чтение. Кто кому передаёт —
+// sides.ts и movements.ts, хватает ли остатка — stock.ts.
 //
 // Каждая команда — одна транзакция: заявка блокируется (SELECT … FOR UPDATE), затем
 // проверка, запись, событие истории и пересчёт состояния. Повтор той же команды
@@ -14,12 +15,14 @@ import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import {
   TRANSFER_ACTIVE_STATES,
   type DeliveryPurpose,
+  type MaterialType,
   type Transfer,
   type TransferAllowedActions,
   type TransferApprove,
   type TransferCancel,
   type TransferCreate,
   type TransferEvent,
+  type TransferHolder,
   type TransferItem,
   type TransferListItem,
   type TransferListQuery,
@@ -52,6 +55,29 @@ import { siteScopeArraySql, siteScopeOf } from '../../lib/site-scope.js';
 import { escapeLike } from '../../lib/like.js';
 import { appendTransferEvent } from './events.js';
 import { computeTransferState, hasFacts } from './state.js';
+import { TransferError } from './errors.js';
+import { loadDraftMovements, loadMovements, sideSql, type MovementRow } from './movements.js';
+import {
+  isSameSite,
+  legacyOwnerOf,
+  lineOf,
+  resolveSides,
+  sidesFromInput,
+  sidesOf,
+  type ResolvedSides,
+  type Sides,
+} from './sides.js';
+import {
+  assertEnough,
+  assertUnambiguous,
+  evaluateStock,
+  lockStock,
+  type StockLine,
+  type StockResult,
+} from './stock.js';
+import { loadHolderNames } from '../warehouse/ledger.js';
+import { parseHolder } from '../warehouse/key.js';
+import { LINKED_KIND } from '../warehouse/member-options.js';
 
 export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 export type DbOrTx = Db | Tx;
@@ -64,17 +90,7 @@ export type TransferActor = Pick<AuthUser, 'id' | 'role' | 'siteId'> & {
   contractorCustomerId?: string | null;
 };
 
-export class TransferError extends Error {
-  constructor(
-    readonly status: 400 | 403 | 404 | 409,
-    readonly code: string,
-    message: string,
-    readonly extra?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = 'TransferError';
-  }
-}
+export { TransferError };
 
 const notFound = () => new TransferError(404, 'not_found', 'Перемещение не найдено');
 
@@ -105,25 +121,52 @@ export function transferHolderScope(actor: TransferActor): TransferHolderScope {
   return 'none';
 }
 
-type HolderFields = {
-  ownerKind: 'mol' | 'contractor';
-  fromMolId: string | null;
-  toMolId: string | null;
-  contractorCustomerId: string | null;
-};
+/**
+ * Что заявка показывает Пользователю: full — он сторона заявки (отправитель, получатель,
+ * МОЛ склада); lines — только держатель отдельных строк склада, видит лишь их; null —
+ * заявка не его.
+ */
+type HolderAccess = 'full' | 'lines' | null;
 
-function inHolderScope(scope: TransferHolderScope, t: HolderFields): boolean {
-  if (scope === null) return true;
-  if (scope === 'none') return false;
+function holderAccess(
+  scope: TransferHolderScope,
+  t: TransferRow,
+  lineHolders: readonly LineHolder[],
+): HolderAccess {
+  if (scope === null) return 'full';
+  if (scope === 'none') return null;
+  const s = sidesOf(t);
+  const { id } = scope;
   if (scope.kind === 'mol') {
-    return t.ownerKind === 'mol' && (t.fromMolId === scope.id || t.toMolId === scope.id);
+    if (s.fromKind === 'mol' && s.fromMolId === id) return 'full';
+    if (s.toKind !== 'contractor' && s.toMolId === id) return 'full';
+    if (s.viaMolId === id) return 'full';
+    return lineHolders.some((l) => l.holderMolId === id) ? 'lines' : null;
   }
-  return t.ownerKind === 'contractor' && t.contractorCustomerId === scope.id;
+  if (s.fromContractorId === id || s.toContractorId === id) return 'full';
+  return lineHolders.some((l) => l.holderContractorId === id) ? 'lines' : null;
 }
 
-/** Заявка в скоупе пользователя: объекты (инспектор, наблюдатель) и держатель (member). */
-function visibleTo(actor: TransferActor, t: { fromSiteId: string; toSiteId: string } & HolderFields): boolean {
-  return inScope(transferSiteScope(actor), t) && inHolderScope(transferHolderScope(actor), t);
+type LineHolder = { holderMolId: string | null; holderContractorId: string | null };
+
+const ownLine = (scope: TransferHolderScope, l: LineHolder): boolean =>
+  scope === null ||
+  (scope !== 'none' &&
+    (scope.kind === 'mol' ? l.holderMolId === scope.id : l.holderContractorId === scope.id));
+
+/** Доступ к заявке: объекты (инспектор, наблюдатель) и держатель (member). */
+async function accessTo(db: DbOrTx, actor: TransferActor, t: TransferRow): Promise<HolderAccess> {
+  if (!inScope(transferSiteScope(actor), t)) return null;
+  const scope = transferHolderScope(actor);
+  if (scope === null) return 'full';
+  const holders = await db
+    .select({
+      holderMolId: transferItems.holderMolId,
+      holderContractorId: transferItems.holderContractorId,
+    })
+    .from(transferItems)
+    .where(eq(transferItems.transferId, t.id));
+  return holderAccess(scope, t, holders);
 }
 
 export const DECIDERS: ReadonlySet<AuthUser['role']> = new Set(['admin', 'manager']);
@@ -144,17 +187,22 @@ type NormalizedItem = {
   /** Склады (0173): ключ складской позиции и признак; null — строка не со склада. */
   sourceKey: string | null;
   purpose: DeliveryPurpose | null;
+  /** Стороны (0177): чья позиция, если отправитель — склад, и из какой части. */
+  holderMolId: string | null;
+  holderContractorId: string | null;
+  fromStorage: boolean;
+  /** Типы у отправителя — пишет сервер (evaluateStock), в сравнении правок не участвуют. */
+  typeCodes: MaterialType[] | null;
 };
 
-type NormalizedBody = {
-  ownerKind: 'mol' | 'contractor';
-  fromSiteId: string;
-  toSiteId: string;
-  fromMolId: string | null;
-  toMolId: string | null;
-  contractorCustomerId: string | null;
+export type NormalizedBody = {
+  sides: Sides;
+  /** Тело прежнего вида (ownerKind и МОЛ): строки к позициям не привязываются. */
+  legacy: boolean;
   comment: string | null;
   items: NormalizedItem[];
+  /** По строкам: клиент явно указал часть остатка подрядчика. */
+  storageGiven: boolean[];
 };
 
 /** '40.0000' → '40', '1.50' → '1.5': одно и то же количество — одна строка. */
@@ -167,16 +215,11 @@ export function canonQty(raw: string): string {
     .replace(/\.$/, '');
 }
 
-function normalizeBody(input: Omit<TransferCreate, 'id'>): NormalizedBody {
-  const ownerKind = input.ownerKind ?? 'mol';
+export function normalizeBody(input: Omit<TransferCreate, 'id'>): NormalizedBody {
   return {
-    ownerKind,
-    fromSiteId: input.fromSiteId,
-    toSiteId: input.toSiteId,
-    fromMolId: input.fromMolId ?? null,
-    toMolId: input.toMolId ?? null,
-    contractorCustomerId: ownerKind === 'contractor' ? (input.contractorCustomerId ?? null) : null,
+    ...sidesFromInput(input),
     comment: input.comment ?? null,
+    storageGiven: input.items.map((i) => i.fromStorage !== undefined),
     items: input.items.map((i) => ({
       id: i.id ?? null,
       itemKind: i.itemKind,
@@ -190,21 +233,48 @@ function normalizeBody(input: Omit<TransferCreate, 'id'>): NormalizedBody {
       comment: i.comment ?? null,
       sourceKey: i.sourceKey ?? null,
       purpose: i.purpose ?? null,
+      holderMolId: i.holder?.molId ?? null,
+      holderContractorId: i.holder?.contractorId ?? null,
+      fromStorage: i.fromStorage ?? false,
+      typeCodes: null,
     })),
   };
 }
 
 /**
- * Тело для хеша создания. Поля складов (0173) входят только непустыми: повтор создания,
- * отправленный до их появления, даёт тот же хеш, что и раньше.
+ * Тело для хеша создания — исходный запрос, до привязки строк к позициям. Тело прежнего
+ * вида даёт тот же хеш, что и до появления сторон (0177); поля складов (0173) входят
+ * только непустыми — повтор создания, отправленный до обновления сервера, узнаётся.
  */
-function hashView(body: NormalizedBody): unknown {
+function hashView(body: NormalizedBody): object {
+  const { sides } = body;
   return {
-    ...body,
-    items: body.items.map(({ sourceKey, purpose, ...rest }) => ({
-      ...rest,
-      ...(sourceKey !== null && { sourceKey }),
-      ...(purpose !== null && { purpose }),
+    ...(body.legacy
+      ? {
+          ...legacyOwnerOf(sides),
+          fromSiteId: sides.fromSiteId,
+          toSiteId: sides.toSiteId,
+          fromMolId: sides.fromMolId,
+          toMolId: sides.toMolId,
+        }
+      : { sides }),
+    comment: body.comment,
+    items: body.items.map((i) => ({
+      id: i.id,
+      itemKind: i.itemKind,
+      materialId: i.materialId,
+      assetId: i.assetId,
+      inventoryNumber: i.inventoryNumber,
+      serialNumber: i.serialNumber,
+      nameRaw: i.nameRaw,
+      unit: i.unit,
+      qty: i.qty,
+      comment: i.comment,
+      ...(i.sourceKey !== null && { sourceKey: i.sourceKey }),
+      ...(i.purpose !== null && { purpose: i.purpose }),
+      ...(i.holderMolId !== null && { holderMolId: i.holderMolId }),
+      ...(i.holderContractorId !== null && { holderContractorId: i.holderContractorId }),
+      ...(i.fromStorage && { fromStorage: true }),
     })),
   };
 }
@@ -225,24 +295,9 @@ function requestHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
 }
 
-async function validateMol(db: DbOrTx, id: string, label: string): Promise<void> {
-  const [row] = await db
-    .select({ isActive: responsiblePersons.isActive })
-    .from(responsiblePersons)
-    .where(eq(responsiblePersons.id, id))
-    .limit(1);
-  if (!row) throw new TransferError(400, 'mol_not_found', `${label}: МОЛ не найден`);
-  if (!row.isActive) throw new TransferError(400, 'mol_inactive', `${label}: МОЛ в архиве`);
-}
-
-async function validateBody(db: DbOrTx, b: NormalizedBody): Promise<void> {
-  if (b.fromSiteId === b.toSiteId) {
-    throw new TransferError(
-      400,
-      'same_site',
-      'Объект-получатель не может совпадать с объектом-отправителем',
-    );
-  }
+/** Проверить тело и привести стороны к применимому виду (sides.ts). */
+export async function validateBody(db: DbOrTx, body: NormalizedBody): Promise<ResolvedSides> {
+  const b = { ...body.sides, items: body.items };
   const siteRows = await db
     .select({ id: sites.id, isActive: sites.isActive })
     .from(sites)
@@ -256,25 +311,18 @@ async function validateBody(db: DbOrTx, b: NormalizedBody): Promise<void> {
     if (!row.isActive) throw new TransferError(400, 'site_inactive', `${label}: объект в архиве`);
   }
 
-  if (b.ownerKind === 'mol') {
-    if (!b.fromMolId || !b.toMolId) {
-      throw new TransferError(400, 'mol_required', 'Укажите МОЛ-отправителя и МОЛ-получателя');
-    }
-    await validateMol(db, b.fromMolId, 'Откуда');
-    await validateMol(db, b.toMolId, 'Куда');
-  } else {
-    if (!b.contractorCustomerId) {
-      throw new TransferError(400, 'contractor_required', 'Укажите подрядчика');
-    }
-    const [cc] = await db
-      .select({ id: customerCounterparties.id })
-      .from(customerCounterparties)
-      .where(eq(customerCounterparties.id, b.contractorCustomerId))
-      .limit(1);
-    if (!cc) throw new TransferError(400, 'contractor_not_found', 'Подрядчик не найден');
-    if (b.fromMolId) await validateMol(db, b.fromMolId, 'Откуда');
-    if (b.toMolId) await validateMol(db, b.toMolId, 'Куда');
-  }
+  const resolved = await resolveSides(db, {
+    sides: body.sides,
+    lines: body.items.map((i) => ({
+      holderMolId: i.holderMolId,
+      holderContractorId: i.holderContractorId,
+      fromStorage: i.fromStorage,
+    })),
+    legacy: body.legacy,
+    storageGiven: body.storageGiven,
+  });
+  body.sides = resolved.sides;
+  body.items = body.items.map((i, idx) => ({ ...i, ...resolved.lines[idx]! }));
 
   const ids = b.items.map((i) => i.id).filter((id): id is string => id !== null);
   if (new Set(ids).size !== ids.length) {
@@ -327,6 +375,91 @@ async function validateBody(db: DbOrTx, b: NormalizedBody): Promise<void> {
     if (found.length !== assetIds.length) {
       throw new TransferError(400, 'asset_not_found', 'ОС не найдено в справочнике');
     }
+  }
+  return resolved;
+}
+
+// ─── Остаток отправителя ────────────────────────────────────────────────────
+
+/** Строки для проверки остатка: держатель — начало первого движения. */
+export function stockLines(items: NormalizedItem[], movements: MovementRow[]): StockLine[] {
+  const first = new Map(movements.filter((m) => m.seq === 1).map((m) => [m.lineNo, m.from]));
+  return items.map((i, idx) => ({
+    holder: first.get(idx + 1)!.holder!,
+    fromStorage: first.get(idx + 1)!.storage,
+    itemKind: i.itemKind,
+    sourceKey: i.sourceKey,
+    inventoryNumber: i.inventoryNumber,
+    serialNumber: i.serialNumber,
+    nameRaw: i.nameRaw,
+    unit: i.unit,
+    purpose: i.purpose,
+    qty: i.qty,
+  }));
+}
+
+export type StockCheck = { lines: StockLine[]; stock: StockResult[] };
+
+/**
+ * Остаток отправителя под блокировкой: строкам записываются типы материала, введённые
+ * вручную привязываются к единственной подходящей позиции (у тела прежнего вида —
+ * нет). Хватает ли — решает вызывающий (assertEnough): на одном объекте это запрет,
+ * между объектами — предупреждение в форме.
+ */
+async function applyStock(
+  tx: Tx,
+  body: NormalizedBody,
+  movements: MovementRow[],
+  exceptTransferId: string,
+): Promise<StockCheck> {
+  const { fromSiteId } = body.sides;
+  const lines = stockLines(body.items, movements);
+  await lockStock(tx, lines.map((l) => l.holder), fromSiteId);
+  const stock = await evaluateStock(tx, { siteId: fromSiteId, lines, exceptTransferId });
+  const bind = !body.legacy || isSameSite(body.sides);
+  if (bind) assertUnambiguous(lines, stock);
+  await assertContractorsOnSite(tx, body, stock);
+  body.items = body.items.map((i, idx) => {
+    const r = stock[idx]!;
+    return {
+      ...i,
+      ...(bind && r.bound && { sourceKey: r.bound.sourceKey, purpose: r.bound.purpose }),
+      typeCodes: r.types.length ? r.types : null,
+    };
+  });
+  return { lines, stock };
+}
+
+/** Со склада объекта: позиция подрядчика — того, кто на этом объекте есть. */
+async function assertContractorsOnSite(
+  tx: Tx,
+  body: NormalizedBody,
+  stock: StockResult[],
+): Promise<void> {
+  const ids = [
+    ...new Set(
+      body.items.flatMap((i, idx) =>
+        i.holderContractorId && stock[idx]!.bound === null ? [i.holderContractorId] : [],
+      ),
+    ),
+  ];
+  if (!ids.length) return;
+  const linked = await tx.execute<{ id: string }>(sql`
+    SELECT ccs.customer_counterparty_id AS id FROM customer_counterparty_sites ccs
+     WHERE ccs.site_id = ${body.sides.fromSiteId}
+       AND ccs.customer_counterparty_id = ANY(${sql.param(ids)}::uuid[])
+       AND ${LINKED_KIND} IS NOT NULL`);
+  const ok = new Set([...linked].map((r) => r.id));
+  const bad = body.items.flatMap((i, idx) =>
+    i.holderContractorId && stock[idx]!.bound === null && !ok.has(i.holderContractorId) ? [idx + 1] : [],
+  );
+  if (bad.length) {
+    throw new TransferError(
+      400,
+      'holder_not_on_site',
+      `Подрядчика нет на объекте-отправителе. Строки: ${bad.join(', ')}`,
+      { lines: bad },
+    );
   }
 }
 
@@ -431,26 +564,22 @@ export async function storeState(tx: Tx, t: TransferRow, next: TransferState): P
     .where(eq(transfers.id, t.id));
 }
 
-/** Заявка есть и видна пользователю (объект откуда или куда — в его скоупе). */
+/** Заявка видна пользователю целиком (вложения): объект — в скоупе, member — сторона заявки. */
 export async function transferVisible(db: DbOrTx, id: string, actor: TransferActor): Promise<boolean> {
-  const [t] = await db
-    .select({
-      fromSiteId: transfers.fromSiteId,
-      toSiteId: transfers.toSiteId,
-      ownerKind: transfers.ownerKind,
-      fromMolId: transfers.fromMolId,
-      toMolId: transfers.toMolId,
-      contractorCustomerId: transfers.contractorCustomerId,
-    })
-    .from(transfers)
-    .where(eq(transfers.id, id))
-    .limit(1);
-  return !!t && visibleTo(actor, t);
+  const [t] = await db.select().from(transfers).where(eq(transfers.id, id)).limit(1);
+  return !!t && (await accessTo(db, actor, t)) === 'full';
+}
+
+/** Заявка, видимая целиком, без блокировки — для предпросмотра. */
+export async function transferRowFor(db: DbOrTx, id: string, actor: TransferActor): Promise<TransferRow> {
+  const [t] = await db.select().from(transfers).where(eq(transfers.id, id)).limit(1);
+  if (!t || (await accessTo(db, actor, t)) !== 'full') throw notFound();
+  return t;
 }
 
 export async function lockTransfer(tx: Tx, id: string, actor: TransferActor): Promise<TransferRow> {
   const [t] = await tx.select().from(transfers).where(eq(transfers.id, id)).for('update');
-  if (!t || !visibleTo(actor, t)) throw notFound();
+  if (!t || (await accessTo(tx, actor, t)) !== 'full') throw notFound();
   return t;
 }
 
@@ -500,6 +629,10 @@ async function insertItems(tx: Tx, transferId: string, items: NormalizedItem[]):
       comment: i.comment,
       sourceKey: i.sourceKey,
       purpose: i.purpose,
+      holderMolId: i.holderMolId,
+      holderContractorId: i.holderContractorId,
+      fromStorage: i.fromStorage,
+      typeCodes: i.typeCodes,
     })),
   );
 }
@@ -519,6 +652,9 @@ function contentKey(i: Omit<NormalizedItem, 'id'>): string {
     i.comment,
     i.sourceKey,
     i.purpose,
+    i.holderMolId,
+    i.holderContractorId,
+    i.fromStorage,
   ]);
 }
 
@@ -536,6 +672,8 @@ function rowToNormalized(r: ItemRow): NormalizedItem {
     comment: r.comment,
     sourceKey: r.sourceKey,
     purpose: r.purpose as DeliveryPurpose | null,
+    ...lineOf(r),
+    typeCodes: r.typeCodes,
   };
 }
 
@@ -549,16 +687,9 @@ function diffBody(
   next: NormalizedBody,
 ): { changed: boolean; items: NormalizedItem[]; details: Record<string, unknown> } {
   const header: string[] = [];
-  const pairs: [keyof NormalizedBody, unknown][] = [
-    ['ownerKind', t.ownerKind],
-    ['fromSiteId', t.fromSiteId],
-    ['toSiteId', t.toSiteId],
-    ['fromMolId', t.fromMolId],
-    ['toMolId', t.toMolId],
-    ['contractorCustomerId', t.contractorCustomerId],
-    ['comment', t.comment],
-  ];
-  for (const [k, v] of pairs) if (next[k] !== v) header.push(k);
+  const was = sidesOf(t);
+  for (const k of Object.keys(was) as (keyof Sides)[]) if (next.sides[k] !== was[k]) header.push(k);
+  if (next.comment !== t.comment) header.push('comment');
 
   const cur = current.map(rowToNormalized);
   const items = next.items.map((i, idx) => {
@@ -587,9 +718,99 @@ function diffBody(
   };
 }
 
+async function itemsOf(db: DbOrTx, transferId: string): Promise<ItemRow[]> {
+  return db
+    .select()
+    .from(transferItems)
+    .where(eq(transferItems.transferId, transferId))
+    .orderBy(asc(transferItems.lineNo));
+}
+
+/** Типы материала и привязка строк к позициям — после проверки остатка (applyStock). */
+async function storeStock(tx: Tx, items: NormalizedItem[]): Promise<void> {
+  const rows = JSON.stringify(
+    items.map((i) => ({ id: i.id, types: i.typeCodes, source_key: i.sourceKey, purpose: i.purpose })),
+  );
+  await tx.execute(sql`
+    UPDATE transfer_items ti SET type_codes = x.types, source_key = x.source_key, purpose = x.purpose
+      FROM jsonb_to_recordset(${rows}::text::jsonb) AS x(id uuid, types text[], source_key text, purpose text)
+     WHERE ti.id = x.id
+       AND (ti.type_codes, ti.source_key, ti.purpose) IS DISTINCT FROM (x.types, x.source_key, x.purpose::varchar)`);
+}
+
+/**
+ * Подтверждение передачи на одном объекте: остаток проверяется ещё раз — по
+ * подтверждённому количеству, свой резерв не считается.
+ */
+export async function checkStockAtReceipt(
+  tx: Tx,
+  t: TransferRow,
+  items: ItemRow[],
+  received: Map<string, string | null>,
+): Promise<void> {
+  const body = bodyOfRow(t, items);
+  const taken = body.items.filter((i) => Number(received.get(i.id!) ?? 0) > 0);
+  if (!taken.length) return;
+  const check: NormalizedBody = {
+    ...body,
+    legacy: false,
+    items: taken.map((i) => ({ ...i, qty: received.get(i.id!)! })),
+  };
+  const movements = await loadDraftMovements(tx, body.sides, check.items);
+  const { lines, stock } = await applyStock(tx, check, movements, t.id);
+  assertEnough(lines, stock);
+  await storeStock(tx, check.items);
+}
+
+/** Исправление в большую сторону: прибавку отправитель должен иметь в остатке. */
+export async function assertStockForMore(
+  tx: Tx,
+  t: TransferRow,
+  items: ItemRow[],
+  current: Map<string, string | null>,
+  next: Map<string, string | null>,
+): Promise<void> {
+  const extra = (id: string) => Number(next.get(id) ?? 0) - Number(current.get(id) ?? 0);
+  const body = bodyOfRow(t, items);
+  const more = body.items
+    .filter((i) => extra(i.id!) > 0)
+    .map((i) => ({ ...i, qty: canonQty(extra(i.id!).toFixed(4)) }));
+  if (!more.length) return;
+  const lines = stockLines(more, await loadDraftMovements(tx, body.sides, more));
+  assertEnough(lines, await evaluateStock(tx, { siteId: t.fromSiteId, lines }));
+}
+
 function isUniqueViolation(err: unknown): boolean {
   const e = err as { code?: string; cause?: { code?: string } };
   return e?.code === '23505' || e?.cause?.code === '23505';
+}
+
+/** Колонки сторон — вместе с полями прежнего вида для старых клиентов. */
+function sideColumns(s: Sides) {
+  return { ...s, ...legacyOwnerOf(s) };
+}
+
+function assertVersion(t: TransferRow, version: number | undefined): void {
+  if (version === t.version) return;
+  throw new TransferError(409, 'version_conflict', 'Заявку уже изменили — обновите карточку', {
+    serverVersion: t.version,
+  });
+}
+
+/** Версия карточки: на одном объекте обязательна, между объектами — если прислана. */
+export function assertFreshVersion(t: TransferRow, version: number | undefined): void {
+  if (version !== undefined || isSameSite(t)) assertVersion(t, version);
+}
+
+/** Тело заявки из БД — для повторной проверки при согласовании и подтверждении. */
+export function bodyOfRow(t: TransferRow, items: ItemRow[]): NormalizedBody {
+  return {
+    sides: sidesOf(t),
+    legacy: t.fromKind === null,
+    comment: t.comment,
+    items: items.map(rowToNormalized),
+    storageGiven: items.map(() => true),
+  };
 }
 
 // ─── Команды ────────────────────────────────────────────────────────────────
@@ -605,20 +826,15 @@ export async function createTransfer(
   actor: TransferActor,
 ): Promise<CommandResult> {
   const body = normalizeBody(input);
-  const hash = requestHash({ id: input.id, ...(hashView(body) as object) });
-  await validateBody(db, body);
+  const hash = requestHash({ id: input.id, ...hashView(body) });
+  const { movements } = await validateBody(db, body);
   try {
     return await db.transaction(async (tx) => {
       const inserted = await tx
         .insert(transfers)
         .values({
           id: input.id,
-          ownerKind: body.ownerKind,
-          fromSiteId: body.fromSiteId,
-          toSiteId: body.toSiteId,
-          fromMolId: body.fromMolId,
-          toMolId: body.toMolId,
-          contractorCustomerId: body.contractorCustomerId,
+          ...sideColumns(body.sides),
           comment: body.comment,
           createdByUserId: actor.id,
           createRequestHash: hash,
@@ -639,6 +855,8 @@ export async function createTransfer(
           'Перемещение с этим id уже создано с другим содержимым',
         );
       }
+      const check = await applyStock(tx, body, movements, input.id);
+      if (isSameSite(body.sides)) assertEnough(check.lines, check.stock);
       await insertItems(tx, input.id, body.items);
       await appendTransferEvent(tx, {
         transferId: input.id,
@@ -646,7 +864,7 @@ export async function createTransfer(
         event: 'created',
         source: 'portal',
         actorUserId: actor.id,
-        molId: body.fromMolId,
+        molId: body.sides.fromMolId,
         details: { items: body.items.length },
       });
       return { id: input.id, changed: true };
@@ -666,7 +884,7 @@ export async function updateTransfer(
   actor: TransferActor,
 ): Promise<CommandResult> {
   const body = normalizeBody(input);
-  await validateBody(db, body);
+  const { movements } = await validateBody(db, body);
   try {
     return await db.transaction(async (tx) => {
       const t = await lockTransfer(tx, id, actor);
@@ -685,19 +903,24 @@ export async function updateTransfer(
           'По заявке уже есть отгрузка или приёмка — править её нельзя',
         );
       }
+      if (body.sides.fromSiteId !== t.fromSiteId || body.sides.toSiteId !== t.toSiteId) {
+        throw new TransferError(
+          409,
+          'sites_locked',
+          'Объекты у созданной заявки не меняются — отмените её и создайте заново',
+        );
+      }
       const current = await tx
         .select()
         .from(transferItems)
         .where(eq(transferItems.transferId, id))
         .orderBy(asc(transferItems.lineNo));
+      const check = await applyStock(tx, body, movements, id);
       const diff = diffBody(t, current, body);
       // Повтор уже применённой правки — не правка, даже со старой версией.
       if (!diff.changed) return { id, changed: false };
-      if (input.baseVersion !== t.version) {
-        throw new TransferError(409, 'version_conflict', 'Заявку уже изменили — обновите карточку', {
-          serverVersion: t.version,
-        });
-      }
+      assertVersion(t, input.baseVersion);
+      if (isSameSite(t)) assertEnough(check.lines, check.stock);
       const version = t.version + 1;
       const resetApproval = t.approvedAt !== null;
       await tx.delete(transferItems).where(eq(transferItems.transferId, id));
@@ -705,12 +928,7 @@ export async function updateTransfer(
       await tx
         .update(transfers)
         .set({
-          ownerKind: body.ownerKind,
-          fromSiteId: body.fromSiteId,
-          toSiteId: body.toSiteId,
-          fromMolId: body.fromMolId,
-          toMolId: body.toMolId,
-          contractorCustomerId: body.contractorCustomerId,
+          ...sideColumns(body.sides),
           comment: body.comment,
           ...(resetApproval && { approvedAt: null, approvedByUserId: null }),
           version,
@@ -756,7 +974,6 @@ export async function approveTransfer(
   input: TransferApprove,
   actor: TransferActor,
 ): Promise<CommandResult> {
-  if (input.toMolId) await validateMol(db, input.toMolId, 'Куда');
   return db.transaction(async (tx) => {
     const t = await lockTransfer(tx, id, actor);
     if (t.rejectedAt || t.cancelledAt) {
@@ -770,20 +987,71 @@ export async function approveTransfer(
     if (facts.delivery?.statusCode === 'confirmed_mol') {
       throw new TransferError(409, 'already_received', 'Перемещение уже принято');
     }
-    let toMolId = t.toMolId;
-    let toMolChanged: { from: string | null; to: string } | null = null;
-    if (input.toMolId && input.toMolId !== t.toMolId) {
-      if (t.ownerKind !== 'mol') {
+    assertFreshVersion(t, input.version);
+
+    const present = factsPresent(facts);
+    const body = bodyOfRow(t, await itemsOf(tx, id));
+    const was = body.sides;
+    const next: Sides = { ...was };
+    if (input.toMolId) {
+      if (was.toKind === 'contractor') {
         throw new TransferError(400, 'mol_not_applicable', 'У материалов подрядчика МОЛ не указывается');
       }
-      toMolChanged = { from: t.toMolId, to: input.toMolId };
-      toMolId = input.toMolId;
+      next.toMolId = input.toMolId;
     }
+    if (input.viaMolId && was.viaCentral) next.viaMolId = input.viaMolId;
+    if (input.centralCustody && was.centralCustody && input.centralCustody !== was.centralCustody) {
+      if (present) {
+        throw new TransferError(
+          409,
+          'transfer_has_facts',
+          'Груз уже в пути — изменить, за кем он числится, нельзя',
+        );
+      }
+      next.centralCustody = input.centralCustody;
+    }
+    const sidesChanged = (Object.keys(was) as (keyof Sides)[]).some((k) => was[k] !== next[k]);
+    // Стороны проверяются заново, когда их меняют или когда по ним пойдут движения: у
+    // заявки прежнего вида без уточнений согласование работает как раньше.
+    if (sidesChanged || !body.legacy) {
+      const resolved = await resolveSides(tx, {
+        sides: next,
+        lines: body.items,
+        legacy: body.legacy,
+      });
+      if (resolved.molMissing) {
+        throw new TransferError(
+          400,
+          'warehouse_mol_required',
+          'Укажите МОЛ, который принимает материал на Центральный склад',
+          { field: resolved.molMissing === 'to' ? 'toMolId' : 'viaMolId' },
+        );
+      }
+      body.sides = resolved.sides;
+    }
+    const movements = await loadDraftMovements(tx, body.sides, body.items);
+    // Типы — на момент согласования; по уже уехавшему грузу они не меняются.
+    if (!present && body.items.length) {
+      const legacyBody = { ...body, legacy: !isSameSite(t) };
+      const check = await applyStock(tx, legacyBody, movements, id);
+      if (isSameSite(t)) assertEnough(check.lines, check.stock);
+      await storeStock(tx, legacyBody.items);
+    }
+    const change = (k: 'toMolId' | 'viaMolId' | 'centralCustody') =>
+      was[k] !== body.sides[k] ? { from: was[k], to: body.sides[k] } : null;
     const now = new Date();
     const version = t.version + 1;
     await tx
       .update(transfers)
-      .set({ approvedAt: now, approvedByUserId: actor.id, toMolId, version, updatedAt: now })
+      .set({
+        approvedAt: now,
+        approvedByUserId: actor.id,
+        toMolId: body.sides.toMolId,
+        viaMolId: body.sides.viaMolId,
+        centralCustody: body.sides.centralCustody,
+        version,
+        updatedAt: now,
+      })
       .where(eq(transfers.id, id));
     await appendTransferEvent(tx, {
       transferId: id,
@@ -791,8 +1059,13 @@ export async function approveTransfer(
       event: 'approved',
       source: 'portal',
       actorUserId: actor.id,
-      molId: toMolId,
-      details: { toMolChanged, afterFacts: factsPresent(facts) },
+      molId: body.sides.toMolId,
+      details: {
+        toMolChanged: change('toMolId'),
+        ...(change('viaMolId') && { viaMolChanged: change('viaMolId') }),
+        ...(change('centralCustody') && { custodyChanged: change('centralCustody') }),
+        afterFacts: present,
+      },
     });
     await storeState(tx, t, stateOf({ ...t, approvedAt: now }, facts));
     return { id, changed: true };
@@ -924,6 +1197,14 @@ async function molNames(db: DbOrTx, ids: (string | null)[]): Promise<NameMap> {
   return new Map(rows.map((r) => [r.id, r.fullName]));
 }
 
+/** «mol:<id>» с именем — в DTO держателя; операционных контрагентов в движениях нет. */
+function toHolder(ref: string, name: string | undefined): TransferHolder {
+  const h = parseHolder(ref)!;
+  return { kind: h.kind === 'mol' ? 'mol' : 'contractor', id: h.id, name: name ?? '—' };
+}
+
+const refOf = (c: { id: string; name: string } | null) => (c ? { id: c.id, name: c.name } : null);
+
 const ref = (id: string | null, names: NameMap) =>
   id ? { id, name: names.get(id) ?? '—' } : null;
 
@@ -960,6 +1241,20 @@ async function qtyByItem(
   return { byItem, unlinked };
 }
 
+/** Предупреждение о нехватке действует, пока приёмку после него не поправили. */
+function hasOpenWarning(events: { event: string; source: string }[]): boolean {
+  const last = (test: (e: { event: string; source: string }) => boolean) =>
+    events.reduce((at, e, i) => (test(e) ? i : at), -1);
+  return (
+    last((e) => e.event === 'stock_warning') >
+    last(
+      (e) =>
+        (e.event === 'receipt_updated' && e.source === 'portal') ||
+        ['reverted', 'primary_changed', 'corrected', 'revoked'].includes(e.event),
+    )
+  );
+}
+
 function allowedActionsFor(
   actor: TransferActor,
   t: TransferRow,
@@ -977,6 +1272,8 @@ function allowedActionsFor(
     approve: !closed && t.approvedAt === null && state !== 'received' && decider && !author,
     reject: state === 'requested' && decider && !author,
     cancel: !closed && !present && (author || decider) && memberOk,
+    correct: !closed && decider && isSameSite(t) && state === 'received',
+    revoke: !closed && decider && isSameSite(t) && state === 'received',
   };
 }
 
@@ -986,9 +1283,13 @@ export async function loadTransferCard(
   actor: TransferActor,
 ): Promise<Transfer | null> {
   const [t] = await db.select().from(transfers).where(eq(transfers.id, id)).limit(1);
-  if (!t || !visibleTo(actor, t)) return null;
+  if (!t) return null;
+  const access = await accessTo(db, actor, t);
+  if (!access) return null;
+  const scope = transferHolderScope(actor);
+  const sides = sidesOf(t);
 
-  const [siteRows, items, facts, events, attachments] = await Promise.all([
+  const [siteRows, allItems, facts, events, attachments, allMovements] = await Promise.all([
     db
       .select({ id: sites.id, code: sites.code, name: sites.name })
       .from(sites)
@@ -1009,7 +1310,12 @@ export async function loadTransferCard(
       .from(transferAttachments)
       .where(and(eq(transferAttachments.transferId, id), isNull(transferAttachments.deletedAt)))
       .orderBy(asc(transferAttachments.createdAt)),
+    loadMovements(db, id),
   ]);
+  // Держатель отдельных строк склада видит только их: чужие строки и файлы — нет.
+  const items = access === 'full' ? allItems : allItems.filter((i) => ownLine(scope, lineOf(i)));
+  const visibleIds = new Set(items.map((i) => i.id));
+  const movements = allMovements.filter((m) => visibleIds.has(m.itemId!));
   const dupRows = [
     ...(await db.execute<{
       side: 'shipment' | 'delivery';
@@ -1026,7 +1332,18 @@ export async function loadTransferCard(
        WHERE d.transfer_id = ${id} AND d.transfer_duplicate AND d.pending_deletion_at IS NULL
       ORDER BY 3`)),
   ];
-  const [shipped, received, uNames, mNames, contractor, dupQty] = await Promise.all([
+  const lineHolder = (i: ItemRow) =>
+    i.holderMolId ? `mol:${i.holderMolId}` : i.holderContractorId ? `contractor:${i.holderContractorId}` : null;
+  const holderRefs = [
+    ...items.map(lineHolder),
+    ...movements.flatMap((m) => [m.from.holder, m.to.holder]),
+  ].filter((v): v is string => v !== null);
+  const contractorIds = [
+    ...new Set(
+      [sides.fromContractorId, sides.toContractorId, t.contractorCustomerId].filter((v): v is string => !!v),
+    ),
+  ];
+  const [shipped, received, uNames, mNames, contractors, dupQty, holderNames] = await Promise.all([
     qtyByItem(db, 'shipment', facts.shipment?.id ?? null),
     qtyByItem(db, 'delivery', facts.delivery?.id ?? null),
     userNames(
@@ -1041,20 +1358,29 @@ export async function loadTransferCard(
       ],
       actor.role === 'member',
     ),
-    molNames(db, [t.fromMolId, t.toMolId, ...events.map((e) => e.molId)]),
-    t.contractorCustomerId
+    molNames(db, [t.fromMolId, t.toMolId, t.viaMolId, ...events.map((e) => e.molId)]),
+    contractorIds.length
       ? db
-          .select({ id: customerCounterparties.id, name: customerCounterparties.name })
+          .select({
+            id: customerCounterparties.id,
+            name: customerCounterparties.name,
+            inn: customerCounterparties.inn,
+          })
           .from(customerCounterparties)
-          .where(eq(customerCounterparties.id, t.contractorCustomerId))
-          .limit(1)
+          .where(inArray(customerCounterparties.id, contractorIds))
       : Promise.resolve([]),
     Promise.all(dupRows.map((d) => qtyByItem(db, d.side, d.id))),
+    loadHolderNames(db, [...new Set(holderRefs)]),
   ]);
   const site = (sid: string) => {
     const s = siteRows.find((r) => r.id === sid);
     return { id: sid, code: s?.code ?? '—', name: s?.name ?? '—' };
   };
+  const contractorRef = (cid: string | null) => {
+    const c = contractors.find((x) => x.id === cid);
+    return c ? { id: c.id, name: c.name, inn: c.inn } : null;
+  };
+  const holderDto = (h: string | null) => (h ? toHolder(h, holderNames.get(h)?.name) : null);
   const state = stateOf(t, facts);
   const itemDtos: TransferItem[] = items.map((i) => ({
     id: i.id,
@@ -1072,6 +1398,9 @@ export async function loadTransferCard(
     receivedQty: received.byItem.get(i.id) ?? null,
     sourceKey: i.sourceKey,
     purpose: i.purpose as DeliveryPurpose | null,
+    holder: holderDto(lineHolder(i)),
+    fromStorage: i.fromStorage,
+    types: i.typeCodes ?? [],
   }));
   const discrepancy =
     state === 'received' &&
@@ -1093,6 +1422,23 @@ export async function loadTransferCard(
   const card: Transfer = {
     id: t.id,
     displayId: t.displayId,
+    from: {
+      kind: sides.fromKind,
+      site: site(t.fromSiteId),
+      mol: sides.fromKind === 'mol' ? ref(t.fromMolId, mNames) : null,
+      contractor: contractorRef(sides.fromContractorId),
+    },
+    to: {
+      kind: sides.toKind,
+      site: site(t.toSiteId),
+      mol: sides.toKind === 'contractor' ? null : ref(t.toMolId, mNames),
+      contractor: contractorRef(sides.toContractorId),
+    },
+    sameSite: isSameSite(t),
+    viaCentral: t.viaCentral,
+    viaSite: t.viaSiteId ? site(t.viaSiteId) : null,
+    viaMol: ref(t.viaMolId, mNames),
+    centralCustody: t.centralCustody,
     ownerKind: t.ownerKind,
     state,
     flags: {
@@ -1101,12 +1447,13 @@ export async function loadTransferCard(
       discrepancy,
       autoShipment: facts.shipment?.auto ?? false,
       hasDuplicate: facts.hasDuplicate,
+      stockWarning: hasOpenWarning(events),
     },
     fromSite: site(t.fromSiteId),
     toSite: site(t.toSiteId),
     fromMol: ref(t.fromMolId, mNames),
     toMol: ref(t.toMolId, mNames),
-    contractor: contractor[0] ? { id: contractor[0].id, name: contractor[0].name } : null,
+    contractor: refOf(contractorRef(t.contractorCustomerId)),
     comment: t.comment,
     createdBy: ref(t.createdByUserId, uNames),
     createdAt: iso(t.createdAt)!,
@@ -1130,7 +1477,15 @@ export async function loadTransferCard(
       qty: Object.fromEntries(dupQty[i]!.byItem),
     })),
     items: itemDtos,
-    attachments: attachments.map((a) => ({
+    movements: movements.map((m) => ({
+      seq: m.seq,
+      kind: m.kind,
+      transferItemId: m.itemId!,
+      lineNo: m.lineNo,
+      from: { ...m.from, holder: holderDto(m.from.holder) },
+      to: { ...m.to, holder: holderDto(m.to.holder) },
+    })),
+    attachments: (access === 'full' ? attachments : []).map((a) => ({
       id: a.id,
       fileName: a.fileName,
       mime: a.mime,
@@ -1156,6 +1511,13 @@ function memberView(c: Transfer): Transfer {
   return {
     id: c.id,
     displayId: c.displayId,
+    from: c.from,
+    to: c.to,
+    sameSite: c.sameSite,
+    viaCentral: c.viaCentral,
+    viaSite: c.viaSite,
+    viaMol: c.viaMol,
+    centralCustody: c.centralCustody,
     ownerKind: c.ownerKind,
     state: c.state,
     flags: { ...c.flags, hasDuplicate: false },
@@ -1181,6 +1543,7 @@ function memberView(c: Transfer): Transfer {
     delivery: c.delivery,
     duplicates: [],
     items: c.items,
+    movements: c.movements,
     attachments: c.attachments,
     events: c.events.map((e) => ({ ...e, shipmentId: null, deliveryId: null, details: {} })),
     allowedActions: c.allowedActions,
@@ -1200,6 +1563,7 @@ type ListRow = {
   fact_after_close: boolean;
   auto_shipment: boolean;
   has_duplicate: boolean;
+  stock_warning: boolean;
   discrepancy: boolean;
   from_site_id: string;
   from_site_code: string;
@@ -1213,6 +1577,19 @@ type ListRow = {
   to_mol_name: string | null;
   contractor_id: string | null;
   contractor_name: string | null;
+  from_kind: Sides['fromKind'];
+  to_kind: Sides['toKind'];
+  from_contractor_id: string | null;
+  from_contractor_name: string | null;
+  from_contractor_inn: string | null;
+  to_contractor_id: string | null;
+  to_contractor_name: string | null;
+  to_contractor_inn: string | null;
+  via_central: boolean;
+  via_site_id: string | null;
+  via_mol_id: string | null;
+  via_mol_name: string | null;
+  central_custody: Sides['centralCustody'];
   created_by_id: string | null;
   created_by_name: string | null;
   items_count: string | number;
@@ -1222,6 +1599,39 @@ type ListRow = {
   last_actor_id: string | null;
   last_actor_name: string | null;
 };
+
+const SIDE = sideSql();
+
+/** Держатель — сторона заявки (отправитель, получатель или МОЛ склада), а не её строки. */
+function sideHolderSql(h: { kind: 'mol' | 'contractor'; id: string }): SQL {
+  return h.kind === 'mol'
+    ? sql`((${SIDE.fromKind} = 'mol' AND t.from_mol_id = ${h.id})
+        OR (${SIDE.toKind} <> 'contractor' AND t.to_mol_id = ${h.id})
+        OR t.via_mol_id = ${h.id})`
+    : sql`(${SIDE.fromContractorId} = ${h.id} OR ${SIDE.toContractorId} = ${h.id})`;
+}
+
+/** Держатель строки склада (i — transfer_items). */
+const lineHolderSql = (h: { kind: 'mol' | 'contractor'; id: string }): SQL =>
+  h.kind === 'mol' ? sql`i.holder_mol_id = ${h.id}` : sql`i.holder_contractor_id = ${h.id}`;
+
+/**
+ * Какие строки заявки видны пользователю (i — transfer_items): Пользователю, который не
+ * сторона заявки, — только его собственные. Тем же условием считаются позиции и ищется
+ * материал: по чужой строке заявку не найти.
+ */
+function visibleLineSql(actor: TransferActor): SQL {
+  const scope = transferHolderScope(actor);
+  if (scope === null) return sql`true`;
+  if (scope === 'none') return sql`false`;
+  return sql`(COALESCE(${sideHolderSql(scope)}, false) OR ${lineHolderSql(scope)})`;
+}
+
+function lineTypeSql(type: NonNullable<TransferListQuery['type']>): SQL {
+  if (type === 'asset' || type === 'material') return sql`i.item_kind = ${type}`;
+  if (type === 'none') return sql`COALESCE(cardinality(i.type_codes), 0) = 0`;
+  return sql`${type} = ANY(i.type_codes)`;
+}
 
 function listWhere(q: TransferListQuery, actor: TransferActor): SQL {
   const conds: SQL[] = [];
@@ -1233,16 +1643,35 @@ function listWhere(q: TransferListQuery, actor: TransferActor): SQL {
         : sql`false`,
     );
   }
-  // Пользователь (member): только заявки своего держателя.
-  const holder = transferHolderScope(actor);
-  if (holder === 'none') conds.push(sql`false`);
-  else if (holder?.kind === 'mol') {
-    conds.push(
-      sql`(t.owner_kind = 'mol' AND (t.from_mol_id = ${holder.id} OR t.to_mol_id = ${holder.id}))`,
-    );
-  } else if (holder?.kind === 'contractor') {
-    conds.push(sql`(t.owner_kind = 'contractor' AND t.contractor_customer_id = ${holder.id})`);
+  const visibleLine = visibleLineSql(actor);
+  const hasLine = (...cs: SQL[]) =>
+    sql`EXISTS (SELECT 1 FROM transfer_items i WHERE i.transfer_id = t.id AND ${sql.join([visibleLine, ...cs], sql` AND `)})`;
+  // Пользователь (member): заявки, где его держатель — сторона или владелец строки.
+  const own = transferHolderScope(actor);
+  if (own === 'none') conds.push(sql`false`);
+  else if (own) conds.push(sql`(${sideHolderSql(own)} OR ${hasLine(lineHolderSql(own))})`);
+  // «Кто», «Материал» и «Тип» — вместе по одной строке: «кабель» + «ОС» не найдёт заявку,
+  // где кабель — материал, а ОС — другая строка.
+  const who = q.holder ? parseHolder(q.holder) : null;
+  if (q.holder && (!who || who.kind === 'contractor_op')) conds.push(sql`false`);
+  else {
+    const h = who as { kind: 'mol' | 'contractor'; id: string } | null;
+    const line: SQL[] = [];
+    if (q.item) line.push(sql`i.name_raw ILIKE ${`%${escapeLike(q.item)}%`}`);
+    if (q.type) line.push(lineTypeSql(q.type));
+    if (line.length) {
+      if (h) line.push(sql`(COALESCE(${sideHolderSql(h)}, false) OR ${lineHolderSql(h)})`);
+      conds.push(hasLine(...line));
+    } else if (h) {
+      conds.push(sql`(${sideHolderSql(h)} OR ${hasLine(lineHolderSql(h))})`);
+    }
   }
+  if (q.central) {
+    const at = (col: SQL) => (q.siteId ? sql`AND ${col} = ${q.siteId}` : sql``);
+    conds.push(sql`((${SIDE.fromKind} = 'central' ${at(sql`t.from_site_id`)})
+      OR (${SIDE.toKind} = 'central' ${at(sql`t.to_site_id`)}))`);
+  }
+  if (q.viaCentral) conds.push(sql`t.via_central`);
   if (q.siteId) {
     if (q.direction === 'incoming') conds.push(sql`t.to_site_id = ${q.siteId}`);
     else if (q.direction === 'outgoing') conds.push(sql`t.from_site_id = ${q.siteId}`);
@@ -1262,8 +1691,10 @@ function listWhere(q: TransferListQuery, actor: TransferActor): SQL {
       ${num ? sql`t.display_id = ${Number(num[1])} OR` : sql``}
       EXISTS (SELECT 1 FROM sites s WHERE s.id IN (t.from_site_id, t.to_site_id)
               AND (s.name ILIKE ${like} OR s.code ILIKE ${like}))
-      OR EXISTS (SELECT 1 FROM responsible_persons rp WHERE rp.id IN (t.from_mol_id, t.to_mol_id)
+      OR EXISTS (SELECT 1 FROM responsible_persons rp WHERE rp.id IN (t.from_mol_id, t.to_mol_id, t.via_mol_id)
               AND rp.full_name ILIKE ${like})
+      OR EXISTS (SELECT 1 FROM customer_counterparties cc
+              WHERE cc.id IN (${SIDE.fromContractorId}, ${SIDE.toContractorId}) AND cc.name ILIKE ${like})
     )`);
   }
   return conds.length ? sql.join(conds, sql` AND `) : sql`true`;
@@ -1275,6 +1706,7 @@ export async function listTransfers(
   actor: TransferActor,
 ): Promise<TransferListResponse> {
   const where = listWhere(q, actor);
+  const visibleLine = visibleLineSql(actor);
   // Пользователю — без почт сотрудников: пустое ФИО подписывается «Сотрудник».
   const emailOr = (col: SQL) => (actor.role === 'member' ? sql`${NO_EMAIL_NAME}` : col);
   const totalRows = await db.execute<{ n: string }>(
@@ -1292,6 +1724,13 @@ export async function listTransfers(
                AND s.pending_deletion_at IS NULL)
        OR EXISTS (SELECT 1 FROM deliveries d WHERE d.transfer_id = t.id AND d.transfer_duplicate
                AND d.pending_deletion_at IS NULL)) AS has_duplicate,
+      -- То же правило, что hasOpenWarning: предупреждение новее последней правки приёмки.
+      EXISTS (SELECT 1 FROM transfer_events w WHERE w.transfer_id = t.id AND w.event = 'stock_warning'
+               AND NOT EXISTS (SELECT 1 FROM transfer_events n
+                                WHERE n.transfer_id = t.id AND n.id > w.id
+                                  AND ((n.event = 'receipt_updated' AND n.source = 'portal')
+                                    OR n.event IN ('reverted', 'primary_changed', 'corrected', 'revoked')))
+             ) AS stock_warning,
       (t.state = 'received' AND (
         EXISTS (
           SELECT 1 FROM transfer_items i
@@ -1301,7 +1740,7 @@ export async function listTransfers(
             WHERE di.transfer_item_id = i.id AND d.transfer_id = t.id
               AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
           ) r ON true
-          WHERE i.transfer_id = t.id AND coalesce(r.q, 0) <> i.qty)
+          WHERE i.transfer_id = t.id AND ${visibleLine} AND coalesce(r.q, 0) <> i.qty)
         OR EXISTS (
           SELECT 1 FROM delivery_items di JOIN deliveries d ON d.id = di.delivery_id
           WHERE d.transfer_id = t.id AND d.pending_deletion_at IS NULL AND NOT d.transfer_duplicate
@@ -1312,9 +1751,13 @@ export async function listTransfers(
       fm.id AS from_mol_id, fm.full_name AS from_mol_name,
       tm.id AS to_mol_id, tm.full_name AS to_mol_name,
       cc.id AS contractor_id, cc.name AS contractor_name,
+      ${SIDE.fromKind} AS from_kind, ${SIDE.toKind} AS to_kind,
+      fc.id AS from_contractor_id, fc.name AS from_contractor_name, fc.inn AS from_contractor_inn,
+      tc.id AS to_contractor_id, tc.name AS to_contractor_name, tc.inn AS to_contractor_inn,
+      t.via_central, t.via_site_id, vm.id AS via_mol_id, vm.full_name AS via_mol_name, t.central_custody,
       cu.id AS created_by_id, coalesce(nullif(btrim(cu.full_name), ''), ${emailOr(sql`cu.email`)}) AS created_by_name,
-      (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id) AS items_count,
-      (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id
+      (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id AND ${visibleLine}) AS items_count,
+      (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id AND ${visibleLine}
          AND i.item_kind = 'asset') AS assets_count,
       le.event AS last_event, le.occurred_at AS last_event_at,
       le.actor_id AS last_actor_id, le.actor_name AS last_actor_name
@@ -1324,6 +1767,9 @@ export async function listTransfers(
     LEFT JOIN responsible_persons fm ON fm.id = t.from_mol_id
     LEFT JOIN responsible_persons tm ON tm.id = t.to_mol_id
     LEFT JOIN customer_counterparties cc ON cc.id = t.contractor_customer_id
+    LEFT JOIN customer_counterparties fc ON fc.id = ${SIDE.fromContractorId}
+    LEFT JOIN customer_counterparties tc ON tc.id = ${SIDE.toContractorId}
+    LEFT JOIN responsible_persons vm ON vm.id = t.via_mol_id
     LEFT JOIN users cu ON cu.id = t.created_by_user_id
     LEFT JOIN LATERAL (
       SELECT e.event, e.occurred_at, u.id AS actor_id,
@@ -1348,6 +1794,32 @@ export async function listTransfers(
   const items: TransferListItem[] = [...rows].map((r) => ({
     id: r.id,
     displayId: Number(r.display_id),
+    from: {
+      kind: r.from_kind,
+      site: { id: r.from_site_id, code: r.from_site_code, name: r.from_site_name },
+      mol: r.from_kind === 'mol' && r.from_mol_id ? { id: r.from_mol_id, name: r.from_mol_name ?? '—' } : null,
+      contractor: r.from_contractor_id
+        ? { id: r.from_contractor_id, name: r.from_contractor_name ?? '—', inn: r.from_contractor_inn }
+        : null,
+    },
+    to: {
+      kind: r.to_kind,
+      site: { id: r.to_site_id, code: r.to_site_code, name: r.to_site_name },
+      mol: r.to_kind !== 'contractor' && r.to_mol_id ? { id: r.to_mol_id, name: r.to_mol_name ?? '—' } : null,
+      contractor: r.to_contractor_id
+        ? { id: r.to_contractor_id, name: r.to_contractor_name ?? '—', inn: r.to_contractor_inn }
+        : null,
+    },
+    sameSite: r.from_site_id === r.to_site_id,
+    viaCentral: r.via_central,
+    viaSite:
+      r.via_site_id === null
+        ? null
+        : r.via_site_id === r.from_site_id
+          ? { id: r.from_site_id, code: r.from_site_code, name: r.from_site_name }
+          : { id: r.to_site_id, code: r.to_site_code, name: r.to_site_name },
+    viaMol: r.via_mol_id ? { id: r.via_mol_id, name: r.via_mol_name ?? '—' } : null,
+    centralCustody: r.central_custody,
     ownerKind: r.owner_kind,
     state: r.state,
     flags: {
@@ -1356,6 +1828,7 @@ export async function listTransfers(
       discrepancy: r.discrepancy,
       autoShipment: r.auto_shipment,
       hasDuplicate: r.has_duplicate,
+      stockWarning: r.stock_warning,
     },
     fromSite: { id: r.from_site_id, code: r.from_site_code, name: r.from_site_name },
     toSite: { id: r.to_site_id, code: r.to_site_code, name: r.to_site_name },
