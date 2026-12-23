@@ -48,6 +48,7 @@ import {
   loadHolderNames,
   loadHolders,
   loadPositions,
+  NO_TYPE_COUNTS,
   loadTrail,
   loadUnmatched,
   type LedgerFilter,
@@ -225,6 +226,7 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
         sites: [],
         items: [],
         total: 0,
+        typeCounts: NO_TYPE_COUNTS,
         unmatched: [],
       };
       if (!st.start) return empty;
@@ -238,13 +240,14 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
           q: req.query.q,
           purpose: req.query.purpose,
           assetsOnly: req.query.assetsOnly,
+          type: req.query.type,
           includeZero: req.query.includeZero,
           limit: req.query.limit,
           offset: req.query.offset,
         }),
         loadUnmatched(app.db, f),
       ]);
-      return { ...empty, sites: pos.sites, items: pos.items, total: pos.total, unmatched };
+      return { ...empty, sites: pos.sites, items: pos.items, total: pos.total, typeCounts: pos.typeCounts, unmatched };
     },
   );
 
@@ -291,6 +294,7 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       sites: [],
       items: [],
       total: 0,
+      typeCounts: NO_TYPE_COUNTS,
       unmatched: [],
       anchor: null,
     };
@@ -309,6 +313,7 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
         q: req.query.q,
         purpose: req.query.purpose,
         assetsOnly: req.query.assetsOnly,
+        type: req.query.type,
         includeZero: req.query.includeZero,
         limit: req.query.limit,
         offset: req.query.offset,
@@ -316,7 +321,7 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       loadUnmatched(app.db, f),
       loadAnchor(h, st.start, b.end),
     ]);
-    return { ...base, sites: pos.sites, items: pos.items, total: pos.total, unmatched, anchor };
+    return { ...base, sites: pos.sites, items: pos.items, total: pos.total, typeCounts: pos.typeCounts, unmatched, anchor };
   }
 
   /** Действующая загрузка держателя на момент end. */

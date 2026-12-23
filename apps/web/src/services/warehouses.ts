@@ -10,6 +10,7 @@ import type {
   WarehouseSettings,
   WarehouseTrailResponse,
   WarehouseTransferOptions,
+  WarehouseTypeFilter,
   WarehouseUpload,
   WarehouseUploadCreateInput,
   WarehouseUploadParseResponse,
@@ -25,7 +26,7 @@ export type PositionsFilter = DateOrPeriod & {
   siteId?: string[];
   q?: string;
   purpose?: string;
-  assetsOnly?: boolean;
+  type?: WarehouseTypeFilter;
   includeZero?: boolean;
   limit?: number;
   offset?: number;

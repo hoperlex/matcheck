@@ -1,9 +1,15 @@
 // Общие части экранов «Склады» и материалов держателя.
 
-import { DatePicker, Popover, Segmented, Space, Tag, Tooltip, Typography } from 'antd';
+import { DatePicker, Popover, Segmented, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
 import type { ReactNode } from 'react';
+import {
+  MATERIAL_TYPE_LABELS,
+  WAREHOUSE_TYPE_FILTERS,
+  type MaterialType,
+  type WarehouseTypeFilter,
+} from '@matcheck/contracts';
 import type {
   DeliveryPurpose,
   WarehouseEntry,
@@ -11,6 +17,7 @@ import type {
   WarehouseHolderTransit,
   WarehouseMoveKind,
   WarehousePosition,
+  WarehousePositionsResponse,
 } from '@matcheck/contracts';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { mskToday, qtyRu, type DateOrPeriod } from '../../services/warehouses';
@@ -113,6 +120,82 @@ export function PeriodControl({
 
 export function purposeLabel(p: DeliveryPurpose | null | undefined): string | null {
   return p ? DELIVERY_PURPOSE_LABELS[p] : null;
+}
+
+/** Типы материала строки: «МБП», две подписи — позиция числится на двух счетах 1С. */
+export function MaterialTypes({ types }: { types: MaterialType[] }) {
+  if (!types.length) return <Typography.Text type="secondary">—</Typography.Text>;
+  return (
+    <>
+      {types.map((t) => (
+        <div key={t}>{MATERIAL_TYPE_LABELS[t]}</div>
+      ))}
+    </>
+  );
+}
+
+/** «Строительное оборудование» в одну строку. */
+export const TYPE_COLUMN_WIDTH = 215;
+
+export const TYPE_COLUMN_HINT =
+  'Тип из остатков 1С. «—» — тип неизвестен: материал пришёл по приёмке, перемещению или ручной загрузке.';
+
+/** Фильтр «Тип» из адреса; os=1 — прежняя ссылка «только ОС». */
+export function readTypeFilter(params: URLSearchParams): WarehouseTypeFilter | undefined {
+  const raw = params.get('mtype');
+  const known = WAREHOUSE_TYPE_FILTERS.find((t) => t === raw);
+  return known ?? (params.get('os') === '1' ? 'asset' : undefined);
+}
+
+export const typeFilterPatch = (type: WarehouseTypeFilter | undefined) => ({
+  mtype: type ?? null,
+  os: null,
+  page: null,
+});
+
+const ASSET_TYPES = ['construction_equipment', 'office_equipment'] as const;
+const MATERIAL_ONLY_TYPES = ['construction_materials', 'office_materials', 'low_value', 'workwear'] as const;
+
+/** «Тип: все» — группы «ОС» и «Материалы» (по виду позиции) и типы в них, с числом позиций. */
+export function MaterialTypeSelect({
+  value,
+  counts,
+  onChange,
+}: {
+  value: WarehouseTypeFilter | undefined;
+  counts: WarehousePositionsResponse['typeCounts'] | undefined;
+  onChange: (v: WarehouseTypeFilter | undefined) => void;
+}) {
+  const option = (type: WarehouseTypeFilter, label: string) => {
+    const n = counts?.find((c) => c.type === type)?.positions;
+    return { value: type, label: n === undefined ? label : `${label} (${n.toLocaleString('ru-RU')})` };
+  };
+  return (
+    <Select<WarehouseTypeFilter>
+      allowClear
+      aria-label="Тип материала"
+      style={{ width: 290 }}
+      popupMatchSelectWidth={false}
+      listHeight={460}
+      placeholder="Тип: все"
+      value={value}
+      onChange={(v?: WarehouseTypeFilter) => onChange(v)}
+      options={[
+        {
+          label: 'ОС',
+          options: [option('asset', 'Все ОС'), ...ASSET_TYPES.map((t) => option(t, MATERIAL_TYPE_LABELS[t]))],
+        },
+        {
+          label: 'Материалы',
+          options: [
+            option('material', 'Все материалы'),
+            ...MATERIAL_ONLY_TYPES.map((t) => option(t, MATERIAL_TYPE_LABELS[t])),
+          ],
+        },
+        { label: 'Без типа', options: [option('none', 'Не указан')] },
+      ]}
+    />
+  );
 }
 
 export function HolderTags({ holder }: { holder: WarehouseHolder }) {

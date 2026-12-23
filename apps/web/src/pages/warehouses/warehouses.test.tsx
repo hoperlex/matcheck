@@ -30,6 +30,7 @@ const pos = (site: { id: string; code: string; name: string }, name: string, pat
   name,
   unit: 'шт',
   itemKind: 'material',
+  types: [],
   inventoryNumber: null,
   purpose: null,
   qty: '10',
@@ -49,6 +50,7 @@ const siteB = { id: SB, code: 'ЗИЛ18', name: 'ЖК ЗИЛАРТ' };
 const profile = pos(siteA, 'Профиль Т-образный', {
   key: 'n:профиль т-образный|погм|tolling_act',
   unit: 'пог. м',
+  types: ['construction_materials'],
   qty: '276',
   reserved: '40',
   available: '236',
@@ -68,23 +70,34 @@ const holderResponse = (): WarehouseHolderResponse => ({
     { ...siteA, positions: 2 },
     { ...siteB, positions: 1 },
   ],
-  items: [profile, pos(siteA, 'Держатель кассет'), pos(siteB, 'Уплотнитель')],
+  items: [
+    profile,
+    pos(siteA, 'Держатель кассет'),
+    pos(siteB, 'Уплотнитель', { types: ['office_materials', 'low_value'] }),
+  ],
   total: 3,
+  typeCounts: [
+    { type: 'asset', positions: 1333 },
+    { type: 'material', positions: 2 },
+    { type: 'low_value', positions: 1 },
+    { type: 'none', positions: 1 },
+  ],
   unmatched: [],
   anchor: { uploadId: '55555555-5555-4555-8555-555555555555', asOfDate: '2026-01-10' },
 });
 
-const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[] }));
+const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[], gets: [] as string[] }));
 
 vi.mock('../../services/api', () => ({
   api: {
     get: async (path: string) => {
+      state.gets.push(path);
       if (path.startsWith('/warehouses/settings')) return { startDate: state.started ? '2026-01-01' : null };
       if (path.startsWith(`/warehouses/holders/${encodeURIComponent(`mol:${MOL}`)}`)) return holderResponse();
       if (path.startsWith('/warehouses?')) {
         return { started: state.started, startDate: '2026-01-01', date: TODAY, items: state.holders, total: state.holders.length };
       }
-      if (path.startsWith('/warehouses')) return { started: state.started, startDate: null, date: TODAY, items: [], total: 0 };
+      if (path.startsWith('/warehouses')) return { started: state.started, startDate: null, date: TODAY, items: [], total: 0, typeCounts: [], sites: [], unmatched: [] };
       return { items: [], total: 0 };
     },
     post: async (path: string, body: unknown) => {
@@ -131,6 +144,7 @@ beforeEach(() => {
   state.started = true;
   state.posts = [];
   state.holders = [];
+  state.gets = [];
   useAuthStore.setState({ user: user('manager') } as never);
 });
 afterEach(() => cleanup());
@@ -157,6 +171,53 @@ describe('«Склады»', () => {
     expect(await screen.findByText('Профиль Т-образный')).toBeTruthy();
     expect(screen.getByText('П-15')).toBeTruthy();
     expect(screen.getByText(/в пути 40/)).toBeTruthy();
+  });
+
+  it('колонка «Тип»: один, два (позиция на двух счетах) и «—»', async () => {
+    renderAt(`/warehouses/mol:${MOL}`);
+    const typeCell = (name: string) => {
+      const heads = [...document.querySelectorAll('thead th')].map((h) => h.textContent);
+      const row = screen.getByText(name).closest('tr')!;
+      return [...row.querySelectorAll('td')][heads.indexOf('Тип')]!;
+    };
+    await screen.findByText('Профиль Т-образный');
+    expect(typeCell('Профиль Т-образный').textContent).toBe('Строительные материалы');
+    expect([...typeCell('Уплотнитель').querySelectorAll('div')].map((d) => d.textContent)).toEqual([
+      'Офисные материалы',
+      'МБП',
+    ]);
+    expect(typeCell('Держатель кассет').textContent).toBe('—');
+  });
+
+  it('фильтр «Тип»: группы с числом позиций, выбор уходит на сервер', async () => {
+    renderAt(`/warehouses/mol:${MOL}`);
+    await screen.findByText('Профиль Т-образный');
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Тип материала' }));
+    expect(await screen.findByText(/^Все ОС \(1\s333\)$/)).toBeTruthy();
+    expect(screen.getByText('Все материалы (2)')).toBeTruthy();
+    expect(screen.getByText('Не указан (1)')).toBeTruthy();
+    fireEvent.click(screen.getByText('МБП (1)'));
+    await waitFor(() => expect(state.gets.some((p) => /[?&]type=low_value\b/.test(p))).toBe(true));
+  });
+
+  it('старая ссылка os=1 — фильтр «Все ОС»; незнакомый тип в адресе не ломает страницу', async () => {
+    renderAt(`/warehouses/mol:${MOL}?os=1`);
+    await screen.findByText('Профиль Т-образный');
+    expect(state.gets.some((p) => /[?&]type=asset\b/.test(p))).toBe(true);
+    expect(screen.getByText(/^Все ОС/)).toBeTruthy();
+    cleanup();
+    state.gets = [];
+    renderAt(`/warehouses/mol:${MOL}?mtype=10.08`);
+    await screen.findByText('Профиль Т-образный');
+    expect(state.gets.some((p) => /[?&]type=/.test(p))).toBe(false);
+  });
+
+  it('«Все позиции»: фильтр «Тип» есть и уходит на сервер', async () => {
+    renderAt('/warehouses?tab=items&mtype=workwear');
+    expect(await screen.findByRole('combobox', { name: 'Тип материала' })).toBeTruthy();
+    await waitFor(() =>
+      expect(state.gets.some((p) => p.startsWith('/warehouses/items') && /type=workwear/.test(p))).toBe(true),
+    );
   });
 
   it('«Переместить выбранное»: только позиции одного объекта; заявка уходит с ключом и признаком', async () => {

@@ -444,6 +444,8 @@ export function ResponsiveTable<T extends object>({
   }
   return (
     <List
+      // Без rowKey antd берёт item.key: у «Всех позиций» он один и тот же у разных держателей.
+      rowKey={rowKey}
       dataSource={items}
       loading={loading}
       locale={{ emptyText: emptyText ?? 'Нет данных' }}

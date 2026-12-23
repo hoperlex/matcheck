@@ -69,6 +69,7 @@ suite('склады: книга движений (реальный PostgreSQL)',
   const docIds: string[] = [];
   const transferIds: string[] = [];
   const uploadIds: string[] = [];
+  const typeMols: string[] = [];
   const innX = `77${RUN}0001`;
   const innD = `77${RUN}0002`;
   const innN = `77${RUN}0003`;
@@ -135,7 +136,7 @@ suite('склады: книга движений (реальный PostgreSQL)',
     contractor?: string;
     asOf: string;
     createdAt?: string;
-    rows: { site: string; name: string; unit: string; qty: string; purpose?: string }[];
+    rows: { site: string; name: string; unit: string; qty: string; purpose?: string; kind?: 'material' | 'asset'; inv?: string; account?: string }[];
   }) => {
     const id = randomUUID();
     uploadIds.push(id);
@@ -145,8 +146,10 @@ suite('склады: книга движений (реальный PostgreSQL)',
     let n = 0;
     for (const r of o.rows) {
       n += 1;
-      await sql`INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, name_raw, unit, qty, purpose)
-        VALUES (${id}, ${n}, ${r.site}, ${r.name}, ${r.unit}, ${r.qty}, ${r.purpose ?? null})`;
+      await sql`INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, name_raw, unit, qty, purpose,
+                  item_kind, inventory_number, account_code)
+        VALUES (${id}, ${n}, ${r.site}, ${r.name}, ${r.unit}, ${r.qty}, ${r.purpose ?? null},
+                ${r.kind ?? 'material'}, ${r.inv ?? null}, ${r.account ?? null})`;
     }
     return id;
   };
@@ -211,7 +214,7 @@ suite('склады: книга движений (реальный PostgreSQL)',
     await sql`DELETE FROM transfers WHERE id = ANY(${transferIds})`;
     await sql`DELETE FROM users WHERE id = ANY(${accountIds})`;
     await sql`DELETE FROM users WHERE id IN (${admin}, ${managerA}, ${managerB})`;
-    await sql`DELETE FROM responsible_persons WHERE id IN (${molA}, ${molB}, ${molC})`;
+    await sql`DELETE FROM responsible_persons WHERE id IN (${molA}, ${molB}, ${molC}) OR id = ANY(${typeMols})`;
     await sql`DELETE FROM counterparties WHERE id IN (${opX}, ${opD}, ${opN})`;
     await sql`DELETE FROM customer_counterparties WHERE id IN (${ccX}, ${ccD1}, ${ccD2})`;
     await sql`DELETE FROM sites WHERE id IN (${siteA}, ${siteB})`;
@@ -593,6 +596,101 @@ suite('склады: книга движений (реальный PostgreSQL)',
     expect(holders.has(`mol:${molA}`)).toBe(false);
     expect(holders.has(`mol:${molB}`)).toBe(true);
     expect(onlyB.items.every((i) => i.site.id === siteB)).toBe(true);
+  });
+
+  it('«Тип»: по счёту действующей загрузки, фильтр и счётчики; «ОС» — по виду; счёта в ответе нет', async () => {
+    const mol = randomUUID();
+    typeMols.push(mol);
+    await sql`INSERT INTO responsible_persons (id, full_name, is_active) VALUES (${mol}, ${P('МОЛ Типов')}, true)`;
+    // Прежняя загрузка: у провода был другой счёт — в новой он не участвует.
+    await upload({
+      mol,
+      asOf: '2026-02-01',
+      rows: [{ site: siteA, name: P('Провод'), unit: 'м', qty: '5', account: '10.06' }],
+    });
+    await upload({
+      mol,
+      asOf: '2026-02-05',
+      rows: [
+        { site: siteA, name: P('Провод'), unit: 'м', qty: '100', account: '10.08' },
+        // Одна позиция на двух счетах: типов два, количество общее.
+        { site: siteA, name: P('Стул'), unit: 'шт', qty: '4', account: '10.09' },
+        { site: siteA, name: P('Стул'), unit: 'шт', qty: '5', account: '10.06' },
+        { site: siteA, name: P('Ноутбук'), unit: 'шт', qty: '1', kind: 'asset', inv: `N${RUN}`, account: '01.08' },
+        { site: siteA, name: P('ОС без счёта'), unit: 'шт', qty: '1', kind: 'asset', inv: `X${RUN}` },
+        { site: siteA, name: P('Счёт вне таблицы'), unit: 'шт', qty: '2', account: '10.77' },
+        { site: siteB, name: P('Каска'), unit: 'шт', qty: '3', account: '10.10.3' },
+      ],
+    });
+    // Приёмка: та же позиция складывается с остатком и берёт его тип; новая — без типа.
+    await delivery({
+      site: siteA,
+      at: '2026-02-06T09:00:00+03:00',
+      mol,
+      lines: [
+        { name: P('Провод'), unit: 'м', qty: '10' },
+        { name: P('Песок'), unit: 'т', qty: '1' },
+      ],
+    });
+    type Body = PositionsBody & { total: number; typeCounts: { type: string; positions: number }[] };
+    const load = (qs = '') =>
+      get<Body>(`/api/v1/warehouses/holders/mol:${mol}?date=2026-02-10&siteId=${siteA},${siteB}${qs}`);
+    const names = (b: Body) => b.items.map((i) => i.name.replace(` ${RUN}`, '')).sort();
+
+    const all = await load();
+    const types = Object.fromEntries(all.items.map((i) => [i.name.replace(` ${RUN}`, ''), i.types]));
+    expect(types).toEqual({
+      Провод: ['construction_materials'],
+      Стул: ['office_materials', 'low_value'],
+      Ноутбук: ['office_equipment'],
+      'ОС без счёта': [],
+      'Счёт вне таблицы': [],
+      Каска: ['workwear'],
+      Песок: [],
+    });
+    expect(pos(all, P('Провод'))?.qty).toBe('110');
+    expect(pos(all, P('Стул'))?.qty).toBe('9');
+    const counts = {
+      asset: 2,
+      material: 5,
+      construction_equipment: 0,
+      office_equipment: 1,
+      construction_materials: 1,
+      office_materials: 1,
+      low_value: 1,
+      workwear: 1,
+      none: 3,
+    };
+    expect(Object.fromEntries(all.typeCounts.map((c) => [c.type, c.positions]))).toEqual(counts);
+    // Счёт наружу не отдаётся.
+    expect(JSON.stringify(all)).not.toMatch(/account|10\.08|01\.08/i);
+
+    // «ОС» — по виду, вместе с ОС без типа, и ровно тот же список, что прежний «только ОС».
+    const os = await load('&type=asset');
+    expect(names(os)).toEqual(['Ноутбук', 'ОС без счёта']);
+    expect((await load('&assetsOnly=true')).items).toEqual(os.items);
+    expect(names(await load('&type=material'))).toEqual(['Каска', 'Песок', 'Провод', 'Стул', 'Счёт вне таблицы']);
+    expect(names(await load('&type=none'))).toEqual(['ОС без счёта', 'Песок', 'Счёт вне таблицы']);
+    expect(names(await load('&type=low_value'))).toEqual(['Стул']);
+    expect(names(await load('&type=office_materials'))).toEqual(['Стул']);
+
+    // Счётчики не зависят от выбранного типа, но учитывают поиск и объект.
+    const filtered = await load('&type=construction_equipment');
+    expect(filtered.total).toBe(0);
+    expect(Object.fromEntries(filtered.typeCounts.map((c) => [c.type, c.positions]))).toEqual(counts);
+    const search = await get<Body>(
+      `/api/v1/warehouses/items?date=2026-02-10&siteId=${siteB}&q=${encodeURIComponent(P('Каска'))}`,
+    );
+    expect(search.items.map((i) => i.types)).toEqual([['workwear']]);
+    expect(search.typeCounts.filter((c) => c.positions).map((c) => c.type)).toEqual(['material', 'workwear']);
+
+    // Период: тип — от загрузки, действующей на его конец; до неё действовал другой счёт.
+    const before = await get<Body>(
+      `/api/v1/warehouses/holders/mol:${mol}?from=2026-02-01&to=2026-02-03&siteId=${siteA}`,
+    );
+    expect(before.items.map((i) => i.types)).toEqual([['office_materials']]);
+    const bad = await req('GET', `/api/v1/warehouses/holders/mol:${mol}?type=10.08`);
+    expect(bad.statusCode).toBe(400);
   });
 
   it('журнал движений: МОЛ строки по документу и фильтр по МОЛ; число строк без фильтра то же', async () => {

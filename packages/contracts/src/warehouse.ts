@@ -129,6 +129,40 @@ export const WarehouseHoldersResponseSchema = z.object({
 });
 export type WarehouseHoldersResponse = z.infer<typeof WarehouseHoldersResponseSchema>;
 
+// ─── Тип материала ──────────────────────────────────────────────────────────
+//
+// Тип позиции — от строк действующей загрузки остатков из 1С (счёт 1С → тип считает
+// сервер, сам счёт наружу не отдаётся). У приёмок и ручных загрузок типа нет: «—».
+// Одна позиция может числиться на двух счетах — тогда типов два, количество общее.
+
+export const MATERIAL_TYPES = [
+  'construction_equipment',
+  'office_equipment',
+  'construction_materials',
+  'office_materials',
+  'low_value',
+  'workwear',
+] as const;
+export const MaterialTypeSchema = z.enum(MATERIAL_TYPES);
+export type MaterialType = z.infer<typeof MaterialTypeSchema>;
+
+export const MATERIAL_TYPE_LABELS: Record<MaterialType, string> = {
+  construction_equipment: 'Строительное оборудование',
+  office_equipment: 'Офисное оборудование',
+  construction_materials: 'Строительные материалы',
+  office_materials: 'Офисные материалы',
+  low_value: 'МБП',
+  workwear: 'Спецодежда',
+};
+
+/**
+ * Значения фильтра «Тип»: `asset` и `material` — по виду позиции (все ОС / все материалы,
+ * в том числе без типа), коды типов — по типам позиции, `none` — тип неизвестен.
+ */
+export const WAREHOUSE_TYPE_FILTERS = ['asset', 'material', ...MATERIAL_TYPES, 'none'] as const;
+export const WarehouseTypeFilterSchema = z.enum(WAREHOUSE_TYPE_FILTERS);
+export type WarehouseTypeFilter = z.infer<typeof WarehouseTypeFilterSchema>;
+
 // ─── Позиции ────────────────────────────────────────────────────────────────
 
 export const WarehouseTransitSchema = z.object({
@@ -151,6 +185,8 @@ export const WarehousePositionSchema = z.object({
   name: z.string(),
   unit: z.string(),
   itemKind: ItemKindSchema,
+  /** Типы материала (обычно один, в порядке MATERIAL_TYPES); пусто — неизвестен. */
+  types: z.array(MaterialTypeSchema),
   inventoryNumber: z.string().nullable(),
   purpose: DeliveryPurposeSchema.nullable(),
   /** Числится на конец дня (или периода). */
@@ -180,7 +216,9 @@ const PositionsQueryShape = {
   siteId: z.string().optional(),
   q: z.string().trim().max(200).optional(),
   purpose: DeliveryPurposeSchema.optional(),
+  /** Прежний переключатель «только ОС»: то же, что type=asset. */
   assetsOnly: z.coerce.boolean().optional(),
+  type: WarehouseTypeFilterSchema.optional(),
   /** Показывать позиции с нулём на конец (в режиме периода — с оборотами). */
   includeZero: z.coerce.boolean().optional(),
   limit: z.coerce.number().int().positive().max(500).default(200),
@@ -212,6 +250,11 @@ export const WarehousePositionsResponseSchema = z.object({
   sites: z.array(SiteRef.extend({ positions: z.number().int() })),
   items: z.array(WarehousePositionSchema),
   total: z.number().int(),
+  /**
+   * Сколько позиций у каждого значения фильтра «Тип» при остальных фильтрах запроса
+   * (объект, поиск, признак). Позиция с двумя типами считается в обоих.
+   */
+  typeCounts: z.array(z.object({ type: WarehouseTypeFilterSchema, positions: z.number().int() })),
   /**
    * Подтверждённые приёмки перемещений, где строки не сопоставлены с заявкой: эти
    * строки ни с одной стороны не переносятся, пока их не сопоставят.

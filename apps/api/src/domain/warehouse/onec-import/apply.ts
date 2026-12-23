@@ -122,7 +122,7 @@ export async function runOnecImport(
       for (const u of plan.uploads) {
         if (u.status !== 'new') continue;
         await validateUpload(tx, u.holder, u.input, state.start, { allowArchivedSites: true });
-        const res = await writeUploadTx(tx, u.holder, u.input, actorId);
+        const res = await writeUploadTx(tx, u.holder, u.input, actorId, u.accounts);
         if (res.changed) changed++;
       }
     } else {

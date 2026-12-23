@@ -6,6 +6,7 @@ import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Tooltip, Ty
 import dayjs from 'dayjs';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { MATERIAL_TYPE_LABELS } from '@matcheck/contracts';
 import type {
   CustomerCounterparty,
   Site,
@@ -35,14 +36,20 @@ import {
   HeaderHint,
   HolderTags,
   MOVE_KIND_LABEL,
+  MaterialTypes,
+  MaterialTypeSelect,
   PeriodControl,
   PositionMarks,
+  TYPE_COLUMN_HINT,
+  TYPE_COLUMN_WIDTH,
   TransitCell,
   mskDate,
   periodPatch,
   plural,
   purposeLabel,
   readPeriod,
+  readTypeFilter,
+  typeFilterPatch,
 } from './shared';
 
 type Tab = 'mol' | 'contractor' | 'items';
@@ -118,6 +125,7 @@ export default function WarehousesPage() {
   const period = readPeriod(params);
   const siteIds = parseCsvIds(params.get('site'));
   const q = params.get('q') ?? '';
+  const type = readTypeFilter(params);
   const page = Math.max(1, Number(params.get('page') ?? '1') || 1);
   const [trail, setTrail] = useState<{ holder: string; key: string; name: string } | null>(null);
   const [startOpen, setStartOpen] = useState(false);
@@ -151,12 +159,13 @@ export default function WarehousesPage() {
     placeholderData: keepPreviousData,
   });
   const items = useQuery({
-    queryKey: warehousesKeys.items({ period, siteIds, q, page }),
+    queryKey: warehousesKeys.items({ period, siteIds, q, type, page }),
     queryFn: () =>
       warehousesApi.items({
         ...(period.mode === 'date' ? { date: period.date } : { from: period.from, to: period.to }),
         siteId: siteIds,
         q: q || undefined,
+        type,
         limit: PAGE,
         offset: (page - 1) * PAGE,
       }),
@@ -334,6 +343,12 @@ export default function WarehousesPage() {
         </div>
       ),
     },
+    {
+      title: <HeaderHint title="Тип" hint={TYPE_COLUMN_HINT} />,
+      key: 'type',
+      width: TYPE_COLUMN_WIDTH,
+      render: (_: unknown, r: WarehousePosition) => <MaterialTypes types={r.types} />,
+    },
     { title: 'Ед.', key: 'unit', width: 80, render: (_: unknown, r: WarehousePosition) => r.unit },
     ...(isPeriod
       ? [
@@ -457,7 +472,9 @@ export default function WarehousesPage() {
             onChange={(id: string) => id && openHolder(`contractor:${id}`)}
             options={(contractors.data?.items ?? []).map((c) => ({ value: c.id, label: c.name }))}
           />
-        ) : null}
+        ) : (
+          <MaterialTypeSelect value={type} counts={itemsData?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} />
+        )}
       </Space>
       {unmatched.length ? (
         <Alert
@@ -482,6 +499,7 @@ export default function WarehousesPage() {
           loading={items.isLoading}
           rowKey={(r) => `${r.holder.holder}|${r.site.id}|${r.key}`}
           columns={itemColumns}
+          scrollX={isPeriod ? 1550 : 1035}
           emptyText={startDate ? 'Нет позиций' : 'Учёт ещё не начат'}
           pagination={{
             current: page,
@@ -497,6 +515,7 @@ export default function WarehousesPage() {
               <div>
                 {r.holder.name} · {r.site.code}
               </div>
+              {r.types.length ? <div>{r.types.map((t) => MATERIAL_TYPE_LABELS[t]).join(', ')}</div> : null}
             </div>
           )}
         />

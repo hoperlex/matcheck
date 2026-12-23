@@ -495,6 +495,14 @@ describe('1С-остатки: план', () => {
     expect(p.fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('счета строк — рядом с телом загрузки; счёт вне таблицы типов виден в плане', () => {
+    const odd = { ...file, sheet: { ...file.sheet, rows: [...rows, row('10.77', 'Нечто (шт)', 1, { rowNo: 10, object: D56 })] } };
+    const p = buildOnecPlan(odd, state(), new Map(), opts);
+    expect(p.uploads[0]!.accounts).toEqual(['10.08', '01.08', '10.77']);
+    expect(p.uploads[0]!.input.rows[0]).not.toHaveProperty('accountCode');
+    expect(p.untypedAccounts).toEqual([{ account: '10.77', rows: 1 }]);
+  });
+
   it('статусы по уже записанным: тот же хеш — «same», отменена — «cancelled», другой хеш — конфликт и ошибка', () => {
     const first = buildOnecPlan(file, state(), new Map(), opts);
     const [a, b] = first.uploads;

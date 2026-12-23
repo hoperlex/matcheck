@@ -34,6 +34,7 @@ const meResponse = (): WarehouseHolderResponse => ({
       name: 'Профиль',
       unit: 'шт',
       itemKind: 'material',
+      types: ['low_value'],
       inventoryNumber: null,
       purpose: null,
       qty: '10',
@@ -49,6 +50,7 @@ const meResponse = (): WarehouseHolderResponse => ({
     },
   ],
   total: 1,
+  typeCounts: [{ type: 'low_value', positions: 1 }],
   unmatched: [],
   anchor: null,
 });

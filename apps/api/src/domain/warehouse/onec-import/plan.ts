@@ -16,6 +16,7 @@ import type { WarehouseUploadCreate } from '@matcheck/contracts';
 import type { DbOrTx } from '../../transfers/service.js';
 import { buildUnitResolver, norm } from '../../transfers/items-import.js';
 import { mskDayOf, mskDayStart, mskToday, type HolderRef } from '../key.js';
+import { normalizeAccount, typeOfAccount } from '../material-type.js';
 import { readWarehouseStart } from '../member-options.js';
 import { uploadRequestHash } from '../upload.js';
 import {
@@ -233,6 +234,8 @@ export type PlannedUpload = {
   /** ФИО как в файле (варианты написания). */
   fileNames: string[];
   input: WarehouseUploadCreate;
+  /** Счёт 1С каждой строки input.rows (для типа материала); в requestHash не входит. */
+  accounts: (string | null)[];
   requestHash: string;
   status: UploadStatus;
   assets: number;
@@ -273,6 +276,8 @@ export type OnecPlan = {
   ambiguous: { name: string; candidates: MolRow[]; rows: number }[];
   objects: ObjectStat[];
   units: UnitStat[];
+  /** Счета, которых нет в таблице «счёт → тип»: у этих строк тип «—». */
+  untypedAccounts: { account: string; rows: number }[];
   /** МОЛ справочника, найденных в файле (у части может не остаться строк к загрузке). */
   matchedMols: MolRow[];
   /** Активные МОЛ справочника, которых нет в файле: их остатки не трогаем. */
@@ -313,6 +318,7 @@ export function buildOnecPlan(
     mol: MolRow;
     fileNames: Set<string>;
     rows: WarehouseUploadCreate['rows'];
+    accounts: (string | null)[];
     assets: number;
     sites: Map<string, { site: SiteRow; rows: number }>;
   };
@@ -322,6 +328,7 @@ export function buildOnecPlan(
   const ambiguous = new Map<string, { name: string; candidates: MolRow[]; rows: number }>();
   const objStats = new Map<string, ObjectStat & { peopleSet: Set<string> }>();
   const unitStats = new Map<string, UnitStat>();
+  const untyped = new Map<string, number>();
   const matchedMolIds = new Set<string>();
   const conflicts = new Set<string>();
 
@@ -386,6 +393,7 @@ export function buildOnecPlan(
       mol,
       fileNames: new Set(),
       rows: [],
+      accounts: [],
       assets: 0,
       sites: new Map(),
     };
@@ -400,6 +408,8 @@ export function buildOnecPlan(
       serialNumber: null,
       purpose: null,
     });
+    acc.accounts.push(normalizeAccount(row.account));
+    if (!typeOfAccount(row.account)) untyped.set(row.account, (untyped.get(row.account) ?? 0) + 1);
     if (it.itemKind === 'asset') acc.assets++;
     const ss = acc.sites.get(om.site.id) ?? { site: om.site, rows: 0 };
     ss.rows++;
@@ -436,6 +446,7 @@ export function buildOnecPlan(
         mol: a.mol,
         fileNames: [...a.fileNames],
         input,
+        accounts: a.accounts,
         requestHash,
         status,
         assets: a.assets,
@@ -485,6 +496,9 @@ export function buildOnecPlan(
       .map(({ peopleSet, ...s }) => ({ ...s, people: peopleSet.size }))
       .sort((a, b) => b.rows - a.rows),
     units: [...unitStats.values()].sort((a, b) => b.rows - a.rows),
+    untypedAccounts: [...untyped]
+      .map(([account, n]) => ({ account, rows: n }))
+      .sort((a, b) => a.account.localeCompare(b.account)),
     matchedMols: state.mols
       .filter((m) => matchedMolIds.has(m.id))
       .sort((a, b) => a.fullName.localeCompare(b.fullName, 'ru')),

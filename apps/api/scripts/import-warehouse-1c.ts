@@ -87,6 +87,8 @@ function printResult(r: OnecImportResult) {
       `нет в справочнике ${p.outside.length}, неоднозначно ${p.ambiguous.length}`,
   );
   console.info(`Строк к загрузке: ${rows} (ОС ${assets}); остатки на начало ${p.asOfDate}`);
+  for (const u of p.untypedAccounts)
+    console.info(`  тип не определён — счёта «${u.account}» нет в таблице типов: строк ${u.rows}`);
   const reasons = new Map<string, number>();
   for (const s of p.skipped) {
     const label =

@@ -21,9 +21,12 @@ import type {
   WarehouseHolderRow,
   WarehousePosition,
   WarehouseTransit,
+  WarehouseTypeFilter,
 } from '@matcheck/contracts';
+import { WAREHOUSE_TYPE_FILTERS } from '@matcheck/contracts';
 import type { DbOrTx } from '../transfers/service.js';
 import { holderRef, parseHolder, positionKeyOf, type HolderRef } from './key.js';
+import { accountsOfType, TYPED_ACCOUNTS, typesOfAccounts } from './material-type.js';
 
 type Exec = Pick<DbOrTx, 'execute'>;
 
@@ -175,14 +178,14 @@ export function ledgerCtes(f: LedgerFilter): SQL {
              ui.qty, h.at, 'upload'::text AS kind, h.upload_id,
              NULL::uuid AS delivery_id, NULL::bigint AS delivery_display_id,
              NULL::uuid AS transfer_id, NULL::bigint AS transfer_display_id,
-             NULL::text AS counter_holder, NULL::uuid AS counter_site_id
+             NULL::text AS counter_holder, NULL::uuid AS counter_site_id, ui.account_code
         FROM uploads_h h JOIN warehouse_upload_items ui ON ui.upload_id = h.upload_id
       UNION ALL
       SELECT CASE WHEN r.mol_id IS NOT NULL THEN 'mol:' || r.mol_id
                   WHEN m.n = 1 THEN 'contractor:' || m.cc_id
                   ELSE 'contractor_op:' || r.con_id END,
              r.site_id, r.key, r.name_raw, r.unit, r.item_kind, r.inventory_number, r.purpose,
-             r.qty, r.at, 'receipt', NULL, r.delivery_id, r.delivery_display_id, NULL, NULL, NULL, NULL
+             r.qty, r.at, 'receipt', NULL, r.delivery_id, r.delivery_display_id, NULL, NULL, NULL, NULL, NULL
         FROM rec_lines r LEFT JOIN con_map m ON m.op_id = r.con_id
        WHERE r.mol_id IS NOT NULL OR r.con_id IS NOT NULL
       UNION ALL
@@ -193,7 +196,7 @@ export function ledgerCtes(f: LedgerFilter): SQL {
              x.transfer_id, x.transfer_display_id,
              CASE WHEN x.owner_kind = 'mol' THEN 'mol:' || x.from_mol_id
                   ELSE 'contractor:' || x.contractor_customer_id END,
-             x.from_site_id
+             x.from_site_id, NULL
         FROM tr_lines x
        WHERE (x.owner_kind = 'mol' AND x.to_mol_id IS NOT NULL)
           OR (x.owner_kind = 'contractor' AND x.contractor_customer_id IS NOT NULL)
@@ -205,7 +208,7 @@ export function ledgerCtes(f: LedgerFilter): SQL {
              x.transfer_id, x.transfer_display_id,
              CASE WHEN x.owner_kind = 'mol' THEN 'mol:' || x.to_mol_id
                   ELSE 'contractor:' || x.contractor_customer_id END,
-             x.to_site_id
+             x.to_site_id, NULL
         FROM tr_lines x
        WHERE (x.owner_kind = 'mol' AND x.from_mol_id IS NOT NULL)
           OR (x.owner_kind = 'contractor' AND x.contractor_customer_id IS NOT NULL)
@@ -297,7 +300,9 @@ export type PositionsParams = LedgerFilter & {
   holderKind?: 'mol' | 'contractor';
   q?: string;
   purpose?: DeliveryPurpose;
+  /** Прежний «только ОС» — то же, что type: 'asset'. */
   assetsOnly?: boolean;
+  type?: WarehouseTypeFilter;
   includeZero?: boolean;
   limit: number;
   offset: number;
@@ -312,6 +317,7 @@ type PositionRow = {
   name: string;
   unit: string;
   item_kind: 'material' | 'asset';
+  accounts: string[] | null;
   inventory_number: string | null;
   purpose: DeliveryPurpose | null;
   qty: string;
@@ -410,74 +416,101 @@ function reservedCte(f: LedgerFilter): SQL {
   )`;
 }
 
+const textArr = (list: readonly string[]) => sql`${sql.param([...list])}::text[]`;
+
+/** Условие фильтра «Тип» (k — pos). ОС и материалы — по виду, не по типу. */
+function typeCond(type: WarehouseTypeFilter): SQL {
+  if (type === 'asset' || type === 'material') return sql`k.item_kind = ${type}`;
+  if (type === 'none') return sql`k.accounts IS NULL`;
+  return sql`k.accounts && ${textArr(accountsOfType(type))}`;
+}
+
+export type TypeCount = { type: WarehouseTypeFilter; positions: number };
+
+/** Нулевые счётчики «Типа» — учёт не начат. */
+export const NO_TYPE_COUNTS: TypeCount[] = WAREHOUSE_TYPE_FILTERS.map((type) => ({ type, positions: 0 }));
+
 export async function loadPositions(
   ex: Exec,
   p: PositionsParams,
-): Promise<{ items: WarehousePosition[]; total: number; sites: SitePositions[] }> {
+): Promise<{ items: WarehousePosition[]; total: number; sites: SitePositions[]; typeCounts: TypeCount[] }> {
   const period = p.from !== undefined;
-  const ctes: SQL[] = [
-    ledgerCtes(p),
-    anchorsCte('anchors_end', p.end),
-    balanceCte('bal_end', 'anchors_end', p.start, p.end),
-  ];
-  if (period) {
-    ctes.push(anchorsCte('anchors_from', p.from!));
-    ctes.push(balanceCte('bal_from', 'anchors_from', p.start, p.from!));
-    ctes.push(sql`turnover AS (
-      SELECT holder, site_id, key,
-             sum(qty) FILTER (WHERE kind = 'receipt') AS received,
-             sum(qty) FILTER (WHERE kind = 'transfer_in') AS transfer_in,
-             -sum(qty) FILTER (WHERE kind = 'transfer_out') AS transfer_out
-        FROM entries
-       WHERE kind <> 'upload' AND at >= ${ts(p.from!)} AND at < ${ts(p.end)}
-       GROUP BY holder, site_id, key
-    )`);
-  }
-  ctes.push(sql`meta AS (
-    SELECT holder, site_id, key,
-           (array_agg(name ORDER BY at DESC))[1] AS name,
-           (array_agg(unit ORDER BY at DESC))[1] AS unit,
-           (array_agg(item_kind ORDER BY at DESC))[1] AS item_kind,
-           (array_agg(inventory_number ORDER BY at DESC))[1] AS inventory_number,
-           (array_agg(purpose ORDER BY at DESC))[1] AS purpose
-      FROM entries WHERE at < ${ts(p.end)}
-     GROUP BY holder, site_id, key
+  // Запись входит в остаток на момент B: строка действующей загрузки или движение после неё.
+  const inBalance = (anchor: string, boundary: Date) => {
+    const a = sql.raw(anchor);
+    return sql`(e.at < ${ts(boundary)} AND CASE WHEN e.kind = 'upload' THEN e.upload_id = ${a}.upload_id
+                ELSE e.at >= COALESCE(${a}.at, ${ts(p.start)}) END)`;
+  };
+  const inEnd = inBalance('ae', p.end);
+  const ctes: SQL[] = [ledgerCtes(p), anchorsCte('anchors_end', p.end)];
+  if (period) ctes.push(anchorsCte('anchors_from', p.from!));
+  // Остатки, обороты, описание и типы позиции — одним проходом по книге. Отдельными CTE с
+  // соединением по (держатель, объект, ключ) нельзя: на 25 тыс. позиций планировщик не знает
+  // размера CTE и выбирает вложенные циклы (до 46 с вместо 0,4 с).
+  const inFrom = period ? inBalance('af', p.from!) : sql`false`;
+  const inTurnover = period ? sql`(e.kind <> 'upload' AND e.at >= ${ts(p.from!)})` : sql`false`;
+  ctes.push(sql`pos AS (
+    SELECT e.holder, e.site_id, e.key,
+           (array_agg(e.name ORDER BY e.at DESC))[1] AS name,
+           (array_agg(e.unit ORDER BY e.at DESC))[1] AS unit,
+           (array_agg(e.item_kind ORDER BY e.at DESC))[1] AS item_kind,
+           (array_agg(e.inventory_number ORDER BY e.at DESC))[1] AS inventory_number,
+           (array_agg(e.purpose ORDER BY e.at DESC))[1] AS purpose,
+           -- Счета строк действующей загрузки (прежние не участвуют) — для типов материала.
+           -- Только счета с известным типом; NULL — тип «Не указан».
+           array_agg(DISTINCT e.account_code::text) FILTER (
+             WHERE e.upload_id = ae.upload_id AND e.account_code = ANY(${textArr(TYPED_ACCOUNTS)})
+           ) AS accounts,
+           bool_or(${inEnd}) AS in_end,
+           COALESCE(sum(e.qty) FILTER (WHERE ${inEnd}), 0) AS qty
+           ${
+             period
+               ? sql`, bool_or(${inFrom}) AS in_from,
+           COALESCE(sum(e.qty) FILTER (WHERE ${inFrom}), 0) AS opening,
+           bool_or(${inTurnover}) AS moved,
+           COALESCE(sum(e.qty) FILTER (WHERE ${inTurnover} AND e.kind = 'receipt'), 0) AS received,
+           COALESCE(sum(e.qty) FILTER (WHERE ${inTurnover} AND e.kind = 'transfer_in'), 0) AS transfer_in,
+           COALESCE(-sum(e.qty) FILTER (WHERE ${inTurnover} AND e.kind = 'transfer_out'), 0) AS transfer_out`
+               : sql``
+           }
+      FROM entries e
+      LEFT JOIN anchors_end ae ON ae.holder = e.holder
+      ${period ? sql`LEFT JOIN anchors_from af ON af.holder = e.holder` : sql``}
+     WHERE e.at < ${ts(p.end)}
+     GROUP BY e.holder, e.site_id, e.key
   )`);
   ctes.push(transitCte(p));
   ctes.push(shortageCte(p));
   if (p.current) ctes.push(reservedCte(p));
 
-  const keysSql = period
-    ? sql`SELECT holder, site_id, key FROM bal_end
-          UNION SELECT holder, site_id, key FROM bal_from
-          UNION SELECT holder, site_id, key FROM turnover`
-    : sql`SELECT holder, site_id, key FROM bal_end`;
-
-  const where: SQL[] = [sql`true`];
+  const where: SQL[] = [period ? sql`(k.in_end OR k.in_from OR k.moved)` : sql`k.in_end`];
   if (p.holderKind === 'mol') where.push(sql`k.holder LIKE 'mol:%'`);
   if (p.holderKind === 'contractor') where.push(sql`k.holder LIKE 'contractor%'`);
-  if (p.q) where.push(sql`m.name ILIKE ${'%' + p.q.replace(/[\\%_]/g, (c) => '\\' + c) + '%'}`);
-  if (p.purpose) where.push(sql`m.purpose = ${p.purpose}`);
-  if (p.assetsOnly) where.push(sql`m.item_kind = 'asset'`);
+  if (p.q) where.push(sql`k.name ILIKE ${'%' + p.q.replace(/[\\%_]/g, (c) => '\\' + c) + '%'}`);
+  if (p.purpose) where.push(sql`k.purpose = ${p.purpose}`);
   if (!p.includeZero) {
     where.push(
       period
-        ? sql`(COALESCE(be.qty, 0) <> 0 OR COALESCE(bf.qty, 0) <> 0 OR tv.holder IS NOT NULL)`
-        : sql`(COALESCE(be.qty, 0) <> 0 OR EXISTS (SELECT 1 FROM transit x
+        ? sql`(k.qty <> 0 OR k.opening <> 0 OR k.moved)`
+        : sql`(k.qty <> 0 OR EXISTS (SELECT 1 FROM transit x
                 WHERE x.holder = k.holder AND x.site_id = k.site_id AND x.key = k.key))`,
     );
   }
 
+  // Фильтр «Тип» — отдельно: счётчики по типам считаются при остальных фильтрах.
+  const whereList = [...where];
+  if (p.assetsOnly) whereList.push(typeCond('asset'));
+  if (p.type) whereList.push(typeCond(p.type));
+
   const q = sql`
-    WITH ${sql.join(ctes, sql`, `)},
-    keys AS (${keysSql})
+    WITH ${sql.join(ctes, sql`, `)}
     SELECT k.holder, k.site_id, s.code AS site_code, s.name AS site_name, k.key,
-           m.name, m.unit, m.item_kind, m.inventory_number, m.purpose,
-           COALESCE(be.qty, 0)::text AS qty,
-           ${period ? sql`COALESCE(bf.qty, 0)::text` : sql`NULL::text`} AS opening,
-           ${period ? sql`COALESCE(tv.received, 0)::text` : sql`NULL::text`} AS received,
-           ${period ? sql`COALESCE(tv.transfer_in, 0)::text` : sql`NULL::text`} AS transfer_in,
-           ${period ? sql`COALESCE(tv.transfer_out, 0)::text` : sql`NULL::text`} AS transfer_out,
+           k.name, k.unit, k.item_kind, k.inventory_number, k.purpose, k.accounts,
+           k.qty::text AS qty,
+           ${period ? sql`k.opening::text` : sql`NULL::text`} AS opening,
+           ${period ? sql`k.received::text` : sql`NULL::text`} AS received,
+           ${period ? sql`k.transfer_in::text` : sql`NULL::text`} AS transfer_in,
+           ${period ? sql`k.transfer_out::text` : sql`NULL::text`} AS transfer_out,
            (SELECT json_agg(json_build_object(
                      'transferId', x.transfer_id, 'displayId', x.display_id, 'qty', x.qty,
                      'arrived', COALESCE(x.arrived, false), 'shippedAt', x.shipped_at,
@@ -496,15 +529,19 @@ export async function loadPositions(
                : sql`NULL::text`
            } AS reserved,
            count(*) OVER () AS total
-      FROM keys k
-      JOIN meta m ON m.holder = k.holder AND m.site_id = k.site_id AND m.key = k.key
-      JOIN sites s ON s.id = k.site_id
-      LEFT JOIN bal_end be ON be.holder = k.holder AND be.site_id = k.site_id AND be.key = k.key
-      ${period ? sql`LEFT JOIN bal_from bf ON bf.holder = k.holder AND bf.site_id = k.site_id AND bf.key = k.key
-      LEFT JOIN turnover tv ON tv.holder = k.holder AND tv.site_id = k.site_id AND tv.key = k.key` : sql``}
-     WHERE ${sql.join(where, sql` AND `)}
-     ORDER BY s.code, lower(m.name), k.key, k.holder
+      FROM pos k JOIN sites s ON s.id = k.site_id
+     WHERE ${sql.join(whereList, sql` AND `)}
+     ORDER BY s.code, lower(k.name), k.key, k.holder
      LIMIT ${p.limit} OFFSET ${p.offset}`;
+
+  const countsQ = sql`
+    WITH ${sql.join(ctes, sql`, `)}
+    SELECT ${sql.join(
+      WAREHOUSE_TYPE_FILTERS.map((t) => sql`count(*) FILTER (WHERE ${typeCond(t)})::int AS ${sql.raw(t)}`),
+      sql`, `,
+    )}
+      FROM pos k
+     WHERE ${sql.join(where, sql` AND `)}`;
 
   const sitesQ = sql`
     WITH ${ledgerCtes(p)}, ${anchorsCte('anchors_end', p.end)},
@@ -516,13 +553,19 @@ export async function loadPositions(
      GROUP BY s.id, s.code, s.name
      ORDER BY s.code`;
 
-  const [list, siteRows] = await Promise.all([
+  const [list, siteRows, [counts]] = await Promise.all([
     rows<PositionRow>(ex, q),
     rows<SitePositions>(ex, sitesQ),
+    rows<Record<WarehouseTypeFilter, number>>(ex, countsQ),
   ]);
   const names = await loadHolderNames(ex, [...new Set(list.map((r) => r.holder))]);
   const items = list.map((r) => toPosition(r, names, period, p.current));
-  return { items, total: Number(list[0]?.total ?? 0), sites: siteRows.map((s) => ({ ...s, positions: Number(s.positions) })) };
+  return {
+    items,
+    total: Number(list[0]?.total ?? 0),
+    sites: siteRows.map((s) => ({ ...s, positions: Number(s.positions) })),
+    typeCounts: WAREHOUSE_TYPE_FILTERS.map((type) => ({ type, positions: Number(counts?.[type] ?? 0) })),
+  };
 }
 
 export type SitePositions = { id: string; code: string; name: string; positions: number };
@@ -555,6 +598,7 @@ function toPosition(
     name: r.name,
     unit: r.unit,
     itemKind: r.item_kind,
+    types: typesOfAccounts(r.accounts),
     inventoryNumber: r.inventory_number,
     purpose: r.purpose,
     qty: qtyText(r.qty),

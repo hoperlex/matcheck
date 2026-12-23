@@ -3264,6 +3264,8 @@ export const warehouseUploadItems = pgTable(
     inventoryNumber: text('inventory_number'),
     serialNumber: text('serial_number'),
     purpose: varchar('purpose', { length: 24 }),
+    /** Счёт 1С — только для типа материала (0176); в ответы API не отдаётся. */
+    accountCode: varchar('account_code', { length: 16 }),
   },
   (t) => [
     index('warehouse_upload_items_upload_idx').on(t.uploadId),

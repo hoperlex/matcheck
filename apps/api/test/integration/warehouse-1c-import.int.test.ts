@@ -32,6 +32,7 @@ import {
   OnecImportError,
   runOnecImport,
 } from '../../src/domain/warehouse/onec-import/apply.js';
+import { runAccountBackfill } from '../../src/domain/warehouse/onec-import/backfill-accounts.js';
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
@@ -331,6 +332,93 @@ suite(
       });
       expect(r2.changed).toBe(0);
       expect(await uploadsOf(molA)).toHaveLength(2);
+    });
+
+    it('счёт 1С пишется при импорте; в хеш загрузки не входит', async () => {
+      const [imported] = (await uploadsOf(molA)).slice(-1);
+      const got = await sql<{ name_raw: string; account_code: string }[]>`
+        SELECT name_raw, account_code FROM warehouse_upload_items WHERE upload_id = ${imported!.id} ORDER BY row_no`;
+      expect(got.map((r) => r.account_code)).toEqual(['10.08', '10.08', '10.08', '01.08']);
+    });
+
+    describe('заполнение счетов у загрузок, записанных без счёта', () => {
+      const run = (over: Partial<Parameters<typeof runAccountBackfill>[2]> = {}) =>
+        runAccountBackfill(db, file, { asOfDate: today, apply: false, ...over });
+      const fp = async () => (await run()).plan.fingerprint.slice(0, FINGERPRINT_SHOWN);
+      const ids = async () =>
+        [...(await uploadsOf(molA)).slice(-1), ...(await uploadsOf(molBLocal))].map((u) => u.id);
+      const snapshot = async () => sql`
+        SELECT i.id, i.row_no, i.name_raw, i.unit, i.qty, i.item_kind, i.inventory_number, i.site_id, u.request_hash
+          FROM warehouse_upload_items i JOIN warehouse_uploads u ON u.id = i.upload_id
+         WHERE u.mol_id IN (${molA}, ${molBLocal}) ORDER BY i.id`;
+      const accounts = async () =>
+        (
+          await sql<{ account_code: string | null }[]>`
+            SELECT account_code FROM warehouse_upload_items WHERE upload_id = ANY(${await ids()})
+             ORDER BY account_code NULLS LAST`
+        ).map((r) => r.account_code);
+
+      it('dry-run не пишет; без confirm — отказ; расхождение хоть в одной строке — отказ целиком', async () => {
+        await sql`UPDATE warehouse_upload_items SET account_code = NULL WHERE upload_id = ANY(${await ids()})`;
+        const dry = await run();
+        expect(dry.plan).toMatchObject({ ops: 5, rows: 5, problems: [] });
+        expect(dry.plan.accounts).toEqual([
+          { account: '01.08', typed: true, rows: 1 },
+          { account: '10.08', typed: true, rows: 4 },
+        ]);
+        await expect(run({ apply: true })).rejects.toMatchObject({ code: 'fingerprint' });
+
+        for (const [col, bad, good] of [
+          ['qty', '171', '163'],
+          ['unit', 'кг', 'шт'],
+          ['name_raw', 'Другое', P('Анкер забивной')],
+        ] as const) {
+          const [r] = await sql<{ id: string }[]>`
+            UPDATE warehouse_upload_items SET ${sql({ [col]: bad })}
+             WHERE upload_id = ${(await ids())[0]!} AND row_no = 1 RETURNING id`;
+          const p = (await run()).plan;
+          expect(p.problems).toHaveLength(1);
+          await expect(
+            run({ apply: true, confirm: p.fingerprint.slice(0, FINGERPRINT_SHOWN) }),
+          ).rejects.toMatchObject({ code: 'plan_fatal' });
+          await sql`UPDATE warehouse_upload_items SET ${sql({ [col]: good })} WHERE id = ${r!.id}`;
+        }
+        // Другой счёт уже записан — не перезаписываем.
+        await sql`UPDATE warehouse_upload_items SET account_code = '10.09'
+                   WHERE upload_id = ${(await ids())[0]!} AND row_no = 1`;
+        expect((await run()).plan.problems[0]).toMatch(/счёт уже записан и другой/);
+        await sql`UPDATE warehouse_upload_items SET account_code = NULL WHERE upload_id = ANY(${await ids()})`;
+        expect(await accounts()).toEqual([null, null, null, null, null]);
+      });
+
+      it('запись: меняется только счёт; остатки и хеши прежние; повтор — 0 строк', async () => {
+        const before = await snapshot();
+        const stock = await positions(molA);
+        const r = await run({ apply: true, confirm: await fp() });
+        expect(r.changed).toBe(5);
+        expect(await accounts()).toEqual(['01.08', '10.08', '10.08', '10.08', '10.08']);
+        expect(await snapshot()).toEqual(before);
+        expect(await positions(molA)).toEqual(stock);
+        // Прежняя ручная загрузка счёта не получила.
+        const [manual] = await uploadsOf(molA);
+        expect(
+          await sql`SELECT account_code FROM warehouse_upload_items WHERE upload_id = ${manual!.id}`,
+        ).toEqual([{ account_code: null }]);
+
+        const again = await run({ apply: true, confirm: await fp() });
+        expect(again.changed).toBe(0);
+        expect((await load()).plan.ops).toBe(0);
+      });
+
+      it('другая дата или файл — нечего заполнять, запись невозможна', async () => {
+        const other = await runAccountBackfill(
+          db,
+          { ...file, sha256: 'f'.repeat(64) },
+          { asOfDate: today, apply: false },
+        );
+        expect(other.plan.ops).toBe(0);
+        expect(other.plan.problems.join()).toMatch(/нет действующих загрузок/);
+      });
     });
 
     it('--cancel: загрузки импорта отменены, снова действует прежняя; повтор — 0 изменений', async () => {

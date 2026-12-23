@@ -13,7 +13,6 @@ import {
   Select,
   Space,
   Spin,
-  Switch,
   Table,
   Tabs,
   Tag,
@@ -51,13 +50,19 @@ import {
   EntryDescription,
   HeaderHint,
   HolderTags,
+  MaterialTypes,
+  MaterialTypeSelect,
   PeriodControl,
   PositionMarks,
+  TYPE_COLUMN_HINT,
+  TYPE_COLUMN_WIDTH,
   entryQty,
   formatDateTime,
   periodPatch,
   purposeLabel,
   readPeriod,
+  readTypeFilter,
+  typeFilterPatch,
 } from './shared';
 import { ApiError } from '../../services/api';
 
@@ -90,7 +95,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
   const siteId = params.get('site');
   const q = params.get('q') ?? '';
   const purpose = params.get('purpose') ?? undefined;
-  const assetsOnly = params.get('os') === '1';
+  const type = readTypeFilter(params);
   const page = Math.max(1, Number(params.get('page') ?? '1') || 1);
   const [selected, setSelected] = useState<string[]>([]);
   const [trail, setTrail] = useState<{ holder: string; key: string; name: string } | null>(null);
@@ -109,7 +114,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
     siteId: siteId ? [siteId] : undefined,
     q: q || undefined,
     purpose,
-    assetsOnly,
+    type,
     limit: PAGE,
     offset: (page - 1) * PAGE,
   };
@@ -210,6 +215,12 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
             <PositionMarks p={r.p} onOpenTransfer={openTransfer} />
           </div>
         ),
+    },
+    {
+      title: <HeaderHint title="Тип" hint={TYPE_COLUMN_HINT} />,
+      key: 'type',
+      width: TYPE_COLUMN_WIDTH,
+      render: itemCell((p) => <MaterialTypes types={p.types} />),
     },
     { title: 'Ед.', key: 'unit', width: 80, render: itemCell((p) => p.unit) },
     ...(showPurpose
@@ -403,10 +414,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
               onChange={(v?: string) => update({ purpose: v ?? null, page: null })}
               options={DELIVERY_PURPOSE_OPTIONS.map((o) => ({ value: o.key, label: o.label }))}
             />
-            <Space size={4}>
-              <Switch size="small" checked={assetsOnly} onChange={(v) => update({ os: v ? '1' : null, page: null })} />
-              <Typography.Text>только ОС</Typography.Text>
-            </Space>
+            <MaterialTypeSelect value={type} counts={data.data?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} />
           </>
         ) : null}
         {tab === 'materials' && canMove ? (
@@ -426,7 +434,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
           dataSource={rows}
           columns={columns}
           // На узком экране таблица прокручивается, а не сжимает название в столбик.
-          scroll={{ x: 900 }}
+          scroll={{ x: isPeriod ? 1400 : 1115 }}
           expandable={{
             expandedRowKeys: rows.filter((r) => r.kind === 'group' && !collapsed.has(r.rowKey)).map((r) => r.rowKey),
             onExpand: (open, r) =>

@@ -1226,6 +1226,13 @@
       "when": 1800300000000,
       "tag": "0175_user_member_binding",
       "breakpoints": true
+    },
+    {
+      "idx": 176,
+      "version": "7",
+      "when": 1800400000000,
+      "tag": "0176_warehouse_account_code",
+      "breakpoints": true
     }
   ]
 }

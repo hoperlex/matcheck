@@ -90,6 +90,8 @@ export async function buildOnecReportXlsx(
   add('Несколько МОЛ с тем же ФИО (не загружаются)', plan.ambiguous.length);
   add('Строк загружается', loadedRows);
   add('…из них ОС', loadedAssets);
+  for (const u of plan.untypedAccounts)
+    add(`Тип не определён: счёта «${u.account}» нет в таблице типов, строк`, u.rows);
   for (const [k, v] of byReason) add(`Пропущено у найденных МОЛ: ${k}`, v);
   add(
     'Строк у людей не из справочника',
