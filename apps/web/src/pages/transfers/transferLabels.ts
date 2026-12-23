@@ -14,19 +14,24 @@ export const TRANSFER_STATE_LABELS: Record<TransferState, { label: string; color
   cancelled: { label: 'Отменено', color: 'default' },
 };
 
-export function stateLabel(state: string): { label: string; color: string } {
+/** На одном объекте ничего не едет: подтверждённое — «Передано», а не «Принято». */
+export function stateLabel(state: string, sameSite = false): { label: string; color: string } {
+  if (sameSite && state === 'received') return { label: 'Передано', color: 'green' };
   return TRANSFER_STATE_LABELS[state as TransferState] ?? { label: state, color: 'default' };
 }
 
 /** Признаки рядом со статусом — в порядке важности. */
-export function flagLabels(flags: Transfer['flags']): { key: string; label: string; color: string }[] {
+export function flagLabels(flags: Transfer['flags'], sameSite = false): { key: string; label: string; color: string }[] {
   const out: { key: string; label: string; color: string }[] = [];
   if (flags.factAfterClose) out.push({ key: 'factAfterClose', label: 'Факт после отмены', color: 'red' });
-  if (flags.discrepancy) out.push({ key: 'discrepancy', label: 'С расхождением', color: 'volcano' });
+  if (flags.stockWarning) out.push({ key: 'stockWarning', label: 'Не хватает остатка — исправьте', color: 'red' });
+  if (flags.discrepancy) {
+    out.push({ key: 'discrepancy', label: sameSite ? 'Передано меньше' : 'С расхождением', color: 'volcano' });
+  }
   if (flags.withoutPriorApproval) {
     out.push({ key: 'withoutPriorApproval', label: 'Без предварительного согласования', color: 'gold' });
   }
-  if (flags.autoShipment) out.push({ key: 'autoShipment', label: 'Отгрузка создана по приёмке', color: 'default' });
+  if (flags.autoShipment && !sameSite) out.push({ key: 'autoShipment', label: 'Отгрузка создана по приёмке', color: 'default' });
   if (flags.hasDuplicate) out.push({ key: 'hasDuplicate', label: 'Есть повторное оформление', color: 'purple' });
   return out;
 }
@@ -38,8 +43,29 @@ function opName(side: unknown, displayId: unknown): string {
   return typeof displayId === 'number' ? `${s} №${displayId}` : s;
 }
 
+/** Что исправили: «Кабель: 500 → 450; ещё 2». */
+function correctedLines(raw: unknown): string {
+  const lines = Array.isArray(raw) ? (raw as { name?: string; from?: string | null; to?: string | null }[]) : [];
+  const shown = lines.slice(0, 3).map((l) => `${l.name ?? 'строка'}: ${l.from ?? '—'} → ${l.to ?? '—'}`);
+  return [...shown, ...(lines.length > 3 ? [`ещё ${lines.length - 3}`] : [])].join('; ');
+}
+
+/**
+ * События для показа. На одном объекте приёмка и отгрузка — внутренние записи: автоотгрузку
+ * не показываем никогда, а пометки на удаление — если они часть «Отменить передачу».
+ */
+export function visibleEvents<E extends Pick<TransferEvent, 'event' | 'details'>>(events: E[], sameSite: boolean): E[] {
+  if (!sameSite) return events;
+  const revoked = events.some((e) => e.event === 'revoked');
+  return events.filter(
+    (e) =>
+      !((e.event === 'shipped' || e.event === 'reverted') && e.details?.auto === true) &&
+      !(revoked && e.event === 'reverted' && e.details?.action === 'marked'),
+  );
+}
+
 /** Текст события истории — что произошло, без автора и времени. */
-export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>): string {
+export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>, sameSite = false): string {
   const d = e.details ?? {};
   switch (e.event) {
     case 'created':
@@ -61,6 +87,7 @@ export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>
     case 'arrived':
       return 'машина прибыла';
     case 'received':
+      if (sameSite) return d.discrepancy ? 'подтвердил передачу (передано меньше заявленного)' : 'подтвердил передачу';
       return d.discrepancy ? 'подтвердил приёмку (с расхождением)' : 'подтвердил приёмку';
     case 'receipt_updated':
       return d.reconciliation ? 'количества с планшета — для сверки' : 'изменил принятое количество';
@@ -77,6 +104,14 @@ export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>
     }
     case 'primary_changed':
       return `сделал основной: ${opName(d.side, d.displayId)}`;
+    case 'corrected': {
+      const what = correctedLines(d.lines);
+      return `исправил количество${what ? ` — ${what}` : ''}${d.reason ? `. Причина: ${String(d.reason)}` : ''}`;
+    }
+    case 'revoked':
+      return `отменил передачу${d.reason ? `: ${String(d.reason)}` : ''}`;
+    case 'stock_warning':
+      return typeof d.text === 'string' && d.text ? d.text : 'не хватает остатка: материал уже передан дальше';
     case 'attachment_added':
       return `приложил файл «${String(d.fileName ?? '')}»`;
     case 'attachment_removed':

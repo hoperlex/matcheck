@@ -5,8 +5,8 @@
  *   - материалы держателя: карточки объектов, группы по объектам, «Переместить
  *     выбранное» только для позиций одного объекта; форма открывается заполненной
  *     строками со склада, и заявка уходит с ключом позиции и признаком;
- *   - форма: «больше доступного» — предупреждение, ручная строка при загруженном
- *     складе — пометка «нет в материалах отправителя»;
+ *   - форма: «больше доступного» — на одном объекте — ошибка у строки, между объектами — предупреждение;
+ *   - «Объекты»: кто на складе объекта, открытие формы с отправителем;
  *   - меню: «Склады» у админа, менеджера и мониторинга, у инспектора — нет;
  *   - колонка «Учётка» (Э5c): роль, число учёток, не включённые.
  */
@@ -14,7 +14,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UserDto, WarehouseHolderResponse, WarehousePosition } from '@matcheck/contracts';
+import type { UserDto, WarehouseHolderResponse, WarehousePosition, WarehouseSiteHolder, WarehouseSiteResponse, WarehouseSitesResponse } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
 
 const MOL = '11111111-1111-4111-8111-111111111111';
@@ -44,6 +44,8 @@ const pos = (site: { id: string; code: string; name: string }, name: string, pat
   reserved: '0',
   available: '10',
   ...patch,
+  free: patch.free ?? { qty: patch.qty ?? '10', available: patch.available ?? '10' },
+  stored: patch.stored ?? { qty: '0', available: '0' },
 });
 const siteA = { id: SA, code: 'Д56', name: 'ЖК ДОМ 56' };
 const siteB = { id: SB, code: 'ЗИЛ18', name: 'ЖК ЗИЛАРТ' };
@@ -86,7 +88,49 @@ const holderResponse = (): WarehouseHolderResponse => ({
   anchor: { uploadId: '55555555-5555-4555-8555-555555555555', asOfDate: '2026-01-10' },
 });
 
-const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[], gets: [] as string[] }));
+const KS = 'contractor:cccccccc-0000-4000-8000-000000000001';
+const siteHolder = (ref: string, name: string, patch: Partial<WarehouseSiteHolder> = {}): WarehouseSiteHolder => ({
+  holder: ref,
+  kind: ref.split(':')[0] as WarehouseSiteHolder['kind'],
+  id: ref.split(':')[1]!,
+  name,
+  flag: null,
+  positions: 0,
+  assets: 0,
+  stored: 0,
+  siteKind: null,
+  ...patch,
+});
+const sitesResponse = (): WarehouseSitesResponse => ({
+  started: true,
+  startDate: '2026-01-01',
+  date: TODAY,
+  items: [
+    {
+      ...siteA,
+      mols: { holders: 1, positions: 2670, assets: 333 },
+      contractors: { holders: 1, positions: 3, assets: 0 },
+      total: { positions: 2673, assets: 333 },
+      inTransitOut: 1,
+      inTransitIn: 0,
+    },
+  ],
+} as WarehouseSitesResponse);
+const siteResponse = (): WarehouseSiteResponse => ({
+  started: true,
+  startDate: '2026-01-01',
+  date: TODAY,
+  site: siteA,
+  mols: [siteHolder(`mol:${MOL}`, 'Кенгашев Улмас', { positions: 2670, assets: 333 })],
+  contractors: [
+    siteHolder(KS, 'ООО "КС"', { positions: 3, stored: 1, siteKind: 'realization' }),
+    siteHolder('contractor:cccccccc-0000-4000-8000-000000000003', 'АО "МОНТАЖРЕГИОН"'),
+    siteHolder('contractor_op:cccccccc-0000-4000-8000-000000000004', 'ООО "СВ ТИМ"', { positions: 1 }),
+  ],
+  otherMols: [],
+});
+
+const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[], gets: [] as string[], preview: {} as object }));
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -94,6 +138,8 @@ vi.mock('../../services/api', () => ({
       state.gets.push(path);
       if (path.startsWith('/warehouses/settings')) return { startDate: state.started ? '2026-01-01' : null };
       if (path.startsWith(`/warehouses/holders/${encodeURIComponent(`mol:${MOL}`)}`)) return holderResponse();
+      if (path.startsWith('/warehouses/sites/')) return siteResponse();
+      if (path.startsWith('/warehouses/sites')) return sitesResponse();
       if (path.startsWith('/warehouses?')) {
         return { started: state.started, startDate: '2026-01-01', date: TODAY, items: state.holders, total: state.holders.length };
       }
@@ -101,6 +147,7 @@ vi.mock('../../services/api', () => ({
       return { items: [], total: 0 };
     },
     post: async (path: string, body: unknown) => {
+      if (path.endsWith('/preview')) return { sameSite: false, lines: [], changes: [], ...state.preview };
       state.posts.push({ path, body });
       return { id: (body as { id: string }).id, displayId: 77, items: [] };
     },
@@ -145,6 +192,7 @@ beforeEach(() => {
   state.posts = [];
   state.holders = [];
   state.gets = [];
+  state.preview = {};
   useAuthStore.setState({ user: user('manager') } as never);
 });
 afterEach(() => cleanup());
@@ -235,14 +283,11 @@ describe('«Склады»', () => {
     expect((ready as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(ready);
 
-    // Форма: строка со склада, количество — доступное, «Откуда» зафиксировано.
+    // Форма: объект и отправитель зафиксированы, количество — всё доступное.
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('со склада')).toBeTruthy();
-    expect(within(dialog).getByText('МОЛ-отправитель зафиксирован: позиции выбраны с его склада')).toBeTruthy();
-    expect((within(dialog).getByDisplayValue('236') as HTMLInputElement).value).toBe('236');
-    // Больше доступного — предупреждение, не ошибка.
-    fireEvent.change(within(dialog).getByDisplayValue('236'), { target: { value: '300' } });
-    expect(await within(dialog).findByText(/Больше доступного на складе \(236\)/)).toBeTruthy();
+    const locked = (name: string) => (within(dialog).getByRole('combobox', { name }) as HTMLInputElement).disabled;
+    expect([locked('Объект'), locked('От кого'), locked('Кому')]).toEqual([true, true, false]);
+    expect((within(dialog).getByRole('spinbutton', { name: 'Передать' }) as HTMLInputElement).value).toBe('236');
   });
 });
 
@@ -336,6 +381,41 @@ describe('список ответственных', () => {
   });
 });
 
+describe('вкладка «Объекты»', () => {
+  const openSite = async () => {
+    renderAt('/warehouses?tab=sites');
+    fireEvent.click(await screen.findByText('Д56'));
+    await screen.findByText(/^Центральный склад Д56/);
+  };
+
+  it('склад объекта — материалы МОЛ и подрядчиков; без остатка — одной строкой', async () => {
+    await openSite();
+    expect(screen.getByText('с объекта 1')).toBeTruthy();
+    expect(screen.getByText('Кенгашев Улмас')).toBeTruthy();
+    expect(screen.getByText('ООО "КС"')).toBeTruthy();
+    expect(screen.getByText('на хранении 1')).toBeTruthy();
+    expect(screen.queryByText('АО "МОНТАЖРЕГИОН"')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Ещё без остатка: 1' }));
+    expect(screen.getByText('АО "МОНТАЖРЕГИОН"')).toBeTruthy();
+    // Нет в справочнике подрядчиков — стороной перемещения быть не может.
+    const row = screen.getByText('ООО "СВ ТИМ"').closest('tr')!;
+    expect((within(row).getByRole('button', { name: /Переместить/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('«Переместить» у подрядчика — форма с объектом и отправителем', async () => {
+    await openSite();
+    fireEvent.click(within(screen.getByText('ООО "КС"').closest('tr')!).getByRole('button', { name: /Переместить/ }));
+    const dialog = (await screen.findByText('Новое перемещение')).closest<HTMLElement>('.ant-modal')!;
+    await waitFor(() => expect(within(dialog).getByText('ООО "КС"')).toBeTruthy());
+    expect(within(dialog).getByText('Выберите, кому')).toBeTruthy();
+    cleanup();
+    await openSite();
+    fireEvent.click(screen.getByRole('button', { name: /Переместить со склада/ }));
+    const d2 = (await screen.findByText('Новое перемещение')).closest<HTMLElement>('.ant-modal')!;
+    expect(within(d2).getByText('Центральный склад')).toBeTruthy();
+  });
+});
+
 describe('меню', () => {
   it('«Склады» — у админа, менеджера и мониторинга, у инспектора нет', () => {
     const has = (role: UserDto['role']) => filterByRole(role).some((n) => n.key === 'warehouses');
@@ -348,6 +428,36 @@ describe('меню', () => {
 });
 
 describe('строка со склада → тело заявки', () => {
+  it('больше доступного: на одном объекте отправить нельзя, между объектами — предупреждение', async () => {
+    const { TransferFormModal } = await import('../transfers/TransferFormModal');
+    const { draftFromPosition } = await import('../transfers/StockPickerModal');
+    const show = (sameSite: boolean) =>
+      render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter>
+            <TransferFormModal
+              editing={null}
+              initial={{ fromSiteId: SA, toSiteId: sameSite ? undefined : SB, sameSite, from: `mol:${MOL}`, to: 'mol:66666666-6666-4666-8666-666666666666', items: [{ ...draftFromPosition(profile), qty: '300' }] }}
+              onClose={() => undefined}
+              onSaved={() => undefined}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    state.preview = {
+      changes: [],
+      lines: [{ lineNo: 1, status: 'not_enough', available: '236', sourceKey: profile.key, purpose: 'tolling_act', types: [], candidates: [] }],
+    };
+    const send = () => screen.getByRole('button', { name: 'Отправить на согласование' }) as HTMLButtonElement;
+    show(true);
+    expect(await screen.findByText('Доступно 236, указано 300')).toBeTruthy();
+    expect(send().disabled).toBe(true);
+    cleanup();
+    show(false);
+    expect(await screen.findByText(/Доступно 236, указано 300 — отправить можно/)).toBeTruthy();
+    expect(send().disabled).toBe(false);
+  });
+
   it('ключ позиции и признак уходят на сервер', async () => {
     const { TransferFormModal } = await import('../transfers/TransferFormModal');
     const { draftFromPosition } = await import('../transfers/StockPickerModal');
@@ -358,7 +468,7 @@ describe('строка со склада → тело заявки', () => {
           <TransferFormModal
             editing={null}
             lockFrom
-            initial={{ fromSiteId: SA, toSiteId: SB, fromMolId: MOL, toMolId: '66666666-6666-4666-8666-666666666666', items: [draftFromPosition(profile)] }}
+            initial={{ fromSiteId: SA, toSiteId: SB, sameSite: false, from: `mol:${MOL}`, to: 'mol:66666666-6666-4666-8666-666666666666', items: [draftFromPosition(profile)] }}
             onClose={() => undefined}
             onSaved={saved}
           />

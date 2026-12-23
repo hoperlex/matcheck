@@ -1,25 +1,26 @@
-// «Новое перемещение» и правка заявки. id заявки создаётся при открытии формы —
-// повтор сохранения (двойное нажатие, обрыв связи) не заводит вторую заявку.
-// Позиции — вручную, из Excel по шаблону или со склада отправителя («Из материалов
-// отправителя», «Переместить выбранное» в «Складах»): строка со склада несёт ключ
-// позиции и признак, и у отправителя убывает ровно она. Строки с ошибками подсвечены,
-// пока они есть, сохранить нельзя. Документы к новой заявке загружаются сразу после
-// её создания; у существующей — в карточке.
+// «Новое перемещение» и правка заявки — одна форма на все варианты, сверху вниз: объект →
+// от кого → кому → материалы → «Что изменится». Стороны — Центральный склад, МОЛ или
+// подрядчик, в том числе на одном объекте (переход по документам, без вывоза). Лишние
+// вопросы не показываются: за кем числится материал подрядчика на складе и МОЛ склада
+// спрашиваются, только когда материал идёт на склад или через него.
+//
+// id заявки создаётся при открытии формы — повтор сохранения (двойное нажатие, обрыв
+// связи) не заводит вторую заявку. Позиции — из остатков отправителя, вручную или из
+// Excel; остаток каждой строки сверяет сервер (предпросмотр), сообщение — у своей строки.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Alert,
   Button,
-  Col,
+  Checkbox,
   Input,
   InputNumber,
   Modal,
-  Row,
+  Radio,
   Select,
   Space,
   Table,
   Tag,
-  Tooltip,
   Typography,
   Upload,
   message,
@@ -29,142 +30,92 @@ import { useQuery } from '@tanstack/react-query';
 import {
   TRANSFER_ATTACHMENT_EXTENSIONS,
   TRANSFER_ATTACHMENT_MAX_BYTES,
-  type DeliveryPurpose,
   type Site,
   type Transfer,
   type WarehouseTransferOptions,
-  type TransferItemInput,
 } from '@matcheck/contracts';
 import { api } from '../../services/api';
-import { downloadItemsTemplate, transfersApi } from '../../services/transfers';
-import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelect';
+import { downloadItemsTemplate, transfersApi, transfersKeys } from '../../services/transfers';
+import { qtyRu } from '../../services/warehouses';
 import { UnitSelect } from '../../shared/ui/UnitSelect';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
-import { warehousesApi, warehousesKeys } from '../../services/warehouses';
-import { StockPickerModal } from './StockPickerModal';
+import { MaterialTypes } from '../warehouses/shared';
+import { ChangesPreview } from './ChangesPreview';
+import { SideSelect } from './SideSelect';
+import { StockPickerModal, takenKey } from './StockPickerModal';
 import { transferErrorText } from './TransferFactModals';
+import { CENTRAL, holderTitle, isContractorRef, isMolRef, type SideRef } from './sides';
+import {
+  EMPTY_SIDES,
+  blankItem,
+  draftItemErrors,
+  isBlankDraft,
+  itemsFromCard,
+  requestedTotal,
+  shortageText,
+  sideQuestions,
+  sidesFromCard,
+  sidesProblem,
+  toSiteOf,
+  transferBody,
+  viaSiteOf,
+  type DraftItem,
+  type FormSides,
+  type PreviewLine,
+  type TransferFormInitial,
+} from './transferForm';
+import { molGroups, nameOfRef, useSideOptions } from './useSideOptions';
 
-export type DraftItem = {
-  key: string;
-  id?: string;
-  itemKind: 'material' | 'asset';
-  nameRaw: string;
-  unit: string | null;
-  qty: string | null;
-  inventoryNumber: string | null;
-  serialNumber: string | null;
-  comment: string | null;
-  materialId?: string | null;
-  assetId?: string | null;
-  importErrors?: string[];
-  /** Ключ позиции склада отправителя, из которой строка выбрана; нет — строка вручную. */
-  sourceKey?: string | null;
-  purpose?: DeliveryPurpose | null;
-  /** Доступно на складе в момент выбора — для предупреждения «больше доступного». */
-  available?: string | null;
-};
+const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 
-export type TransferFormInitial = {
-  fromSiteId?: string;
-  toSiteId?: string;
-  fromMolId?: string | null;
-  toMolId?: string | null;
-  comment?: string | null;
-  items?: DraftItem[];
-};
-
-const blankItem = (): DraftItem => ({
-  key: crypto.randomUUID(),
-  itemKind: 'material',
-  nameRaw: '',
-  unit: null,
-  qty: null,
-  inventoryNumber: null,
-  serialNumber: null,
-  comment: null,
-});
-
-/** Ошибки строки на клиенте — те же правила, что проверит сервер. */
-export function draftItemErrors(i: DraftItem): string[] {
-  const out: string[] = [];
-  if (!i.nameRaw.trim()) out.push('Нет наименования');
-  if (!i.unit) out.push('Нет единицы');
-  const q = i.qty === null ? NaN : Number(i.qty);
-  if (!(q > 0)) out.push('Количество больше нуля');
-  if (i.itemKind === 'asset' && i.qty !== null && q !== 1) out.push('ОС — количество 1');
-  return out;
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value);
+  useEffect(() => {
+    const id = setTimeout(() => setV(value), ms);
+    return () => clearTimeout(id);
+  }, [value, ms]);
+  return v;
 }
 
-/** Нетронутая строка: в ней ничего не введено — не ошибка и при сохранении отбрасывается. */
-export function isBlankDraft(i: DraftItem): boolean {
+/** Ряд формы: подпись слева, поле справа. */
+function Field({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
-    !i.importErrors?.length &&
-    !i.nameRaw.trim() &&
-    !i.unit &&
-    (i.qty === null || i.qty === '') &&
-    !i.inventoryNumber?.trim() &&
-    !i.serialNumber?.trim() &&
-    !i.comment?.trim()
+    // На узком экране поле уходит под подпись.
+    <div style={{ display: 'flex', flexWrap: 'wrap', columnGap: 12, marginBottom: 12 }}>
+      <div style={{ flex: '0 0 132px', paddingTop: 5 }}>
+        <Typography.Text strong>{label}</Typography.Text>
+      </div>
+      <div style={{ flex: '1 1 340px', minWidth: 0 }}>{children}</div>
+    </div>
   );
 }
 
-export function itemsFromCard(card: Transfer): DraftItem[] {
-  return card.items.map((i) => ({
-    key: i.id,
-    id: i.id,
-    itemKind: i.itemKind,
-    nameRaw: i.nameRaw,
-    unit: i.unit,
-    qty: i.qty,
-    inventoryNumber: i.inventoryNumber,
-    serialNumber: i.serialNumber,
-    comment: i.comment,
-    materialId: i.materialId,
-    assetId: i.assetId,
-    sourceKey: i.sourceKey,
-    purpose: i.purpose,
-  }));
-}
-
-/** Довоз: недостача по строкам (заявлено − принято > 0) новой заявкой того же маршрута. */
-export function shortageInitial(card: Transfer): TransferFormInitial {
-  const items = card.items
-    .map((i) => ({ i, short: Number(i.qty) - Number(i.receivedQty ?? '0') }))
-    .filter((x) => x.short > 0)
-    .map(({ i, short }) => ({
-      ...itemsFromCard({ ...card, items: [i] })[0]!,
-      key: crypto.randomUUID(),
-      id: undefined,
-      qty: String(Math.round(short * 10000) / 10000),
-    }));
-  return {
-    fromSiteId: card.fromSite.id,
-    toSiteId: card.toSite.id,
-    fromMolId: card.fromMol?.id ?? null,
-    toMolId: card.toMol?.id ?? null,
-    comment: `Довоз по П-${card.displayId}`,
-    items,
+function initialSides(
+  editing: Transfer | null,
+  initial: TransferFormInitial | undefined,
+  member: WarehouseTransferOptions | undefined,
+): FormSides {
+  const given: Partial<FormSides> = editing ? sidesFromCard(editing) : (initial ?? {});
+  const s: FormSides = {
+    ...EMPTY_SIDES,
+    fromSiteId: given.fromSiteId,
+    toSiteId: given.toSiteId,
+    sameSite: given.sameSite ?? !given.toSiteId,
+    from: given.from ?? null,
+    to: given.to ?? null,
+    viaCentral: given.viaCentral ?? false,
+    viaSiteId: given.viaSiteId ?? null,
+    custody: given.custody ?? null,
+    warehouseMolId: given.warehouseMolId ?? null,
   };
+  if (member) {
+    s.from = member.holder.holder;
+    // Объект один — выбирать нечего.
+    if (!s.fromSiteId && member.fromSites.length === 1) s.fromSiteId = member.fromSites[0]!.id;
+  }
+  return s;
 }
-
-function toInput(i: DraftItem): TransferItemInput {
-  return {
-    ...(i.id ? { id: i.id } : {}),
-    itemKind: i.itemKind,
-    nameRaw: i.nameRaw.trim(),
-    unit: i.unit!,
-    qty: i.qty!,
-    inventoryNumber: i.inventoryNumber?.trim() || null,
-    serialNumber: i.serialNumber?.trim() || null,
-    comment: i.comment?.trim() || null,
-    materialId: i.materialId ?? null,
-    assetId: i.assetId ?? null,
-    ...(i.sourceKey ? { sourceKey: i.sourceKey, purpose: i.purpose ?? null } : {}),
-  };
-}
-
-const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 
 export function TransferFormModal({
   editing,
@@ -176,61 +127,117 @@ export function TransferFormModal({
 }: {
   editing: Transfer | null;
   initial?: TransferFormInitial;
-  /** «Откуда» зафиксировано: форма открыта со склада держателя. */
+  /** «Объект» и «От кого» зафиксированы: форма открыта с отмеченными позициями держателя. */
   lockFrom?: boolean;
   /**
-   * Режим «Пользователя» (склады): отправитель — он сам (МОЛ или его подрядчик), списки
-   * объектов, получателей и единиц — из GET /warehouses/me/transfer-options. Общие
-   * справочники (/sites, /responsible-persons, /units) ему закрыты и не запрашиваются.
+   * Режим «Пользователя» (склады): отправитель — он сам, списки объектов, получателей и
+   * единиц — из GET /warehouses/me/transfer-options. Общие справочники (/sites,
+   * /responsible-persons, /units) ему закрыты и не запрашиваются.
    */
   member?: WarehouseTransferOptions;
   onClose: () => void;
   onSaved: (card: Transfer) => void;
 }) {
-  const transferId = useMemo(() => editing?.id ?? crypto.randomUUID(), [editing]);
-  const [fromSiteId, setFromSiteId] = useState<string | undefined>(editing?.fromSite.id ?? initial?.fromSiteId);
-  const [toSiteId, setToSiteId] = useState<string | undefined>(editing?.toSite.id ?? initial?.toSiteId);
-  const memberHolder = member?.holder;
-  // Пользователь-подрядчик перемещает материалы подрядчика: заявка подрядчика, без МОЛ.
-  const asContractor = memberHolder?.kind === 'contractor';
-  const [fromMolId, setFromMolId] = useState<string | null>(
-    memberHolder?.kind === 'mol'
-      ? memberHolder.id
-      : asContractor
-        ? null
-        : (editing?.fromMol?.id ?? initial?.fromMolId ?? null),
-  );
-  const [toMolId, setToMolId] = useState<string | null>(editing?.toMol?.id ?? initial?.toMolId ?? null);
+  const newId = useMemo(() => crypto.randomUUID(), []);
+  // «Создать заново»: объекты у созданной заявки не меняются, поэтому при сохранении
+  // прежняя отменяется, а новая создаётся с введёнными данными.
+  const [replacing, setReplacing] = useState(false);
+  const updating = editing && !replacing ? editing : null;
+  const [sides, setSides] = useState<FormSides>(() => initialSides(editing, initial, member));
   const [comment, setComment] = useState<string>(editing?.comment ?? initial?.comment ?? '');
-  const [items, setItems] = useState<DraftItem[]>(
-    editing ? itemsFromCard(editing) : initial?.items?.length ? initial.items : [blankItem()],
-  );
+  const [items, setItems] = useState<DraftItem[]>(() => (editing ? itemsFromCard(editing) : (initial?.items ?? [])));
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const perms = usePermissions();
-  const stockAllowed = perms.canView('warehouses');
-  // Склад отправителя на сегодня: есть ли что выбирать и что помечать «не со склада».
-  const senderStock = useQuery({
-    queryKey: warehousesKeys.holder(`mol:${fromMolId}`, { site: fromSiteId, form: true }),
-    queryFn: () => warehousesApi.holder(`mol:${fromMolId}`, { siteId: [fromSiteId!], limit: 500 }),
-    enabled: stockAllowed && !!fromMolId && !!fromSiteId,
-    staleTime: 30_000,
-  });
-  const stockReady = !!senderStock.data?.started && (senderStock.data?.items.length ?? 0) > 0;
+  const [confirm, confirmHolder] = Modal.useModal();
+  const stockAllowed = usePermissions().canView('warehouses');
+  const canPick = !!member || stockAllowed;
+
+  const sitesLocked = !!updating;
+  const fromLocked = lockFrom && !replacing;
+  const central = sides.from === CENTRAL;
+  const toSiteId = toSiteOf(sides);
+  const givenNames = useMemo(
+    () => (editing ? sidesFromCard(editing).names : (initial?.names ?? {})),
+    [editing, initial],
+  );
+  const namesFor = (refs: (SideRef | null | undefined)[]) =>
+    Object.fromEntries(refs.flatMap((r) => (r && givenNames[r] ? [[r, givenNames[r]]] : [])));
+  const fromNames = useMemo(() => namesFor([sides.from]), [sides.from, givenNames]); // eslint-disable-line react-hooks/exhaustive-deps
+  const toNames = useMemo(() => namesFor([sides.to]), [sides.to, givenNames]); // eslint-disable-line react-hooks/exhaustive-deps
+  const molRef = sides.warehouseMolId ? `mol:${sides.warehouseMolId}` : null;
+  const molNames = useMemo(() => namesFor([molRef]), [molRef, givenNames]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const filled = useMemo(() => items.filter((i) => !isBlankDraft(i)), [items]);
+  const ask = sideQuestions(sides, filled);
+  const fromOptions = useSideOptions(sides.fromSiteId, { member, names: fromNames });
+  const toOptions = useSideOptions(toSiteId, { member, names: toNames });
+  const warehouseOptions = useSideOptions(ask.askMol ? ask.warehouseSiteId : undefined, { member, names: molNames });
 
   const sites = useQuery({
     queryKey: ['sites', { activeOnly: true, limit: 200 }],
     queryFn: () => api.get<{ items: Site[]; total: number }>('/sites?activeOnly=true&limit=200'),
     enabled: !member,
   });
-  const siteLabel = (s: { id: string; code: string; name: string }) => ({ value: s.id, label: `${s.code} · ${s.name}` });
-  const siteOptions = (sites.data?.items ?? []).map(siteLabel);
-  // Пользователю — только допустимые объекты: «откуда» — где у него числится, «куда» — из вариантов.
-  const fromOptions = member ? member.fromSites.map(siteLabel) : siteOptions;
-  const toOptions = member ? member.toSites.map(siteLabel) : siteOptions;
+  const knownSites = useMemo(() => {
+    const list = [
+      ...(member ? [...member.fromSites, ...member.toSites] : (sites.data?.items ?? [])),
+      ...(editing ? [editing.from.site, editing.to.site] : (initial?.sites ?? [])),
+    ];
+    return new Map(list.map((s) => [s.id, s] as const));
+  }, [member, sites.data, editing, initial]);
+  const siteOption = (s: { id: string; code: string; name: string }) => ({ value: s.id, label: `${s.code} · ${s.name}` });
+  const withCurrent = (list: { id: string; code: string; name: string }[], id: string | undefined) => {
+    const cur = id && !list.some((s) => s.id === id) ? knownSites.get(id) : undefined;
+    return [...(cur ? [cur] : []), ...list].map(siteOption);
+  };
+  const fromSiteOptions = withCurrent(member ? member.fromSites : (sites.data?.items ?? []), sides.fromSiteId);
+  const toSiteOptions = withCurrent(member ? member.toSites : (sites.data?.items ?? []), sides.toSiteId).filter(
+    (o) => o.value !== sides.fromSiteId,
+  );
+  const codeOf = (id: string | undefined) => (id ? knownSites.get(id)?.code : undefined);
+
+  /**
+   * Сменился отправитель: позиции из его остатков у нового — чужие, их убираем (с
+   * предупреждением); вписанные вручную и из Excel остаются, но без держателя.
+   */
+  const changeSender = (next: Partial<FormSides>) => {
+    const apply = () => {
+      setSides((p) => {
+        const s = { ...p, ...next };
+        // Прежние ответы относились к другому отправителю.
+        s.custody = null;
+        if (s.sameSite && s.from && s.from === s.to) s.to = null;
+        if (s.from === CENTRAL) s.viaCentral = false;
+        return s;
+      });
+      setItems((p) =>
+        p
+          .filter((i) => !i.sourceKey)
+          .map((i) => ({ ...i, holder: null, holderName: null, fromStorage: null })),
+      );
+    };
+    const own = items.filter((i) => i.sourceKey).length;
+    if (!own) return apply();
+    void confirm.confirm({
+      title: 'Сменить отправителя?',
+      content: `Выбранные из остатков позиции (${own}) уберутся из заявки: они числятся за прежним отправителем.`,
+      okText: 'Сменить',
+      cancelText: 'Не менять',
+      onOk: apply,
+    });
+  };
+
+  const changeFromSite = (id: string) =>
+    changeSender({
+      fromSiteId: id,
+      from: member ? sides.from : null,
+      ...(sides.sameSite ? { to: null, warehouseMolId: null } : {}),
+      ...(sides.toSiteId === id ? { toSiteId: undefined, to: null } : {}),
+      viaSiteId: null,
+    });
 
   const patch = (key: string, p: Partial<DraftItem>) =>
     setItems((prev) =>
@@ -242,17 +249,41 @@ export function TransferFormModal({
       }),
     );
 
-  const rowErrors = items.map((i) =>
-    isBlankDraft(i) ? [] : i.importErrors?.length ? i.importErrors : draftItemErrors(i),
+  const rowErrors = new Map(
+    filled.map((i) => [i.key, i.importErrors?.length ? i.importErrors : draftItemErrors(i, { central })] as const),
   );
-  const invalidRows = rowErrors.filter((e) => e.length > 0).length;
-  const filled = items.filter((i) => !isBlankDraft(i));
-  const headerError = !fromSiteId || !toSiteId
-    ? 'Выберите объекты «Откуда» и «Куда»'
-    : fromSiteId === toSiteId
-      ? 'Объекты «Откуда» и «Куда» совпадают'
-      : !asContractor && (!fromMolId || !toMolId)
-        ? 'Выберите МОЛ отправителя и получателя'
+  const localErrors = [...rowErrors.values()].filter((e) => e.length > 0).length;
+  const problem = sidesProblem(sides, filled);
+
+  // ─── «Что изменится» и остаток по строкам — с сервера ─────────────────────
+  const body = !problem && !localErrors && filled.length ? transferBody(sides, filled, '') : null;
+  const bodyKey = body
+    ? JSON.stringify({ ...body, ...(editing ? { transferId: editing.id } : {}) })
+    : '';
+  const sentKey = useDebounced(bodyKey, 400);
+  const preview = useQuery({
+    queryKey: transfersKeys.preview(sentKey),
+    queryFn: () => transfersApi.preview(JSON.parse(sentKey) as Parameters<typeof transfersApi.preview>[0]),
+    enabled: !!sentKey && sentKey === bodyKey,
+    retry: false,
+    gcTime: 60_000,
+    // Остаток мог освободиться (чужую заявку отменили) — форма узнаёт об этом сама.
+    refetchInterval: 20_000,
+    refetchOnWindowFocus: true,
+  });
+  const current = !!bodyKey && sentKey === bodyKey;
+  const lines = current ? preview.data?.lines : undefined;
+  const lineOf = new Map<string, PreviewLine>(lines ? filled.map((i, n) => [i.key, lines[n]!] as const) : []);
+  const blocks = (l: PreviewLine | undefined) =>
+    l?.status === 'ambiguous' || (l?.status === 'not_enough' && sides.sameSite);
+  const stockErrors = filled.filter((i) => blocks(lineOf.get(i.key))).length;
+  const invalidRows = localErrors + stockErrors;
+  const waiting = problem
+    ? problem
+    : filled.length === 0
+      ? 'Добавьте материалы'
+      : invalidRows > 0
+        ? `Исправьте строки с ошибками: ${invalidRows}`
         : null;
 
   const importExcel = async (file: File) => {
@@ -286,23 +317,28 @@ export function TransferFormModal({
   };
 
   const save = async () => {
-    if (headerError || invalidRows > 0 || filled.length === 0) return;
+    if (waiting) return;
     setBusy(true);
     setError(null);
-    const body = {
-      ownerKind: asContractor ? ('contractor' as const) : ('mol' as const),
-      fromSiteId: fromSiteId!,
-      toSiteId: toSiteId!,
-      fromMolId: asContractor ? null : fromMolId,
-      toMolId: asContractor ? null : toMolId,
-      ...(asContractor ? { contractorCustomerId: memberHolder!.id } : {}),
-      comment: comment.trim() || null,
-      items: filled.map(toInput),
-    };
+    const input = transferBody(sides, filled, comment);
     try {
-      let card = editing
-        ? await transfersApi.update(editing.id, { ...body, baseVersion: editing.version })
-        : await transfersApi.create({ id: transferId, ...body });
+      let card: Transfer;
+      if (updating) {
+        card = await transfersApi.update(updating.id, { ...input, baseVersion: updating.version });
+      } else {
+        // Прежнюю отменяем, только если новая пройдёт: предпросмотр считает остаток без
+        // её резерва. Повтор после обрыва безопасен: отменённая второй раз не отменяется.
+        if (editing) {
+          const check = await transfersApi.preview({ ...input, transferId: editing.id });
+          if (check.lines.some(blocks)) {
+            await preview.refetch();
+            setError('Материала не хватает — прежняя заявка не отменена. Исправьте отмеченные строки.');
+            return;
+          }
+          await transfersApi.cancel(editing.id, 'Создана заново');
+        }
+        card = await transfersApi.create({ id: newId, ...input, items: input.items.map((i) => ({ ...i, ...(editing ? { id: undefined } : {}) })) });
+      }
       for (const f of files) {
         try {
           card = await transfersApi.addAttachment(card.id, f);
@@ -310,7 +346,7 @@ export function TransferFormModal({
           message.error(`Файл «${f.name}» не загружен: ${transferErrorText(err)}. Приложите его в карточке.`);
         }
       }
-      message.success(editing ? 'Заявка сохранена' : 'Заявка создана и отправлена на согласование');
+      message.success(updating ? 'Заявка сохранена' : 'Заявка создана и отправлена на согласование');
       onSaved(card);
     } catch (err) {
       setError(transferErrorText(err));
@@ -319,257 +355,530 @@ export function TransferFormModal({
     }
   };
 
+  const senderName = member?.holder.name ?? nameOfRef(fromOptions.groups, sides.from);
+  const contractorName =
+    isContractorRef(sides.from) && senderName ? senderName : 'подрядчиком';
+  const warehouseCode = codeOf(ask.warehouseSiteId);
+  const molExcluded = [
+    ask.warehouseSiteId === sides.fromSiteId ? sides.from : null,
+    ask.warehouseSiteId === toSiteId ? sides.to : null,
+  ];
+
+  const lineNote = (i: DraftItem): ReactNode => {
+    const errors = rowErrors.get(i.key);
+    if (errors?.length) return <Note type="danger">{errors.join('; ')}</Note>;
+    const l = lineOf.get(i.key);
+    if (!l) return null;
+    if (l.status === 'ambiguous') {
+      return (
+        <div>
+          <Note type="danger">Подходит несколько позиций — выберите нужную</Note>
+          <Select
+            size="small"
+            aria-label="Уточнить позицию"
+            style={{ width: '100%' }}
+            placeholder="Выберите позицию из остатков"
+            value={null}
+            onChange={(key: string | null) => {
+              const c = l.candidates.find((x) => x.key === key);
+              if (!c) return;
+              patch(i.key, {
+                sourceKey: c.key,
+                nameRaw: c.name,
+                unit: c.unit,
+                purpose: c.purpose,
+                inventoryNumber: c.inventoryNumber ?? i.inventoryNumber,
+                available: c.available,
+              });
+            }}
+            options={l.candidates.map((c) => ({
+              value: c.key,
+              label: [
+                c.name,
+                c.inventoryNumber ? `инв. ${c.inventoryNumber}` : null,
+                c.purpose ? DELIVERY_PURPOSE_LABELS[c.purpose] : null,
+                `доступно ${qtyRu(c.available)}`,
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            }))}
+          />
+        </div>
+      );
+    }
+    if (l.status === 'not_enough') {
+      const text = shortageText(l.available, requestedTotal(filled, lines!, filled.indexOf(i)));
+      return sides.sameSite ? (
+        <Note type="danger">{text}</Note>
+      ) : (
+        <Note type="warning">{text} — отправить можно, но у отправителя останется минус</Note>
+      );
+    }
+    if (l.status === 'unknown') {
+      return <Note type="secondary">Нет в остатках отправителя: у него появится минус, пока не заведён приход</Note>;
+    }
+    if (!i.sourceKey) {
+      return (
+        <Note type="secondary">
+          Нашли в остатках{l.purpose ? ` · ${DELIVERY_PURPOSE_LABELS[l.purpose]}` : ''}
+        </Note>
+      );
+    }
+    return null;
+  };
+
+  const lineColumns = [
+    { title: '#', key: 'n', width: 40, render: (_: unknown, i: DraftItem) => filled.indexOf(i) + 1 || '' },
+    {
+      title: 'Наименование',
+      key: 'name',
+      render: (_: unknown, i: DraftItem) => (
+        <div>
+          {i.sourceKey ? (
+            <div>
+              {i.nameRaw}
+              {i.inventoryNumber ? <Typography.Text type="secondary"> · инв. {i.inventoryNumber}</Typography.Text> : null}
+              {i.purpose ? <Tag style={{ marginLeft: 6 }}>{DELIVERY_PURPOSE_LABELS[i.purpose]}</Tag> : null}
+            </div>
+          ) : (
+            <>
+              <Input
+                aria-label="Наименование"
+                placeholder="Наименование"
+                value={i.nameRaw}
+                onChange={(e) => patch(i.key, { nameRaw: e.target.value })}
+                maxLength={500}
+              />
+              {i.itemKind === 'asset' ? (
+                <Space.Compact style={{ width: '100%', marginTop: 4 }}>
+                  <Input
+                    placeholder="Инв. №"
+                    value={i.inventoryNumber ?? ''}
+                    onChange={(e) => patch(i.key, { inventoryNumber: e.target.value })}
+                  />
+                  <Input
+                    placeholder="Сер. №"
+                    value={i.serialNumber ?? ''}
+                    onChange={(e) => patch(i.key, { serialNumber: e.target.value })}
+                  />
+                </Space.Compact>
+              ) : null}
+            </>
+          )}
+          {lineNote(i)}
+        </div>
+      ),
+    },
+    ...(central
+      ? [
+          {
+            title: 'Чья позиция',
+            key: 'holder',
+            width: 230,
+            render: (_: unknown, i: DraftItem) =>
+              i.sourceKey && i.holder ? (
+                <div>
+                  {holderTitle({ kind: isMolRef(i.holder) ? 'mol' : 'contractor', name: i.holderName ?? nameOfRef(fromOptions.groups, i.holder) ?? '…' })}
+                  {i.fromStorage ? (
+                    <div>
+                      <Tag color="cyan">с хранения</Tag>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  <SideSelect
+                    ariaLabel="Чья позиция"
+                    placeholder="Чья позиция"
+                    value={i.holder ?? null}
+                    groups={fromOptions.groups
+                      .map((g) => ({ ...g, options: g.options.filter((o) => o.value !== CENTRAL) }))
+                      .filter((g) => g.options.length > 0)}
+                    onChange={(ref) => patch(i.key, { holder: ref, holderName: null, fromStorage: null })}
+                  />
+                  {isContractorRef(i.holder) ? (
+                    <Select
+                      aria-label="Откуда берётся"
+                      style={{ width: '100%', marginTop: 4 }}
+                      placeholder="Откуда берётся"
+                      value={i.fromStorage == null ? undefined : i.fromStorage ? 'stored' : 'free'}
+                      onChange={(v) => patch(i.key, { fromStorage: v === 'stored' })}
+                      options={[
+                        { value: 'stored', label: 'с хранения на складе' },
+                        { value: 'free', label: 'у подрядчика' },
+                      ]}
+                    />
+                  ) : null}
+                </>
+              ),
+          },
+        ]
+      : []),
+    {
+      title: 'Тип',
+      key: 'kind',
+      width: 150,
+      render: (_: unknown, i: DraftItem) => {
+        const types = lineOf.get(i.key)?.types ?? i.types ?? [];
+        if (i.sourceKey) return types.length || i.itemKind === 'material' ? <MaterialTypes types={types} /> : 'ОС';
+        return (
+          <>
+            <Select
+              aria-label="Материал или ОС"
+              style={{ width: '100%' }}
+              value={i.itemKind}
+              onChange={(v) => patch(i.key, { itemKind: v, ...(v === 'asset' ? { qty: '1' } : {}) })}
+              options={[
+                { value: 'material', label: 'Материал' },
+                { value: 'asset', label: 'ОС' },
+              ]}
+            />
+            {types.length ? <MaterialTypes types={types} /> : null}
+          </>
+        );
+      },
+    },
+    {
+      title: 'Ед.',
+      key: 'unit',
+      width: 100,
+      render: (_: unknown, i: DraftItem) =>
+        i.sourceKey ? (
+          i.unit
+        ) : (
+          <UnitSelect
+            size="middle"
+            value={i.unit}
+            onChange={(v) => patch(i.key, { unit: v })}
+            style={{ width: '100%' }}
+            units={member?.units}
+          />
+        ),
+    },
+    {
+      title: 'Доступно',
+      key: 'available',
+      width: 95,
+      align: 'right' as const,
+      render: (_: unknown, i: DraftItem) => {
+        const l = lineOf.get(i.key);
+        return l ? qtyRu(l.available) : i.sourceKey ? qtyRu(i.available) : '—';
+      },
+    },
+    {
+      title: 'Передать',
+      key: 'qty',
+      width: 115,
+      render: (_: unknown, i: DraftItem) => (
+        <InputNumber
+          aria-label="Передать"
+          min={0}
+          decimalSeparator=","
+          style={{ width: '100%' }}
+          status={blocks(lineOf.get(i.key)) ? 'error' : undefined}
+          disabled={i.itemKind === 'asset'}
+          value={i.qty === null ? null : Number(i.qty)}
+          onChange={(v) => patch(i.key, { qty: v === null || v === undefined ? null : String(v) })}
+        />
+      ),
+    },
+    {
+      title: 'Комментарий',
+      key: 'comment',
+      width: 150,
+      render: (_: unknown, i: DraftItem) => (
+        <Input
+          aria-label="Комментарий к строке"
+          value={i.comment ?? ''}
+          onChange={(e) => patch(i.key, { comment: e.target.value })}
+          maxLength={1000}
+        />
+      ),
+    },
+    {
+      key: 'del',
+      width: 40,
+      render: (_: unknown, i: DraftItem) => (
+        <Button
+          size="small"
+          type="text"
+          danger
+          icon={<DeleteOutlined />}
+          aria-label="Удалить строку"
+          onClick={() => setItems((p) => p.filter((x) => x.key !== i.key))}
+        />
+      ),
+    },
+  ];
+
+  const startReplacing = () =>
+    void confirm.confirm({
+      title: 'Создать заявку заново?',
+      content:
+        'Объекты у созданной заявки не меняются. Выберите другие объекты — при отправке заявка отменится, а новая создастся с этими материалами. Приложенные файлы нужно будет приложить снова.',
+      okText: 'Продолжить',
+      cancelText: 'Назад',
+      onOk: () => setReplacing(true),
+    });
+
   return (
     <Modal
       open
-      width={1100}
-      title={editing ? `Правка заявки П-${editing.displayId}` : 'Новое перемещение'}
+      width={1200}
+      title={
+        updating
+          ? `Правка заявки П-${updating.displayId}`
+          : editing
+            ? `Новое перемещение вместо П-${editing.displayId}`
+            : 'Новое перемещение'
+      }
       onCancel={onClose}
       maskClosable={false}
       destroyOnClose
       footer={
         <Space>
-          {invalidRows > 0 ? <Typography.Text type="danger">Строк с ошибками: {invalidRows}</Typography.Text> : null}
+          {waiting ? (
+            <Typography.Text type={invalidRows > 0 && !problem ? 'danger' : 'secondary'}>{waiting}</Typography.Text>
+          ) : null}
           <Button onClick={onClose}>Отмена</Button>
-          <Tooltip
-            title={
-              headerError ??
-              (invalidRows
-                ? 'Исправьте или удалите строки с ошибками'
-                : filled.length === 0
-                  ? 'Добавьте хотя бы одну позицию'
-                  : null)
-            }
-          >
-            <Button
-              type="primary"
-              loading={busy}
-              disabled={!!headerError || invalidRows > 0 || filled.length === 0}
-              onClick={() => void save()}
-            >
-              {editing
-                ? editing.approvedAt
-                  ? 'Сохранить и отправить на повторное согласование'
-                  : 'Сохранить'
-                : 'Отправить на согласование'}
-            </Button>
-          </Tooltip>
+          <Button type="primary" loading={busy} disabled={!!waiting} onClick={() => void save()}>
+            {updating
+              ? updating.approvedAt
+                ? 'Сохранить и отправить на повторное согласование'
+                : 'Сохранить'
+              : 'Отправить на согласование'}
+          </Button>
         </Space>
       }
     >
+      {confirmHolder}
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
-      <Row gutter={16}>
-        <Col span={12}>
-          <Typography.Text strong>Откуда</Typography.Text>
-          <Select
-            showSearch
-            placeholder="Объект-отправитель"
-            style={{ width: '100%', margin: '4px 0 8px' }}
-            value={fromSiteId}
-            onChange={setFromSiteId}
-            options={fromOptions}
-            optionFilterProp="label"
-            loading={!member && sites.isLoading}
-            disabled={lockFrom}
-          />
-          {memberHolder ? (
-            <Typography.Text type="secondary">
-              {asContractor ? `Подрядчик: ${memberHolder.name}` : `МОЛ-отправитель: ${memberHolder.name} (вы)`}
-            </Typography.Text>
-          ) : lockFrom ? (
-            <Typography.Text type="secondary">МОЛ-отправитель зафиксирован: позиции выбраны с его склада</Typography.Text>
-          ) : (
-            <ResponsiblePersonSelect value={fromMolId} onChange={setFromMolId} placeholder="МОЛ-отправитель" />
-          )}
-        </Col>
-        <Col span={12}>
-          <Typography.Text strong>Куда</Typography.Text>
-          <Select
-            showSearch
-            placeholder="Объект-получатель"
-            style={{ width: '100%', margin: '4px 0 8px' }}
-            value={toSiteId}
-            onChange={setToSiteId}
-            options={toOptions}
-            optionFilterProp="label"
-            loading={!member && sites.isLoading}
-          />
-          {asContractor ? null : member ? (
-            <Select
-              showSearch
-              allowClear
-              placeholder="МОЛ-получатель"
-              style={{ width: '100%' }}
-              value={toMolId ?? undefined}
-              onChange={(v) => setToMolId(v ?? null)}
-              optionFilterProp="label"
-              options={member.recipients.map((r) => ({ value: r.id, label: r.name }))}
-            />
-          ) : (
-            <ResponsiblePersonSelect value={toMolId} onChange={setToMolId} placeholder="МОЛ-получатель" />
-          )}
-        </Col>
-      </Row>
-      <Input.TextArea
-        placeholder="Комментарий к заявке"
-        value={comment}
-        onChange={(e) => setComment(e.target.value)}
-        autoSize={{ minRows: 1, maxRows: 3 }}
-        maxLength={2000}
-        style={{ margin: '12px 0' }}
-      />
 
-      <Space style={{ marginBottom: 8 }} wrap>
-        <Typography.Text strong>Позиции</Typography.Text>
-        <Button size="small" icon={<PlusOutlined />} onClick={() => setItems((p) => [...p, blankItem()])}>
-          Строка
-        </Button>
-        {stockAllowed ? (
-          <Tooltip title={!fromMolId || !fromSiteId ? 'Сначала выберите объект и МОЛ-отправителя' : null}>
-            <Button size="small" icon={<PlusOutlined />} disabled={!fromMolId || !fromSiteId} onClick={() => setPickerOpen(true)}>
-              Из материалов отправителя
+      <Field label="Объект">
+        <Space wrap size={[16, 8]}>
+          <Select
+            aria-label="Объект"
+            showSearch
+            placeholder="Выберите объект"
+            style={{ width: 320, maxWidth: '100%' }}
+            value={sides.fromSiteId}
+            onChange={changeFromSite}
+            options={fromSiteOptions}
+            optionFilterProp="label"
+            loading={!member && sites.isLoading}
+            disabled={fromLocked || sitesLocked}
+          />
+          <Radio.Group
+            value={sides.sameSite ? 'same' : 'other'}
+            disabled={sitesLocked}
+            onChange={(e) =>
+              setSides((p) => ({
+                ...p,
+                sameSite: e.target.value === 'same',
+                toSiteId: undefined,
+                to: null,
+                viaSiteId: null,
+                warehouseMolId: null,
+              }))
+            }
+          >
+            <Radio value="same">на этом же объекте, по документам</Radio>
+            <Radio value="other">на другой объект</Radio>
+          </Radio.Group>
+          {sides.sameSite ? null : (
+            <Select
+              aria-label="На какой объект"
+              showSearch
+              placeholder="На какой объект"
+              style={{ width: 320, maxWidth: '100%' }}
+              value={sides.toSiteId}
+              onChange={(v: string) =>
+                setSides((p) => ({ ...p, toSiteId: v, to: isContractorRef(p.to) ? null : p.to, viaSiteId: null }))
+              }
+              options={toSiteOptions}
+              optionFilterProp="label"
+              loading={!member && sites.isLoading}
+              disabled={sitesLocked}
+            />
+          )}
+        </Space>
+        {sitesLocked ? (
+          <div>
+            <Typography.Text type="secondary">Объекты у созданной заявки не меняются. </Typography.Text>
+            <Button type="link" size="small" style={{ padding: 0 }} onClick={startReplacing}>
+              Создать заново на других объектах
             </Button>
-          </Tooltip>
+          </div>
         ) : null}
-        <Upload accept=".xlsx" showUploadList={false} beforeUpload={(f) => importExcel(f)} disabled={importing}>
-          <Button size="small" icon={<UploadOutlined />} loading={importing}>
-            Загрузить из Excel
+      </Field>
+
+      <Field label="От кого">
+        {member ? (
+          <div style={{ paddingTop: 5 }}>
+            {isMolRef(sides.from) ? `МОЛ ${member.holder.name}` : member.holder.name}
+            <Typography.Text type="secondary"> (вы)</Typography.Text>
+          </div>
+        ) : (
+          <SideSelect
+            ariaLabel="От кого"
+            placeholder={sides.fromSiteId ? 'Центральный склад, МОЛ или подрядчик' : 'Сначала выберите объект'}
+            style={{ maxWidth: 520 }}
+            value={sides.from}
+            groups={fromOptions.groups}
+            loading={fromOptions.loading}
+            disabled={!sides.fromSiteId || fromLocked}
+            onChange={(ref) => changeSender({ from: ref })}
+          />
+        )}
+      </Field>
+
+      <Field label="Кому">
+        <SideSelect
+          ariaLabel="Кому"
+          placeholder={toSiteId ? 'Центральный склад, МОЛ или подрядчик' : 'Сначала выберите объект'}
+          style={{ maxWidth: 520 }}
+          value={sides.to}
+          groups={toOptions.groups}
+          loading={toOptions.loading}
+          disabled={!toSiteId}
+          exclude={sides.sameSite ? sides.from : null}
+          onChange={(ref) =>
+            setSides((p) => ({
+              ...p,
+              to: ref,
+              ...(ref === CENTRAL ? { viaCentral: false, viaSiteId: null } : {}),
+              // МОЛ склада и получатель — разные люди.
+              ...(ref && ref === molRef ? { warehouseMolId: null } : {}),
+            }))
+          }
+        />
+        {ask.viaAllowed ? (
+          <div style={{ marginTop: 8 }}>
+            <Checkbox
+              checked={sides.viaCentral}
+              onChange={(e) =>
+                setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null, warehouseMolId: null }))
+              }
+            >
+              Через Центральный склад
+            </Checkbox>
+            {sides.viaCentral && !sides.sameSite ? (
+              <Radio.Group
+                aria-label="Склад объекта"
+                style={{ marginLeft: 16 }}
+                value={viaSiteOf(sides)}
+                onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string, warehouseMolId: null }))}
+              >
+                <Radio value={sides.fromSiteId}>склад {codeOf(sides.fromSiteId)}</Radio>
+                <Radio value={sides.toSiteId}>склад {codeOf(sides.toSiteId)}</Radio>
+              </Radio.Group>
+            ) : null}
+          </div>
+        ) : null}
+      </Field>
+
+      {ask.askCustody ? (
+        <Field label="На складе">
+          <Radio.Group
+            aria-label="За кем числится на складе"
+            style={{ paddingTop: 5 }}
+            value={sides.custody}
+            onChange={(e) => setSides((p) => ({ ...p, custody: e.target.value as FormSides['custody'] }))}
+          >
+            <Space direction="vertical" size={4}>
+              <Radio value="owner">
+                материал остаётся за {contractorName}
+                {sides.viaCentral ? ' до выдачи' : ' — склад только хранит'}
+              </Radio>
+              <Radio value="su10">материал передаётся СУ-10 — числится на МОЛ склада</Radio>
+            </Space>
+          </Radio.Group>
+        </Field>
+      ) : null}
+
+      {ask.askMol ? (
+        <Field label="МОЛ склада">
+          <SideSelect
+            ariaLabel="МОЛ склада"
+            placeholder={ask.molRequired ? 'Кто принимает на склад' : 'Можно оставить согласующему'}
+            style={{ maxWidth: 520 }}
+            allowClear
+            value={molRef}
+            groups={molGroups(warehouseOptions.groups, molExcluded)}
+            loading={warehouseOptions.loading}
+            onChange={(ref) => setSides((p) => ({ ...p, warehouseMolId: ref ? ref.slice(4) : null }))}
+          />
+          <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
+            На него запишется материал, пришедший на Центральный склад {warehouseCode ?? ''}
+            {ask.molRequired ? '. Обязательно: рейс могут принять до согласования' : ''}
+          </Typography.Text>
+        </Field>
+      ) : null}
+
+      <Field label="Материалы">
+        <Space wrap style={{ marginBottom: 8 }}>
+          {canPick ? (
+            <Button type="primary" ghost icon={<PlusOutlined />} disabled={!sides.from || !sides.fromSiteId} onClick={() => setPickerOpen(true)}>
+              Выбрать из остатков
+            </Button>
+          ) : null}
+          <Button icon={<PlusOutlined />} onClick={() => setItems((p) => [...p, blankItem()])}>
+            Добавить вручную
           </Button>
-        </Upload>
-        <Button size="small" type="link" icon={<DownloadOutlined />} onClick={() => void downloadItemsTemplate()}>
-          Скачать шаблон
-        </Button>
-      </Space>
+          <Upload accept=".xlsx" showUploadList={false} beforeUpload={(f) => importExcel(f)} disabled={importing}>
+            <Button icon={<UploadOutlined />} loading={importing}>
+              Из Excel
+            </Button>
+          </Upload>
+          <Button type="link" icon={<DownloadOutlined />} onClick={() => void downloadItemsTemplate()}>
+            Скачать шаблон
+          </Button>
+        </Space>
+      </Field>
       <Table<DraftItem>
         rowKey="key"
         size="small"
-        pagination={false}
+        pagination={items.length > 100 ? { pageSize: 100, showSizeChanger: false } : false}
         dataSource={items}
-        scroll={{ y: 360 }}
-        rowClassName={(_, idx) => (rowErrors[idx]?.length ? 'matcheck-transfer-row-error' : '')}
-        columns={[
-          { title: '#', key: 'n', width: 40, render: (_, __, idx) => idx + 1 },
-          {
-            title: 'Наименование',
-            key: 'name',
-            render: (_, i, idx) => (
-              <div>
-                {i.sourceKey ? (
-                  <div>
-                    <Typography.Text>{i.nameRaw}</Typography.Text>{' '}
-                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                      со склада
-                    </Tag>
-                    {i.purpose ? <Tag style={{ marginLeft: 4 }}>{DELIVERY_PURPOSE_LABELS[i.purpose]}</Tag> : null}
-                  </div>
-                ) : (
-                  <Input value={i.nameRaw} onChange={(e) => patch(i.key, { nameRaw: e.target.value })} maxLength={500} />
-                )}
-                {rowErrors[idx]?.length ? (
-                  <Typography.Text type="danger" style={{ fontSize: 12 }}>
-                    {rowErrors[idx]!.join('; ')}
-                  </Typography.Text>
-                ) : i.sourceKey && i.available != null && Number(i.qty) > Number(i.available) ? (
-                  <Typography.Text type="warning" style={{ fontSize: 12 }}>
-                    Больше доступного на складе ({i.available}) — сохранить можно, но остаток уйдёт в минус
-                  </Typography.Text>
-                ) : !i.sourceKey && stockReady && !isBlankDraft(i) ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    Нет в материалах отправителя — остаток по этой строке не уменьшится
-                  </Typography.Text>
-                ) : null}
-              </div>
-            ),
-          },
-          {
-            title: 'Ед.',
-            key: 'unit',
-            width: 110,
-            render: (_, i) =>
-              i.sourceKey ? (
-                <Typography.Text>{i.unit}</Typography.Text>
-              ) : (
-                <UnitSelect
-                  value={i.unit}
-                  onChange={(v) => patch(i.key, { unit: v })}
-                  style={{ width: '100%' }}
-                  units={member?.units}
-                />
-              ),
-          },
-          {
-            title: 'Кол-во',
-            key: 'qty',
-            width: 110,
-            render: (_, i) => (
-              <InputNumber
-                min={0}
-                decimalSeparator=","
-                style={{ width: '100%' }}
-                disabled={i.itemKind === 'asset'}
-                value={i.qty === null ? null : Number(i.qty)}
-                onChange={(v) => patch(i.key, { qty: v === null || v === undefined ? null : String(v) })}
-              />
-            ),
-          },
-          {
-            title: 'Тип',
-            key: 'kind',
-            width: 140,
-            render: (_, i) => (
-              <Select
-                style={{ width: '100%' }}
-                value={i.itemKind}
-                onChange={(v) => patch(i.key, { itemKind: v, ...(v === 'asset' ? { qty: '1' } : {}) })}
-                options={[
-                  { value: 'material', label: 'Материал' },
-                  { value: 'asset', label: 'ОС' },
-                ]}
-              />
-            ),
-          },
-          {
-            title: 'Инв. № / Сер. №',
-            key: 'numbers',
-            width: 200,
-            render: (_, i) =>
-              i.itemKind === 'asset' ? (
-                <Space.Compact style={{ width: '100%' }}>
-                  <Input placeholder="Инв." value={i.inventoryNumber ?? ''} onChange={(e) => patch(i.key, { inventoryNumber: e.target.value })} />
-                  <Input placeholder="Сер." value={i.serialNumber ?? ''} onChange={(e) => patch(i.key, { serialNumber: e.target.value })} />
-                </Space.Compact>
-              ) : (
-                <Typography.Text type="secondary">—</Typography.Text>
-              ),
-          },
-          {
-            title: 'Комментарий',
-            key: 'comment',
-            width: 160,
-            render: (_, i) => <Input value={i.comment ?? ''} onChange={(e) => patch(i.key, { comment: e.target.value })} maxLength={1000} />,
-          },
-          {
-            key: 'del',
-            width: 40,
-            render: (_, i) => (
-              <Button
-                size="small"
-                type="text"
-                danger
-                icon={<DeleteOutlined />}
-                aria-label="Удалить строку"
-                onClick={() => setItems((p) => p.filter((x) => x.key !== i.key))}
-              />
-            ),
-          },
-        ]}
+        scroll={{ x: central ? 1080 : 900, y: items.length > 8 ? 420 : undefined }}
+        rowClassName={(i) =>
+          rowErrors.get(i.key)?.length || blocks(lineOf.get(i.key)) ? 'matcheck-transfer-row-error' : ''
+        }
+        locale={{
+          emptyText: canPick
+            ? 'Выберите из остатков отправителя, впишите вручную или загрузите из Excel'
+            : 'Впишите материалы вручную или загрузите из Excel',
+        }}
+        columns={lineColumns}
       />
       <style>{`.matcheck-transfer-row-error > td { background: #fff1f0 !important; }`}</style>
 
-      {!editing ? (
-        <div style={{ marginTop: 12 }}>
+      <div style={{ margin: '16px 0' }}>
+        <Typography.Title level={5} style={{ marginTop: 0 }}>
+          Что изменится
+        </Typography.Title>
+        <ChangesPreview
+          data={current ? preview.data : undefined}
+          loading={!current || preview.isFetching}
+          error={current && preview.isError ? transferErrorText(preview.error) : null}
+          siteCode={codeOf(sides.fromSiteId)}
+          hint={bodyKey ? null : 'Появится, когда выбраны стороны и материалы'}
+        />
+      </div>
+
+      <Field label="Комментарий">
+        <Input.TextArea
+          placeholder="Необязательно"
+          value={comment}
+          onChange={(e) => setComment(e.target.value)}
+          autoSize={{ minRows: 1, maxRows: 3 }}
+          maxLength={2000}
+        />
+      </Field>
+
+      {updating ? null : (
+        <Field label="Документы">
           <Space wrap>
-            <Typography.Text strong>Документы</Typography.Text>
             <Upload
               accept={ACCEPT}
               multiple
@@ -580,11 +889,9 @@ export function TransferFormModal({
                 return false;
               }}
             >
-              <Button size="small" icon={<PaperClipOutlined />}>
-                Приложить файл
-              </Button>
+              <Button icon={<PaperClipOutlined />}>Приложить файл</Button>
             </Upload>
-            <Typography.Text type="secondary">необязательно: накладная, ОС-2, ведомость (PDF, фото, Excel)</Typography.Text>
+            <Typography.Text type="secondary">необязательно: накладная, ведомость (PDF, фото, Excel)</Typography.Text>
           </Space>
           {files.map((f, idx) => (
             <div key={`${f.name}-${idx}`}>
@@ -594,13 +901,20 @@ export function TransferFormModal({
               </Button>
             </div>
           ))}
-        </div>
-      ) : null}
-      {pickerOpen && fromMolId && fromSiteId ? (
+        </Field>
+      )}
+
+      {pickerOpen && sides.from && sides.fromSiteId ? (
         <StockPickerModal
-          holder={`mol:${fromMolId}`}
-          siteId={fromSiteId}
-          taken={new Set(items.map((i) => i.sourceKey).filter((k): k is string => !!k))}
+          from={sides.from}
+          me={!!member}
+          siteId={sides.fromSiteId}
+          title={
+            central
+              ? `Центральный склад ${codeOf(sides.fromSiteId) ?? ''}: выберите материалы`
+              : `${senderName ?? 'Отправитель'} · ${codeOf(sides.fromSiteId) ?? ''}: выберите материалы`
+          }
+          taken={new Set(items.map((i) => takenKey(i, sides.from!)).filter((k): k is string => !!k))}
           onClose={() => setPickerOpen(false)}
           onPick={(picked) => {
             setItems((prev) => [...prev.filter((i) => !isBlankDraft(i)), ...picked]);
@@ -609,5 +923,15 @@ export function TransferFormModal({
         />
       ) : null}
     </Modal>
+  );
+}
+
+function Note({ type, children }: { type: 'danger' | 'warning' | 'secondary'; children: ReactNode }) {
+  return (
+    <div>
+      <Typography.Text type={type} style={{ fontSize: 12 }}>
+        {children}
+      </Typography.Text>
+    </div>
   );
 }

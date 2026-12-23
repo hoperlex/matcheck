@@ -1775,7 +1775,10 @@ export async function listTransfers(
       SELECT e.event, e.occurred_at, u.id AS actor_id,
              coalesce(nullif(btrim(u.full_name), ''), ${emailOr(sql`u.email`)}) AS actor_name
       FROM transfer_events e LEFT JOIN users u ON u.id = e.actor_user_id
-      WHERE e.transfer_id = t.id ORDER BY e.id DESC LIMIT 1
+      WHERE e.transfer_id = t.id
+        -- На одном объекте отгрузка — внутренняя запись: машины не было.
+        AND NOT (t.from_site_id = t.to_site_id AND e.event = 'shipped')
+      ORDER BY e.id DESC LIMIT 1
     ) le ON true
     WHERE ${where}
     ORDER BY t.updated_at DESC, t.display_id DESC

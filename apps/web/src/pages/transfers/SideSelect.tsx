@@ -1,0 +1,71 @@
+import { Select, Typography } from 'antd';
+import type { CSSProperties } from 'react';
+import { plural } from '../warehouses/shared';
+import type { SideRef } from './sides';
+import type { SideGroup, SideOption } from './useSideOptions';
+
+/** Один список сторон с поиском: Центральный склад · МОЛ · Подрядчики. */
+export function SideSelect({
+  value,
+  groups,
+  onChange,
+  placeholder,
+  loading,
+  disabled,
+  allowClear = false,
+  exclude,
+  style,
+  size,
+  ariaLabel,
+}: {
+  value: SideRef | null;
+  groups: SideGroup[];
+  onChange: (ref: SideRef | null) => void;
+  placeholder: string;
+  loading?: boolean;
+  disabled?: boolean;
+  allowClear?: boolean;
+  /** Недоступный вариант: отправитель в «Кому». */
+  exclude?: SideRef | null;
+  style?: CSSProperties;
+  size?: 'small' | 'middle';
+  ariaLabel: string;
+}) {
+  return (
+    <Select<SideRef, SideOption>
+      aria-label={ariaLabel}
+      showSearch
+      allowClear={allowClear}
+      size={size}
+      placeholder={placeholder}
+      style={{ width: '100%', ...style }}
+      popupMatchSelectWidth={420}
+      listHeight={360}
+      value={value ?? undefined}
+      onChange={(v?: SideRef) => onChange(v ?? null)}
+      loading={loading}
+      disabled={disabled}
+      optionFilterProp="label"
+      notFoundContent={loading ? 'Загружаем…' : 'Ничего не найдено'}
+      options={
+        groups.map((g) => ({
+          label: g.label,
+          options: g.options.map((o) => ({ ...o, disabled: o.disabled || (!!exclude && o.value === exclude) })),
+        })) as unknown as SideOption[]
+      }
+      optionRender={(o) => {
+        const n = o.data.positions;
+        return (
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+            <span style={{ whiteSpace: 'normal' }}>{o.data.label}</span>
+            {n === undefined ? null : (
+              <Typography.Text type="secondary" style={{ flex: 'none' }}>
+                {n ? `${n.toLocaleString('ru-RU')} ${plural(n, 'позиция', 'позиции', 'позиций')}` : 'нет остатка'}
+              </Typography.Text>
+            )}
+          </div>
+        );
+      }}
+    />
+  );
+}

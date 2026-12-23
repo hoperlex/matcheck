@@ -258,11 +258,29 @@ export function PositionMarks({
   );
 }
 
+/**
+ * Позиция подрядчика, часть которой он сдал на Центральный склад: «из них на хранении 5».
+ * Минус в свободной части — сдано или передано больше, чем заведено прихода.
+ */
+export function StoredNote({ p }: { p: Pick<WarehousePosition, 'stored'> }) {
+  if (!Number(p.stored.qty)) return null;
+  return (
+    <Tooltip title="Подрядчик сдал на Центральный склад объекта; материал остаётся за ним">
+      <div>
+        <Typography.Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+          на хранении {qtyRu(p.stored.qty)}
+        </Typography.Text>
+      </div>
+    </Tooltip>
+  );
+}
+
 const ENTRY_LABEL: Record<WarehouseEntry['kind'], string> = {
   upload: 'Загружено',
   receipt: 'Приёмка',
   transfer_in: 'Получено',
   transfer_out: 'Передано',
+  storage: 'Хранение',
   shipped: 'Отгружено',
 };
 
@@ -281,16 +299,30 @@ export function EntryDescription({
       <a onClick={() => onOpenTransfer(e.transferId!)}>П-{e.transferDisplayId}</a>
     ) : null;
   // Без id (у «Пользователя» сервер их не отдаёт) — номер приёмки подписью, без ссылки.
+  // У перехода на одном объекте приёмка — внутренняя запись, машины не было: не показываем.
+  const internal = e.transferId !== null && e.counterSite?.id === e.site.id;
   const delivery =
-    e.deliveryDisplayId === null ? null : e.deliveryId ? (
+    e.deliveryDisplayId === null || internal ? null : e.deliveryId ? (
       <a onClick={() => onOpenDelivery(e.deliveryId!)}>приёмка №{e.deliveryDisplayId}</a>
     ) : (
       <span>приёмка №{e.deliveryDisplayId}</span>
     );
-  const counter = [e.counterSite?.code, e.counterHolder?.name].filter(Boolean).join(' · ');
+  // Переход на одном объекте: код объекта ничего не добавляет — важно, кто.
+  const elsewhere = e.counterSite && e.counterSite.id !== e.site.id ? e.counterSite.code : null;
+  const counter = [elsewhere, e.counterHolder?.name].filter(Boolean).join(' · ') || (e.counterSite?.code ?? '');
+  const via = e.viaCentral ? ' · через Центральный склад' : '';
+  const taken = Number(e.storedQty ?? 0) < 0;
   return (
     <span>
-      <Typography.Text strong>{ENTRY_LABEL[e.kind]}</Typography.Text>
+      <Typography.Text strong>
+        {e.kind === 'storage' ? (taken ? 'Забрано с хранения' : 'Сдано на хранение') : ENTRY_LABEL[e.kind]}
+      </Typography.Text>
+      {e.kind === 'storage' ? (
+        <>
+          {' '}
+          · {transfer} · Центральный склад {e.site.code}, числится столько же
+        </>
+      ) : null}
       {e.kind === 'receipt' ? <> · {delivery}</> : null}
       {e.kind === 'upload' ? <> · остатки на начало {mskDate(e.at)}</> : null}
       {e.kind === 'shipped' ? (
@@ -304,12 +336,14 @@ export function EntryDescription({
         <>
           {' '}
           · {transfer} → {counter}
+          {via}
         </>
       ) : null}
       {e.kind === 'transfer_in' ? (
         <>
           {' '}
-          · {transfer} с {counter}
+          · {transfer} от {counter}
+          {via}
           {delivery ? <> · {delivery}</> : null}
         </>
       ) : null}
@@ -319,6 +353,8 @@ export function EntryDescription({
 
 export function entryQty(e: WarehouseEntry): string {
   if (e.kind === 'shipped') return qtyRu(e.qty);
+  // «Числится» не меняется — показываем, сколько сдано или забрано.
+  if (e.kind === 'storage') return qtyRu(String(Math.abs(Number(e.storedQty ?? 0))));
   const n = Number(e.qty);
   return `${n > 0 ? '+' : ''}${qtyRu(e.qty)}`;
 }
@@ -365,6 +401,7 @@ export const MOVE_KIND_LABEL: Record<WarehouseMoveKind, string> = {
   receipt: 'приёмка',
   transfer_in: 'получено',
   transfer_out: 'передано',
+  storage: 'хранение',
 };
 
 /**

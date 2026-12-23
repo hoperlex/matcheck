@@ -3,7 +3,8 @@
  * Форма перемещения в режиме «Пользователя» (склады Э5): данные должны быть в порядке.
  *   • закрытые ему справочники (/sites, /responsible-persons, /units) не запрашиваются —
  *     списки берутся из вариантов формы;
- *   • тело заявки: МОЛ — отправитель он сам; подрядчик — заявка подрядчика без МОЛ;
+ *   • тело заявки: отправитель — он сам (МОЛ или подрядчик); подрядчик на склад отвечает,
+ *     за кем числится материал;
  *   • повтор отправки после сбоя идёт с тем же id заявки (сервер вернёт ту же заявку,
  *     а не создаст вторую).
  */
@@ -36,6 +37,7 @@ vi.mock('../../services/api', () => {
         return { items: [], total: 0 };
       },
       post: async (path: string, body?: unknown) => {
+        if (path.endsWith('/preview')) return { sameSite: false, lines: [], changes: [] };
         calls.post.push({ path, body });
         if (calls.failNextPost) {
           calls.failNextPost = false;
@@ -68,6 +70,7 @@ const molOptions: WarehouseTransferOptions = {
   fromSites: [SITE_A],
   toSites: [SITE_A, SITE_B],
   recipients: [{ id: TO_MOL, name: 'Студзинский' }],
+  contractors: [],
   units: [{ code: 'шт', name: 'штука' }],
 };
 const ccOptions: WarehouseTransferOptions = {
@@ -75,6 +78,7 @@ const ccOptions: WarehouseTransferOptions = {
   fromSites: [SITE_A],
   toSites: [SITE_B],
   recipients: [],
+  contractors: [{ id: CC, name: 'ООО «СУ - 90»', siteIds: [SITE_A.id, SITE_B.id] }],
   units: [{ code: 'шт', name: 'штука' }],
 };
 const line = { key: 'l1', itemKind: 'material' as const, nameRaw: 'Профиль', unit: 'шт', qty: '2', inventoryNumber: null, serialNumber: null, comment: null };
@@ -102,34 +106,41 @@ describe('форма «Пользователя»', () => {
     const { send, onSaved } = renderForm(molOptions, {
       fromSiteId: SITE_A.id,
       toSiteId: SITE_B.id,
-      fromMolId: ME,
-      toMolId: TO_MOL,
+      sameSite: false,
+      from: `mol:${ME}`,
+      to: `mol:${TO_MOL}`,
       items: [line],
     });
-    expect(screen.getByText('МОЛ-отправитель: Кенгашев У. (вы)')).toBeTruthy();
+    expect(screen.getByText(/МОЛ Кенгашев У\./)).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: 'От кого' })).toBeNull();
     fireEvent.click(send());
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
     const body = calls.post[0]!.body as Record<string, unknown>;
-    expect(body).toMatchObject({ ownerKind: 'mol', fromMolId: ME, toMolId: TO_MOL, fromSiteId: SITE_A.id, toSiteId: SITE_B.id });
-    expect(body).not.toHaveProperty('contractorCustomerId');
+    expect(body).toMatchObject({
+      from: { kind: 'mol', siteId: SITE_A.id, molId: ME },
+      to: { kind: 'mol', siteId: SITE_B.id, molId: TO_MOL },
+      viaCentral: false,
+    });
     expect(calls.get.filter((p) => /^\/(sites|responsible-persons|units)\b/.test(p))).toEqual([]);
   });
 
-  it('подрядчик: заявка подрядчика без МОЛ', async () => {
+  it('подрядчик сдаёт на склад: без ответа «за кем числится» отправить нельзя', async () => {
     const { send, onSaved } = renderForm(ccOptions, {
       fromSiteId: SITE_A.id,
-      toSiteId: SITE_B.id,
+      from: `contractor:${CC}`,
+      to: 'central',
       items: [line],
     });
-    expect(screen.getByText('Подрядчик: ООО «СУ - 90»')).toBeTruthy();
-    expect(screen.queryByText('МОЛ-получатель')).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'МОЛ склада' })).toBeNull();
+    expect(send().disabled).toBe(true);
+    expect(screen.getByText('Выберите, за кем числится материал подрядчика на складе')).toBeTruthy();
+    fireEvent.click(screen.getByRole('radio', { name: /материал остаётся за ООО «СУ - 90»/ }));
     fireEvent.click(send());
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
     expect(calls.post[0]!.body).toMatchObject({
-      ownerKind: 'contractor',
-      contractorCustomerId: CC,
-      fromMolId: null,
-      toMolId: null,
+      from: { kind: 'contractor', siteId: SITE_A.id, contractorId: CC },
+      to: { kind: 'central', siteId: SITE_A.id, molId: null },
+      centralCustody: 'owner',
     });
   });
 
@@ -138,8 +149,9 @@ describe('форма «Пользователя»', () => {
     const { send, onSaved } = renderForm(molOptions, {
       fromSiteId: SITE_A.id,
       toSiteId: SITE_B.id,
-      fromMolId: ME,
-      toMolId: TO_MOL,
+      sameSite: false,
+      from: `mol:${ME}`,
+      to: `mol:${TO_MOL}`,
       items: [line],
     });
     fireEvent.click(send());

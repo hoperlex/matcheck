@@ -1,34 +1,30 @@
 import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Alert, Input, Select, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Checkbox, Input, Select, Space, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import type { Site, TransferListItem } from '@matcheck/contracts';
+import {
+  WAREHOUSE_TYPE_FILTERS,
+  type CustomerCounterparty,
+  type ResponsiblePerson,
+  type Site,
+  type TransferListItem,
+} from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
+import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
+import { MaterialTypeSelect } from '../warehouses/shared';
+import { CENTRAL, CENTRAL_LABEL, TransferRoute } from './sides';
 import { eventText, flagLabels, stateLabel, transferNo } from './transferLabels';
 
 const PAGE_SIZE = 50;
 
-function route(r: TransferListItem) {
-  const side = (code: string, mol: { name: string } | null) => (
-    <span>
-      <b>{code}</b>
-      {mol ? <Typography.Text type="secondary"> · {mol.name}</Typography.Text> : null}
-    </span>
-  );
-  return (
-    <span>
-      {side(r.fromSite.code, r.fromMol)} → {side(r.toSite.code, r.toMol)}
-    </span>
-  );
-}
-
 /**
  * Список заявок «Операции → Перемещения». Подвкладка (В работе / Завершённые) —
- * параметр tab страницы; свои фильтры — с префиксом t (tsite, tdir, tq, tpage),
- * чтобы не смешиваться с фильтрами приёмки и отгрузки.
+ * параметр tab страницы; свои фильтры — с префиксом t (tsite, tdir, tholder, titem,
+ * tkind, tvia, tq, tpage), чтобы не смешиваться с фильтрами приёмки и отгрузки.
+ * «Кто» находит и по держателю строки: материал МОЛ, выданный со склада объекта.
  */
 export function TransfersList({
   bucket,
@@ -44,6 +40,12 @@ export function TransfersList({
   const rawDir = params.get('tdir');
   const direction: 'incoming' | 'outgoing' | 'any' =
     rawDir === 'incoming' || rawDir === 'outgoing' ? rawDir : 'any';
+  const rawHolder = params.get('tholder');
+  const holder =
+    rawHolder === CENTRAL || /^(mol|contractor):[0-9a-f-]{36}$/i.test(rawHolder ?? '') ? rawHolder! : undefined;
+  const item = params.get('titem') ?? undefined;
+  const type = WAREHOUSE_TYPE_FILTERS.find((t) => t === params.get('tkind'));
+  const via = params.get('tvia') === '1';
   const q = params.get('tq') ?? undefined;
   const page = Math.max(1, Number(params.get('tpage') ?? '1') || 1);
 
@@ -62,11 +64,16 @@ export function TransfersList({
       bucket,
       siteId,
       direction: siteId ? direction : ('any' as const),
+      holder: holder && holder !== CENTRAL ? holder : undefined,
+      central: holder === CENTRAL ? true : undefined,
+      item,
+      type,
+      viaCentral: via ? true : undefined,
       q,
       limit: PAGE_SIZE,
       offset: (page - 1) * PAGE_SIZE,
     }),
-    [bucket, siteId, direction, q, page],
+    [bucket, siteId, direction, holder, item, type, via, q, page],
   );
   const list = useQuery({
     queryKey: transfersKeys.list(query),
@@ -78,6 +85,30 @@ export function TransfersList({
     queryFn: () => api.get<{ items: Site[]; total: number }>('/sites?activeOnly=true&limit=200'),
   });
 
+  const mols = useQuery({
+    queryKey: ['responsible-persons', 'active'],
+    queryFn: () => api.get<{ items: ResponsiblePerson[]; total: number }>('/responsible-persons?activeOnly=true&limit=500'),
+  });
+  const contractors = useQuery({
+    queryKey: ['customer-counterparties', 'all'],
+    queryFn: () => api.get<{ items: CustomerCounterparty[]; total: number }>('/customer-counterparties?limit=5000'),
+  });
+  const holderOptions = useMemo(
+    () => [
+      { label: 'Склад объекта', options: [{ value: CENTRAL, label: CENTRAL_LABEL }] },
+      {
+        label: 'МОЛ',
+        options: (mols.data?.items ?? []).map((m) => ({ value: `mol:${m.id}`, label: m.fullName })),
+      },
+      {
+        label: 'Подрядчики',
+        options: (contractors.data?.items ?? []).map((c) => ({ value: `contractor:${c.id}`, label: c.name })),
+      },
+    ],
+    [mols.data, contractors.data],
+  );
+  const filtered = !!(siteId || holder || item || type || via || q);
+
   const columns: ColumnsType<TransferListItem> = [
     {
       title: '№',
@@ -85,7 +116,7 @@ export function TransfersList({
       width: 90,
       render: (v: number) => <b>{transferNo(v)}</b>,
     },
-    { title: 'Маршрут', key: 'route', render: (_, r) => route(r) },
+    { title: 'От кого → кому', key: 'route', render: (_, r) => <TransferRoute t={r} /> },
     {
       title: 'Позиций',
       key: 'items',
@@ -97,11 +128,11 @@ export function TransfersList({
       title: 'Статус',
       key: 'state',
       render: (_, r) => {
-        const s = stateLabel(r.state);
+        const s = stateLabel(r.state, r.sameSite);
         return (
           <Space size={4} wrap>
             <Tag color={s.color}>{s.label}</Tag>
-            {flagLabels(r.flags).map((f) => (
+            {flagLabels(r.flags, r.sameSite).map((f) => (
               <Tag key={f.key} color={f.color}>
                 {f.label}
               </Tag>
@@ -118,7 +149,7 @@ export function TransfersList({
           <span>
             {formatDateTimeRu(r.lastEvent.at)}{' '}
             {r.lastEvent.actor ? `${r.lastEvent.actor.name} — ` : ''}
-            {eventText({ event: r.lastEvent.event, details: {}, source: 'portal' })}
+            {eventText({ event: r.lastEvent.event, details: {}, source: 'portal' }, r.sameSite)}
           </span>
         ) : (
           '—'
@@ -128,8 +159,8 @@ export function TransfersList({
 
   return (
     <div>
-      <Space wrap style={{ marginBottom: 12, width: '100%', justifyContent: 'space-between' }}>
-        <Space wrap>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+        <Space wrap style={{ flex: '1 1 320px', minWidth: 0 }}>
           <Select
             allowClear
             showSearch
@@ -152,16 +183,39 @@ export function TransfersList({
               { value: 'outgoing', label: 'Исходящие' },
             ]}
           />
+          <Select
+            allowClear
+            showSearch
+            aria-label="Кто"
+            placeholder="Кто: МОЛ, подрядчик, склад"
+            style={{ width: 280 }}
+            popupMatchSelectWidth={380}
+            value={holder}
+            onChange={(v) => set({ tholder: v ?? null })}
+            optionFilterProp="label"
+            loading={mols.isLoading || contractors.isLoading}
+            options={holderOptions}
+          />
+          <DebouncedSearch
+            placeholder="Материал"
+            value={item ?? ''}
+            onChange={(v) => set({ titem: v.trim() || null })}
+            style={{ width: 200 }}
+          />
+          <MaterialTypeSelect value={type} counts={undefined} onChange={(v) => set({ tkind: v ?? null })} />
+          <Checkbox checked={via} onChange={(e) => set({ tvia: e.target.checked ? '1' : null })}>
+            Через склад
+          </Checkbox>
           <Input.Search
             allowClear
-            placeholder="Номер, объект, МОЛ"
-            style={{ width: 240 }}
+            placeholder="Номер, объект, кто"
+            style={{ width: 200 }}
             defaultValue={q}
             onSearch={(v) => set({ tq: v.trim() || null })}
           />
         </Space>
-        {filtersExtra}
-      </Space>
+        <div style={{ flex: 'none' }}>{filtersExtra}</div>
+      </div>
       {list.isError ? (
         <Alert type="error" showIcon message={(list.error as Error).message} style={{ marginBottom: 12 }} />
       ) : null}
@@ -172,7 +226,11 @@ export function TransfersList({
         dataSource={list.data?.items ?? []}
         columns={columns}
         onRow={(r) => ({ onClick: () => onOpen(r.id), style: { cursor: 'pointer' } })}
-        locale={{ emptyText: bucket === 'active' ? 'Перемещений в работе нет' : 'Завершённых перемещений нет' }}
+        locale={{
+          emptyText: filtered
+            ? 'По этим условиям ничего не нашлось'
+            : bucket === 'active' ? 'Перемещений в работе нет' : 'Завершённых перемещений нет',
+        }}
         pagination={{
           current: page,
           pageSize: PAGE_SIZE,

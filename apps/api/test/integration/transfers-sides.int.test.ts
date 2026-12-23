@@ -452,6 +452,27 @@ suite('перемещение: стороны, хранение, остаток 
     expect(count).toBe(1);
   });
 
+  it('внутренняя отгрузка перехода на одном объекте не видна в списке и в истории склада', async () => {
+    const { ks, fx, siteB } = b.ids;
+    const item = name('Внутренняя');
+    const kinds = async (t: { id: string }) => {
+      const res = await b.req('GET', `/api/v1/warehouses/holders/${encodeURIComponent(b.con(ks))}/history?limit=200`);
+      const list = (res.json() as unknown as { items: { kind: string; transferId: string | null }[] }).items;
+      return list.filter((e) => e.transferId === t.id).map((e) => e.kind).sort();
+    };
+    const last = async (id: string) => {
+      const res = await b.req('GET', '/api/v1/transfers?bucket=closed&limit=100');
+      return (res.json() as unknown as { items: { id: string; lastEvent: { event: string } }[] }).items.find((i) => i.id === id)!
+        .lastEvent.event;
+    };
+    const same = await b.pass({ from: b.side.con(ks), to: b.side.con(fx), items: [{ nameRaw: item, qty: '1' }] });
+    expect(await last(same.id)).toBe('received');
+    expect(await kinds(same)).toEqual(['transfer_out']);
+    // Между объектами отгрузка — настоящее событие и остаётся в истории.
+    const trip = await b.pass({ from: b.side.con(ks), to: b.side.con(fx, siteB), items: [{ nameRaw: item, qty: '1' }] });
+    expect(await kinds(trip)).toEqual(['shipped', 'transfer_out']);
+  });
+
   it('объекты созданной заявки не меняются', async () => {
     const { ks, fx, siteB } = b.ids;
     const item = name('Объекты');

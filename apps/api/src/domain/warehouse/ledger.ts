@@ -1169,6 +1169,8 @@ function shippedCte(f: LedgerFilter): SQL {
       JOIN shipment_items si ON si.shipment_id = s.id AND si.qty_actual IS NOT NULL
       JOIN transfer_items ti ON ti.id = si.transfer_item_id AND ti.transfer_id = t.id
      WHERE s.shipped_at >= ${ts(f.start)} AND s.shipped_at < ${ts(f.end)}
+       -- На одном объекте груз никуда не едет: отгрузка — внутренняя запись.
+       AND t.from_site_id <> t.to_site_id
        AND ${transferHolderFilter(f)} AND ${fromSiteFilter(f)}
      GROUP BY 1, 2, 3, s.shipped_at, t.id, t.display_id, s.id, s.display_id, s.vehicle_plate, 14, 15,
               t.via_central

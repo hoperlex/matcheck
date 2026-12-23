@@ -10,9 +10,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Transfer } from '@matcheck/contracts';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { transfersApi, transfersKeys } from '../../services/transfers';
+import { warehousesKeys } from '../../services/warehouses';
 import { TransfersList } from './TransfersList';
 import { TransferCardModal } from './TransferCardModal';
-import { TransferFormModal, shortageInitial, type TransferFormInitial } from './TransferFormModal';
+import { TransferFormModal } from './TransferFormModal';
+import type { TransferFormInitial } from './transferForm';
 
 /** Сколько заявок ждут согласования этим пользователем — для чипа в шапке. */
 export function useAwaitingMyApproval(enabled: boolean): number {
@@ -47,6 +49,7 @@ export function TransfersSection({ bucket }: { bucket: 'active' | 'closed' }) {
   const afterSave = (card: Transfer) => {
     qc.setQueryData(transfersKeys.card(card.id), card);
     void qc.invalidateQueries({ queryKey: [...transfersKeys.all, 'list'] });
+    void qc.invalidateQueries({ queryKey: warehousesKeys.all });
     setEditing(null);
     setInitial(undefined);
     setUrl({ newTransfer: null, transfer: card.id });
@@ -70,19 +73,19 @@ export function TransfersSection({ bucket }: { bucket: 'active' | 'closed' }) {
       <TransfersList bucket={bucket} onOpen={(id) => setUrl({ transfer: id })} filtersExtra={createButton} />
       {openId ? (
         <TransferCardModal
-          key={openId}
+          key={`card-${openId}`}
           transferId={openId}
           onClose={() => setUrl({ transfer: null })}
           onEdit={(card) => setEditing(card)}
-          onRepeat={(card) => {
-            setInitial(shortageInitial(card));
+          onRepeat={(next) => {
+            setInitial(next);
             setUrl({ newTransfer: '1', transfer: null });
           }}
         />
       ) : null}
       {creating || editing ? (
         <TransferFormModal
-          key={editing?.id ?? 'new'}
+          key={`form-${editing?.id ?? 'new'}`}
           editing={editing}
           initial={editing ? undefined : initial}
           onClose={() => {

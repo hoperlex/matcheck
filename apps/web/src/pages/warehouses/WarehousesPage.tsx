@@ -1,8 +1,8 @@
 // «Склады»: у кого и что числится на дату (или за период). Вкладки: люди (МОЛ),
-// подрядчики, все позиции. Клик по держателю — его материалы; по позиции — путь.
+// подрядчики, объекты (Центральный склад каждого), все позиции. Клик по держателю — его материалы; по позиции — путь.
 
 import { useMemo, useState } from 'react';
-import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Tooltip, Typography, message } from 'antd';
 import dayjs from 'dayjs';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -31,7 +31,12 @@ import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelec
 import { roleLabel } from '../../shared/constants/roleLabels';
 import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
 import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
+import { usePermissions } from '../../shared/hooks/usePermissions';
+import { transfersKeys } from '../../services/transfers';
+import { TransferFormModal } from '../transfers/TransferFormModal';
+import type { TransferFormInitial } from '../transfers/transferForm';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
+import { WarehouseSitesTab } from './WarehouseSitesTab';
 import {
   HeaderHint,
   HolderTags,
@@ -40,6 +45,7 @@ import {
   MaterialTypeSelect,
   PeriodControl,
   PositionMarks,
+  StoredNote,
   TYPE_COLUMN_HINT,
   TYPE_COLUMN_WIDTH,
   TransitCell,
@@ -52,7 +58,8 @@ import {
   typeFilterPatch,
 } from './shared';
 
-type Tab = 'mol' | 'contractor' | 'items';
+type Tab = 'mol' | 'contractor' | 'sites' | 'items';
+const TABS: Tab[] = ['mol', 'contractor', 'sites', 'items'];
 const PAGE = 100;
 
 /**
@@ -121,14 +128,18 @@ export default function WarehousesPage() {
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const [params, setParams] = useSearchParams();
   const update = (patch: SearchParamsPatch) => setParams(patchSearchParams(params, patch), { replace: true });
-  const tab: Tab = params.get('tab') === 'contractor' ? 'contractor' : params.get('tab') === 'items' ? 'items' : 'mol';
+  const tab: Tab = TABS.find((t) => t === params.get('tab')) ?? 'mol';
   const period = readPeriod(params);
   const siteIds = parseCsvIds(params.get('site'));
   const q = params.get('q') ?? '';
   const type = readTypeFilter(params);
+  // «Все позиции»: чьи — МОЛ (СУ-10) или подрядчиков.
+  const holderKind = (['mol', 'contractor'] as const).find((k) => k === params.get('hkind'));
+  const canCreate = usePermissions().can('operations.transfers', 'create');
   const page = Math.max(1, Number(params.get('page') ?? '1') || 1);
   const [trail, setTrail] = useState<{ holder: string; key: string; name: string } | null>(null);
   const [startOpen, setStartOpen] = useState(false);
+  const [form, setForm] = useState<TransferFormInitial | null>(null);
 
   const settings = useQuery({ queryKey: warehousesKeys.settings, queryFn: warehousesApi.settings });
   const startDate = settings.data?.startDate ?? null;
@@ -155,17 +166,18 @@ export default function WarehousesPage() {
         limit: PAGE,
         offset: (page - 1) * PAGE,
       }),
-    enabled: tab !== 'items' && !!startDate,
+    enabled: (tab === 'mol' || tab === 'contractor') && !!startDate,
     placeholderData: keepPreviousData,
   });
   const items = useQuery({
-    queryKey: warehousesKeys.items({ period, siteIds, q, type, page }),
+    queryKey: warehousesKeys.items({ period, siteIds, q, type, holderKind, page }),
     queryFn: () =>
       warehousesApi.items({
         ...(period.mode === 'date' ? { date: period.date } : { from: period.from, to: period.to }),
         siteId: siteIds,
         q: q || undefined,
         type,
+        holderKind,
         limit: PAGE,
         offset: (page - 1) * PAGE,
       }),
@@ -177,8 +189,9 @@ export default function WarehousesPage() {
     () => (sites.data?.items ?? []).map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` })),
     [sites.data],
   );
-  const openHolder = (holder: string) => {
+  const openHolder = (holder: string, siteId?: string) => {
     const qs = new URLSearchParams();
+    if (siteId) qs.set('site', siteId);
     if (period.mode === 'date' && period.date !== mskToday()) qs.set('date', period.date!);
     if (period.mode === 'period') {
       qs.set('from', period.from!);
@@ -373,6 +386,7 @@ export default function WarehousesPage() {
       render: (_: unknown, r: WarehousePosition) => (
         <Typography.Text strong type={Number(r.qty) < 0 ? 'danger' : undefined}>
           {qtyRu(r.qty)}
+          <StoredNote p={r} />
         </Typography.Text>
       ),
     },
@@ -424,10 +438,11 @@ export default function WarehousesPage() {
       ) : null}
       <Tabs
         activeKey={tab}
-        onChange={(k) => update({ tab: k === 'mol' ? null : k, page: null })}
+        onChange={(k) => update({ tab: k === 'mol' ? null : k, q: null, page: null })}
         items={[
           { key: 'mol', label: 'Ответственные (МОЛ)' },
           { key: 'contractor', label: 'Подрядчики' },
+          { key: 'sites', label: 'Объекты' },
           { key: 'items', label: 'Все позиции' },
         ]}
       />
@@ -448,7 +463,7 @@ export default function WarehousesPage() {
           options={siteOptions}
         />
         <DebouncedSearch
-          placeholder={tab === 'items' ? 'Позиция' : tab === 'contractor' ? 'Подрядчик' : 'ФИО'}
+          placeholder={{ items: 'Позиция', contractor: 'Подрядчик', sites: 'Код или название', mol: 'ФИО' }[tab]}
           value={q}
           onChange={(v) => update({ q: v || null, page: null })}
           style={{ width: 260 }}
@@ -472,9 +487,23 @@ export default function WarehousesPage() {
             onChange={(id: string) => id && openHolder(`contractor:${id}`)}
             options={(contractors.data?.items ?? []).map((c) => ({ value: c.id, label: c.name }))}
           />
-        ) : (
-          <MaterialTypeSelect value={type} counts={itemsData?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} />
-        )}
+        ) : tab === 'items' ? (
+          <>
+            <Select
+              allowClear
+              aria-label="Чьи позиции"
+              style={{ width: 210 }}
+              placeholder="Чьи: все"
+              value={holderKind}
+              onChange={(v?: 'mol' | 'contractor') => update({ hkind: v ?? null, page: null })}
+              options={[
+                { value: 'mol', label: 'МОЛ (СУ-10)' },
+                { value: 'contractor', label: 'Подрядчики' },
+              ]}
+            />
+            <MaterialTypeSelect value={type} counts={itemsData?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} />
+          </>
+        ) : null}
       </Space>
       {unmatched.length ? (
         <Alert
@@ -493,7 +522,19 @@ export default function WarehousesPage() {
           }
         />
       ) : null}
-      {tab === 'items' ? (
+      {tab === 'sites' ? (
+        <WarehouseSitesTab
+          date={holderDate}
+          q={q}
+          siteIds={siteIds}
+          started={!!startDate}
+          canMove={canCreate && holderDate === mskToday()}
+          onMove={(siteId, from) => setForm({ fromSiteId: siteId, from })}
+          onOpenMaterials={(siteId, holder) =>
+            holder ? openHolder(holder, siteId) : update({ tab: 'items', site: siteId, q: null, hkind: null, page: null })
+          }
+        />
+      ) : tab === 'items' ? (
         <ResponsiveTable<WarehousePosition>
           items={itemsData?.items ?? []}
           loading={items.isLoading}
@@ -560,6 +601,23 @@ export default function WarehousesPage() {
         отправителе.
       </Typography.Text>
       <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
+      {form ? (
+        <TransferFormModal
+          editing={null}
+          initial={form}
+          onClose={() => setForm(null)}
+          onSaved={(card) => {
+            setForm(null);
+            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+            void qc.invalidateQueries({ queryKey: transfersKeys.all });
+            message.success(
+              <span>
+                Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+              </span>,
+            );
+          }}
+        />
+      ) : null}
       {startOpen ? (
         <StartDateModal current={startDate} onCancel={() => setStartOpen(false)} onOk={(d) => setStart(d)} />
       ) : null}

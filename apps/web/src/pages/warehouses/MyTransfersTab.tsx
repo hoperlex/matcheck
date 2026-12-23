@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Alert, Segmented, Table, Tag, Typography } from 'antd';
+import { Alert, Segmented, Table, Tag } from 'antd';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import type { TransferListItem } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
+import { TransferRoute } from '../transfers/sides';
 import { stateLabel, transferNo } from '../transfers/transferLabels';
 import { transferErrorText } from '../transfers/TransferFactModals';
 import { formatDateRu } from '../../shared/utils/formatRu';
@@ -55,22 +56,14 @@ export function MyTransfersTab({ onOpen }: { onOpen: (id: string) => void }) {
             key: 'state',
             width: 150,
             render: (_: unknown, r) => {
-              const s = stateLabel(r.state);
+              const s = stateLabel(r.state, r.sameSite);
               return <Tag color={s.color}>{s.label}</Tag>;
             },
           },
           {
-            title: 'Откуда → куда',
+            title: 'От кого → кому',
             key: 'route',
-            render: (_: unknown, r) => (
-              <span>
-                {r.fromSite.code} → {r.toSite.code}
-                <Typography.Text type="secondary">
-                  {r.fromMol || r.toMol ? ` · ${r.fromMol?.name ?? '—'} → ${r.toMol?.name ?? '—'}` : ''}
-                  {r.contractor ? ` · ${r.contractor.name}` : ''}
-                </Typography.Text>
-              </span>
-            ),
+            render: (_: unknown, r) => <TransferRoute t={r} />,
           },
           {
             title: 'Создана',

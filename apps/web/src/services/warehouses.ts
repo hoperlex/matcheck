@@ -8,6 +8,8 @@ import type {
   WarehouseHoldersResponse,
   WarehousePositionsResponse,
   WarehouseSettings,
+  WarehouseSiteResponse,
+  WarehouseSitesResponse,
   WarehouseTrailResponse,
   WarehouseTransferOptions,
   WarehouseTypeFilter,
@@ -51,6 +53,8 @@ export const warehousesKeys = {
   settings: [WAREHOUSES_KEY, 'settings'] as const,
   holders: (q: object) => [WAREHOUSES_KEY, 'holders', q] as const,
   items: (q: object) => [WAREHOUSES_KEY, 'items', q] as const,
+  sites: (q: object) => [WAREHOUSES_KEY, 'sites', q] as const,
+  site: (id: string, q: object) => [WAREHOUSES_KEY, 'site', id, q] as const,
   holder: (holder: string, q: object) => [WAREHOUSES_KEY, 'holder', holder, q] as const,
   history: (holder: string, q: object) => [WAREHOUSES_KEY, 'history', holder, q] as const,
   trail: (holder: string, key: string) => [WAREHOUSES_KEY, 'trail', holder, key] as const,
@@ -68,6 +72,10 @@ export const warehousesApi = {
     api.get<WarehouseHoldersResponse>(`/warehouses${qs(q)}`),
   items: (q: PositionsFilter & { holderKind?: 'mol' | 'contractor' }) =>
     api.get<WarehousePositionsResponse>(`/warehouses/items${qs(q)}`),
+  /** «Объекты»: Центральный склад каждого объекта = материалы его МОЛ и подрядчиков. */
+  sites: (q: { date?: string; q?: string }) => api.get<WarehouseSitesResponse>(`/warehouses/sites${qs(q)}`),
+  site: (id: string, q: { date?: string } = {}) =>
+    api.get<WarehouseSiteResponse>(`/warehouses/sites/${id}${qs(q)}`),
   holder: (holder: string, q: PositionsFilter) =>
     api.get<WarehouseHolderResponse>(`/warehouses/holders/${encodeURIComponent(holder)}${qs(q)}`),
   history: (holder: string, q: { from?: string; to?: string; siteId?: string[]; q?: string; limit?: number; offset?: number }) =>

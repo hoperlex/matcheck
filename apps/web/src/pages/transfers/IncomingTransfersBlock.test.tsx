@@ -17,12 +17,16 @@ vi.mock('../../services/transfers', () => ({
 
 const { IncomingTransfersBlock } = await import('./IncomingTransfersBlock');
 
-const row = (displayId: number, st: string) => ({
+const row = (displayId: number, st: string, sameSite = false) => ({
   id: `00000000-0000-4000-8000-0000000000${displayId}`,
   displayId,
   state: st,
   fromSite: { id: 'a', code: 'ОФИС', name: 'Офис' },
   toSite: { id: 'b', code: 'Д56', name: 'Дом' },
+  from: { kind: 'mol', site: { id: 'a', code: 'ОФИС', name: 'Офис' }, mol: { id: 'm', name: 'Бегас' }, contractor: null },
+  to: { kind: 'mol', site: { id: 'b', code: 'Д56', name: 'Дом' }, mol: { id: 'n', name: 'Асроров' }, contractor: null },
+  sameSite,
+  viaCentral: false,
   itemsCount: 2,
   assetsCount: 0,
 });
@@ -51,6 +55,13 @@ describe('блок входящих перемещений', () => {
     expect(nums).toEqual(['П-11', 'П-12']);
     expect(screen.getByText('не согласовано — принять можно')).toBeTruthy();
     expect(state.queries[0]).toMatchObject({ siteId: 'b', direction: 'incoming', bucket: 'active' });
+  });
+
+  it('переход на одном объекте не показывается: машина не приедет', async () => {
+    state.items = [row(13, 'approved', true), row(11, 'shipped')];
+    show('?type=delivery&site=b');
+    expect(await screen.findByText('П-11')).toBeTruthy();
+    expect(screen.queryByText('П-13')).toBeNull();
   });
 
   it('нет входящих — блока нет', async () => {

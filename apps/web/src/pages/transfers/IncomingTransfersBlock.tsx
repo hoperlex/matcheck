@@ -4,7 +4,8 @@
 // «Ожидаемые перемещения» на планшете получателя.
 //
 // Объект: один выбранный в фильтре «Ожидаемых» — входящие на него; инспектор —
-// свой объект; иначе — все в работе. Заявок нет — блока нет.
+// свой объект; иначе — все в работе. Переходы на одном объекте не едут — их здесь нет.
+// Заявок нет — блока нет.
 
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Card, Space, Tag, Typography } from 'antd';
@@ -41,7 +42,7 @@ export function IncomingTransfersBlock() {
     staleTime: 30_000,
   });
   const rows = (list.data?.items ?? [])
-    .filter((t) => INCOMING_STATES.has(t.state))
+    .filter((t) => !t.sameSite && INCOMING_STATES.has(t.state))
     .sort((a, b) => (ORDER[a.state] ?? 9) - (ORDER[b.state] ?? 9));
   if (!rows.length) return null;
 

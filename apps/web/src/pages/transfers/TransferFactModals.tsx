@@ -1,15 +1,20 @@
-// Окна действий по заявке на перемещение: «Отметить отгрузку», «Отметить
-// прибытие», «Подтвердить приёмку», «Привязать существующую», причина отклонения
-// или отмены. id операции создаётся при открытии окна: повтор того же запроса
+// Окна действий по заявке на перемещение: «Согласовать», «Отметить отгрузку», «Отметить
+// прибытие», «Подтвердить приёмку» (на одном объекте — «Подтвердить передачу»),
+// «Привязать существующую», «Исправить количество», причина отклонения или отмены. id операции создаётся при открытии окна: повтор того же запроса
 // (двойное нажатие, обрыв связи) не заводит вторую отгрузку или приёмку.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Input, InputNumber, Modal, Space, Table, Tag, Typography, message } from 'antd';
-import { useQuery } from '@tanstack/react-query';
-import type { Transfer, TransferItem, TransferLinkCandidate } from '@matcheck/contracts';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Transfer, TransferCardPreview, TransferItem, TransferLinkCandidate } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
+import { qtyRu } from '../../services/warehouses';
+import { ChangesPreview } from './ChangesPreview';
+import { SideSelect } from './SideSelect';
+import { TransferRoute, holderTitle } from './sides';
 import { likelyTripShipments, qtyDiff } from './transferLabels';
+import { molGroups, useSideOptions } from './useSideOptions';
 
 export type FactKind = 'ship' | 'arrive' | 'receive' | 'link-shipment' | 'link-delivery';
 
@@ -22,19 +27,245 @@ function errorText(err: unknown): string {
   return items?.length ? `${base}: ${items.join(', ')}` : base;
 }
 
+/**
+ * Заявку изменили, пока окно открыто: карточка перечитывается, введённое остаётся —
+ * человек видит новые данные и подтверждает ещё раз.
+ */
+function useCommandError(transferId: string): (err: unknown) => string {
+  const qc = useQueryClient();
+  return (err) => {
+    if ((err as { code?: string }).code !== 'version_conflict') return errorText(err);
+    void qc.invalidateQueries({ queryKey: transfersKeys.card(transferId) });
+    return 'Заявку изменили, пока окно было открыто. Данные обновлены — проверьте и подтвердите ещё раз.';
+  };
+}
+
+/** «Что изменится» сохранённой заявки — с тем, что выбрано в этом окне. */
+function CardChanges({ transfer, body }: { transfer: Transfer; body: TransferCardPreview }) {
+  const key = JSON.stringify(body);
+  const [sent, setSent] = useState(key);
+  useEffect(() => {
+    const id = setTimeout(() => setSent(key), 300);
+    return () => clearTimeout(id);
+  }, [key]);
+  const q = useQuery({
+    queryKey: transfersKeys.cardPreview(transfer.id, transfer.version, sent),
+    queryFn: () => transfersApi.cardPreview(transfer.id, JSON.parse(sent) as TransferCardPreview),
+    retry: false,
+    staleTime: 0,
+  });
+  const short = (q.data?.lines ?? []).filter((l) => l.status === 'not_enough');
+  return (
+    <div style={{ marginTop: 16 }}>
+      <Typography.Title level={5} style={{ marginTop: 0 }}>
+        Что изменится
+      </Typography.Title>
+      {short.length ? (
+        <Alert
+          type={transfer.sameSite ? 'error' : 'warning'}
+          showIcon
+          style={{ marginBottom: 8 }}
+          message={
+            transfer.sameSite
+              ? 'У отправителя не хватает материала — передать нельзя'
+              : 'У отправителя числится меньше — после приёмки у него останется минус'
+          }
+          description={short
+            .map((l) => `строка ${l.lineNo}: доступно ${qtyRu(l.available ?? '0')}`)
+            .join('; ')}
+        />
+      ) : null}
+      <ChangesPreview
+        data={q.data}
+        loading={q.isFetching || sent !== key}
+        error={q.isError ? errorText(q.error) : null}
+        siteCode={transfer.from.site.code}
+      />
+    </div>
+  );
+}
+
+/**
+ * «Согласовать»: согласующий видит, что изменится и за кем останется материал. Если автор
+ * оставил ему выбор МОЛ склада — без него согласовать нельзя.
+ */
+export function ApproveModal({
+  transfer: t,
+  onClose,
+  onDone,
+}: {
+  transfer: Transfer;
+  onClose: () => void;
+  onDone: (card: Transfer) => void;
+}) {
+  const [molId, setMolId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const commandError = useCommandError(t.id);
+  // Держатель не известен только у МОЛ склада, которого не выбрали.
+  const needMol = t.movements.some((m) => m.to.holder === null || m.from.holder === null);
+  const site = t.viaCentral ? (t.viaSite ?? t.from.site) : t.to.site;
+  const options = useSideOptions(needMol ? site.id : undefined);
+  const exclude = [
+    t.from.mol && t.from.site.id === site.id ? `mol:${t.from.mol.id}` : null,
+    t.viaCentral && t.to.mol && t.to.site.id === site.id ? `mol:${t.to.mol.id}` : null,
+  ];
+  const choice = molId ? (t.viaCentral ? { viaMolId: molId } : { toMolId: molId }) : {};
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      onDone(await transfersApi.approve(t.id, { ...choice, version: t.version }));
+      message.success('Заявка согласована');
+    } catch (err) {
+      setError(commandError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      width={900}
+      title={`Согласовать П-${t.displayId}`}
+      okText="Согласовать"
+      okButtonProps={{ disabled: needMol && !molId }}
+      cancelText="Отмена"
+      confirmLoading={busy}
+      onCancel={onClose}
+      onOk={() => void submit()}
+      maskClosable={false}
+      destroyOnClose
+    >
+      {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
+      <Typography.Paragraph style={{ marginBottom: 8 }}>
+        <TransferRoute t={t} />
+      </Typography.Paragraph>
+      {t.centralCustody ? (
+        <Typography.Paragraph style={{ marginBottom: 8 }}>{custodyText(t)}</Typography.Paragraph>
+      ) : null}
+      {needMol ? (
+        <div style={{ marginBottom: 8 }}>
+          <Typography.Text strong>МОЛ склада {site.code}</Typography.Text>
+          <SideSelect
+            ariaLabel="МОЛ склада"
+            placeholder="Кто принимает материал на склад"
+            style={{ maxWidth: 520, marginTop: 4, display: 'block' }}
+            value={molId ? `mol:${molId}` : null}
+            groups={molGroups(options.groups, exclude)}
+            loading={options.loading}
+            onChange={(ref) => setMolId(ref ? ref.slice(4) : null)}
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            Автор оставил выбор вам: на этого МОЛ запишется материал, пришедший на склад.
+          </Typography.Text>
+        </div>
+      ) : null}
+      <CardChanges transfer={t} body={choice} />
+    </Modal>
+  );
+}
+
+/** «Остаётся за ООО "КС"…» / «Передаётся СУ-10…» — в карточке и окне согласования. */
+export function custodyText(t: Transfer): string {
+  const owners = [
+    ...new Set(
+      (t.from.contractor ? [t.from.contractor.name] : t.items.flatMap((i) => (i.holder?.kind === 'contractor' ? [i.holder.name] : []))),
+    ),
+  ];
+  const who = owners.length ? owners.join(', ') : 'подрядчиком';
+  if (t.centralCustody === 'su10') {
+    const mol = t.viaCentral ? t.viaMol : t.to.mol;
+    return `Материал подрядчика (${who}) передаётся СУ-10${mol ? ` — на МОЛ ${mol.name}` : ''}`;
+  }
+  return `Материал на складе остаётся за: ${who}`;
+}
+
+/** «Исправить количество» подтверждённой передачи на одном объекте. */
+export function CorrectModal({
+  transfer: t,
+  onClose,
+  onDone,
+}: {
+  transfer: Transfer;
+  onClose: () => void;
+  onDone: (card: Transfer) => void;
+}) {
+  const [qty, setQty] = useState<QtyMap>(() => Object.fromEntries(t.items.map((i) => [i.id, i.receivedQty])));
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const commandError = useCommandError(t.id);
+  const changed = t.items.some((i) => Number(qty[i.id] ?? NaN) !== Number(i.receivedQty ?? NaN));
+  const missing = t.items.some((i) => qty[i.id] == null);
+  const allZero = !missing && t.items.every((i) => Number(qty[i.id]) === 0);
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      onDone(
+        await transfersApi.correct(t.id, { version: t.version, reason: reason.trim(), items: linesOf(t.items, qty) }),
+      );
+      message.success('Количество исправлено');
+    } catch (err) {
+      setError(commandError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      width={900}
+      title={`Исправить количество П-${t.displayId}`}
+      okText="Исправить"
+      okButtonProps={{ disabled: !changed || missing || allZero || !reason.trim() }}
+      cancelText="Отмена"
+      confirmLoading={busy}
+      onCancel={onClose}
+      onOk={() => void submit()}
+      maskClosable={false}
+      destroyOnClose
+    >
+      {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
+      <Typography.Paragraph type="secondary">
+        Остатки обеих сторон пересчитаются. Больше заявленного передать нельзя.
+        {allZero ? ' Чтобы ничего не передавать, нажмите «Отменить передачу».' : ''}
+      </Typography.Paragraph>
+      <QtyTable items={t.items} qty={qty} onChange={setQty} factTitle="Передано" capped />
+      <Input.TextArea
+        aria-label="Причина"
+        placeholder="Причина (обязательно) — видна в истории"
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        autoSize={{ minRows: 2, maxRows: 5 }}
+        maxLength={1000}
+        style={{ marginTop: 12 }}
+      />
+    </Modal>
+  );
+}
+
 /** Таблица количества по строкам заявки: пусто — не сверено, 0 — позиции нет. */
 function QtyTable({
   items,
   qty,
   onChange,
   reference,
-  referenceTitle,
+  factTitle = 'Факт',
+  capped = false,
 }: {
   items: TransferItem[];
   qty: QtyMap;
   onChange: (next: QtyMap) => void;
   reference?: (i: TransferItem) => string | null;
-  referenceTitle?: string;
+  factTitle?: string;
+  /** Не больше заявленного: на одном объекте согласовали именно столько. */
+  capped?: boolean;
 }) {
   return (
     <Table<TransferItem>
@@ -53,16 +284,24 @@ function QtyTable({
               {i.itemKind === 'asset' ? (
                 <Tag style={{ marginLeft: 6 }}>ОС{i.inventoryNumber ? ` ${i.inventoryNumber}` : ''}</Tag>
               ) : null}
+              {i.holder ? (
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {holderTitle(i.holder)}
+                    {i.fromStorage ? ' · с хранения' : ''}
+                  </Typography.Text>
+                </div>
+              ) : null}
             </span>
           ),
         },
         { title: 'Ед.', dataIndex: 'unit', width: 60 },
         { title: 'Заявлено', dataIndex: 'qty', width: 90 },
         ...(reference
-          ? [{ title: referenceTitle ?? 'Отгружено', key: 'ref', width: 100, render: (_: unknown, i: TransferItem) => reference(i) ?? '—' }]
+          ? [{ title: 'Отгружено', key: 'ref', width: 100, render: (_: unknown, i: TransferItem) => reference(i) ?? '—' }]
           : []),
         {
-          title: 'Факт',
+          title: factTitle,
           key: 'fact',
           width: 130,
           render: (_, i) =>
@@ -77,7 +316,9 @@ function QtyTable({
               </Space>
             ) : (
               <InputNumber
+                aria-label={`${factTitle}: ${i.nameRaw}`}
                 min={0}
+                max={capped ? Number(i.qty) : undefined}
                 step={1}
                 decimalSeparator=","
                 placeholder="не сверено"
@@ -119,7 +360,12 @@ export function TransferFactModal({
   onLinkShipment?: (shipmentId: string | null) => void;
 }) {
   const opId = useMemo(() => crypto.randomUUID(), []);
-  const [qty, setQty] = useState<QtyMap>({});
+  // На одном объекте передают то, что согласовали, — заявленное уже подставлено.
+  const handover = kind === 'receive' && transfer.sameSite;
+  const [qty, setQty] = useState<QtyMap>(() =>
+    handover ? Object.fromEntries(transfer.items.map((i) => [i.id, i.qty])) : {},
+  );
+  const commandError = useCommandError(transfer.id);
   const [plate, setPlate] = useState('');
   const [driver, setDriver] = useState('');
   const [comment, setComment] = useState('');
@@ -138,7 +384,7 @@ export function TransferFactModal({
   // привязана. Приёмка заявки без отгрузки заставит сервер оформить отгрузку по
   // приёмке — и рейс, отгруженный с планшета, задвоится. Подсказываем сначала
   // привязать отгрузку; действие не запрещаем — отгрузка может быть и не этим рейсом.
-  const guardShipment = (kind === 'receive' || kind === 'link-delivery') && !transfer.shipment;
+  const guardShipment = !transfer.sameSite && (kind === 'receive' || kind === 'link-delivery') && !transfer.shipment;
   const shipmentCandidates = useQuery({
     queryKey: transfersKeys.candidates(transfer.id, 'shipment'),
     queryFn: () => transfersApi.candidates(transfer.id, 'shipment'),
@@ -168,7 +414,12 @@ export function TransferFactModal({
       } else if (kind === 'arrive') {
         card = await transfersApi.arrive(transfer.id, { deliveryId: opId, ...header });
       } else if (kind === 'receive') {
-        card = await transfersApi.receive(transfer.id, { deliveryId: opId, ...header, items: linesOf(transfer.items, qty) });
+        card = await transfersApi.receive(transfer.id, {
+          deliveryId: opId,
+          version: transfer.version,
+          ...header,
+          items: linesOf(transfer.items, qty),
+        });
       } else {
         if (!picked) {
           setError('Выберите операцию');
@@ -180,7 +431,7 @@ export function TransferFactModal({
       message.success('Сохранено');
       onDone(card);
     } catch (err) {
-      setError(errorText(err));
+      setError(commandError(err));
     } finally {
       setBusy(false);
     }
@@ -189,7 +440,7 @@ export function TransferFactModal({
   const title = {
     ship: 'Отметить отгрузку',
     arrive: 'Отметить прибытие',
-    receive: 'Подтвердить приёмку',
+    receive: handover ? 'Подтвердить передачу' : 'Подтвердить приёмку',
     'link-shipment': 'Привязать оформленную отгрузку',
     'link-delivery': 'Привязать оформленную приёмку',
   }[kind];
@@ -253,10 +504,16 @@ export function TransferFactModal({
         </>
       ) : (
         <>
+          {handover ? (
+            <Typography.Paragraph>
+              <TransferRoute t={transfer} />
+            </Typography.Paragraph>
+          ) : (
           <Space wrap style={{ marginBottom: 12 }}>
             <Input placeholder="Госномер" value={plate} onChange={(e) => setPlate(e.target.value)} style={{ width: 160 }} maxLength={16} />
             <Input placeholder="Водитель" value={driver} onChange={(e) => setDriver(e.target.value)} style={{ width: 220 }} maxLength={200} />
           </Space>
+          )}
           <Input.TextArea
             placeholder="Комментарий"
             value={comment}
@@ -277,14 +534,18 @@ export function TransferFactModal({
                   </Button>
                 ) : null}
                 <Typography.Text type="secondary">
-                  Пусто — не сверено{kind === 'receive' ? ' (подтвердить нельзя)' : ''}, 0 — позиции нет
+                  {handover
+                    ? 'Передали меньше — исправьте количество: остаток снова будет доступен отправителю'
+                    : `Пусто — не сверено${kind === 'receive' ? ' (подтвердить нельзя)' : ''}, 0 — позиции нет`}
                 </Typography.Text>
               </Space>
               <QtyTable
                 items={transfer.items}
                 qty={qty}
                 onChange={setQty}
-                reference={kind === 'receive' ? shippedOf : undefined}
+                reference={kind === 'receive' && !handover ? shippedOf : undefined}
+                factTitle={handover ? 'Передать' : undefined}
+                capped={handover}
               />
               {kind === 'receive' && changes.length ? (
                 <Alert
@@ -294,6 +555,9 @@ export function TransferFactModal({
                   message="Отличается от заявки"
                   description={changes.map(({ i, diff }) => `${i.nameRaw}: ${i.qty} → ${qty[i.id]} (${diff})`).join('; ')}
                 />
+              ) : null}
+              {kind === 'receive' ? (
+                <CardChanges transfer={transfer} body={{ items: linesOf(transfer.items, qty) }} />
               ) : null}
             </>
           ) : (
@@ -307,7 +571,6 @@ export function TransferFactModal({
   );
 }
 
-/** Причина отклонения (обязательна) или отмены (необязательна). */
 const HINT_LIST_LIMIT = 3;
 
 /** «Сначала привяжите отгрузку с планшета» — над формой приёмки заявки без отгрузки. */
@@ -363,24 +626,42 @@ function TripShipmentHint({
   );
 }
 
+export type ReasonKind = 'reject' | 'cancel' | 'revoke';
+
+const REASON: Record<ReasonKind, { title: string; ok: string; required: boolean; note?: string }> = {
+  reject: { title: 'Отклонить заявку', ok: 'Отклонить', required: true },
+  cancel: { title: 'Отменить заявку', ok: 'Отменить заявку', required: false },
+  revoke: {
+    title: 'Отменить передачу',
+    ok: 'Отменить передачу',
+    required: true,
+    note: 'Материал вернётся отправителю, заявка станет «Отменена». Если его уже передали дальше, сначала отмените следующую передачу.',
+  },
+};
+
+/** Причина: отклонения и отмены передачи — обязательна, отмены заявки — нет. */
 export function ReasonModal({
   kind,
+  transferId,
   onClose,
   onSubmit,
 }: {
-  kind: 'reject' | 'cancel';
+  kind: ReasonKind;
+  transferId: string;
   onClose: () => void;
   onSubmit: (reason: string) => Promise<void>;
 }) {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const commandError = useCommandError(transferId);
+  const r = REASON[kind];
   return (
     <Modal
       open
-      title={kind === 'reject' ? 'Отклонить заявку' : 'Отменить заявку'}
-      okText={kind === 'reject' ? 'Отклонить' : 'Отменить заявку'}
-      okButtonProps={{ danger: true, disabled: kind === 'reject' && !reason.trim() }}
+      title={r.title}
+      okText={r.ok}
+      okButtonProps={{ danger: true, disabled: r.required && !reason.trim() }}
       cancelText="Назад"
       confirmLoading={busy}
       onCancel={onClose}
@@ -390,7 +671,7 @@ export function ReasonModal({
         try {
           await onSubmit(reason.trim());
         } catch (err) {
-          setError(errorText(err));
+          setError(commandError(err));
         } finally {
           setBusy(false);
         }
@@ -398,9 +679,10 @@ export function ReasonModal({
       destroyOnClose
     >
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
+      {r.note ? <Typography.Paragraph type="secondary">{r.note}</Typography.Paragraph> : null}
       <Input.TextArea
         autoFocus
-        placeholder={kind === 'reject' ? 'Причина (обязательно)' : 'Причина (необязательно)'}
+        placeholder={r.required ? 'Причина (обязательно)' : 'Причина (необязательно)'}
         value={reason}
         onChange={(e) => setReason(e.target.value)}
         autoSize={{ minRows: 2, maxRows: 5 }}

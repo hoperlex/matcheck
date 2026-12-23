@@ -47,6 +47,8 @@ const meResponse = (): WarehouseHolderResponse => ({
       shortages: [],
       reserved: '0',
       available: '10',
+      free: { qty: '10', available: '10' },
+      stored: { qty: '0', available: '0' },
     },
   ],
   total: 1,
@@ -59,6 +61,7 @@ const options: WarehouseTransferOptions = {
   fromSites: [SA],
   toSites: [SA, SB],
   recipients: [],
+  contractors: [],
   units: [{ code: 'шт', name: 'штука' }],
 };
 

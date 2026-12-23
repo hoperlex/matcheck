@@ -4,7 +4,10 @@
 
 import type {
   Transfer,
+  TransferApprove,
   TransferArrive,
+  TransferCardPreview,
+  TransferCorrect,
   TransferCreate,
   TransferItemsImportResponse,
   TransferLink,
@@ -12,7 +15,10 @@ import type {
   TransferListQuery,
   TransferListResponse,
   TransferMakePrimary,
+  TransferPreview,
+  TransferPreviewResponse,
   TransferReceive,
+  TransferRevoke,
   TransferShip,
   TransferUpdate,
 } from '@matcheck/contracts';
@@ -26,6 +32,9 @@ export const transfersKeys = {
   card: (id: string) => [TRANSFERS_KEY, 'card', id] as const,
   candidates: (id: string, side: 'shipment' | 'delivery') =>
     [TRANSFERS_KEY, 'candidates', id, side] as const,
+  preview: (body: string) => [TRANSFERS_KEY, 'preview', body] as const,
+  cardPreview: (id: string, version: number, body: string) =>
+    [TRANSFERS_KEY, 'card-preview', id, version, body] as const,
 };
 
 function qs(q: Partial<TransferListQuery>): string {
@@ -47,7 +56,13 @@ export const transfersApi = {
   card: (id: string) => api.get<Transfer>(`/transfers/${id}`),
   create: (body: TransferCreate) => api.post<Transfer>('/transfers', body),
   update: (id: string, body: TransferUpdate) => api.patch<Transfer>(`/transfers/${id}`, body),
-  approve: (id: string) => api.post<Transfer>(`/transfers/${id}/approve`, {}),
+  /** «Что изменится» — ничего не записывает; считает той же функцией, что проводит передачу. */
+  preview: (body: TransferPreview) => api.post<TransferPreviewResponse>('/transfers/preview', body),
+  cardPreview: (id: string, body: TransferCardPreview) =>
+    api.post<TransferPreviewResponse>(`/transfers/${id}/preview`, body),
+  approve: (id: string, body: TransferApprove) => api.post<Transfer>(`/transfers/${id}/approve`, body),
+  correct: (id: string, body: TransferCorrect) => api.post<Transfer>(`/transfers/${id}/correct`, body),
+  revoke: (id: string, body: TransferRevoke) => api.post<Transfer>(`/transfers/${id}/revoke`, body),
   reject: (id: string, reason: string) => api.post<Transfer>(`/transfers/${id}/reject`, { reason }),
   cancel: (id: string, reason: string) => api.post<Transfer>(`/transfers/${id}/cancel`, { reason }),
   ship: (id: string, body: TransferShip) => api.post<Transfer>(`/transfers/${id}/ship`, body),

@@ -11,69 +11,22 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Transfer, TransferLinkCandidate, UserDto } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
+import { FX, NO_ACTIONS, cardItem, centralSide, conSide, molSide, transferCard } from './transferCard.fixture';
 
-const TID = '22222222-2222-4222-8222-222222222222';
-const FROM = '44444444-4444-4444-8444-444444444444';
-const TO = '55555555-5555-4555-8555-555555555555';
+const TID = FX.id;
+const TO = FX.siteB.id;
 const SHIP = '99999999-9999-4999-8999-999999999999';
 const DELIVERY = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
 const card = (patch: Partial<Transfer> = {}): Transfer =>
-  ({
-    id: TID,
-    displayId: 12,
-    ownerKind: 'mol',
+  transferCard({
     state: 'approved',
-    flags: {
-      withoutPriorApproval: false,
-      factAfterClose: false,
-      discrepancy: false,
-      autoShipment: false,
-      hasDuplicate: false,
-    },
-    fromSite: { id: FROM, code: 'САД', name: 'Сад' },
-    toSite: { id: TO, code: 'ПРИМ14', name: 'Приморский' },
-    fromMol: { id: '66666666-6666-4666-8666-666666666666', name: 'Бегас Д.Ф.' },
-    toMol: { id: '77777777-7777-4777-8777-777777777777', name: 'Асроров А.А.' },
-    contractor: null,
-    comment: null,
-    createdBy: { id: '33333333-3333-4333-8333-333333333333', name: 'Менеджер А' },
-    createdAt: '2026-12-15T10:00:00.000Z',
-    updatedAt: '2026-12-15T10:00:00.000Z',
     version: 2,
     approvedBy: { id: '12121212-1212-4212-8212-121212121212', name: 'Менеджер Б' },
     approvedAt: '2026-12-15T10:30:00.000Z',
-    rejectedBy: null,
-    rejectedAt: null,
-    rejectedReason: null,
-    cancelledBy: null,
-    cancelledAt: null,
-    cancelledReason: null,
-    shipment: null,
-    delivery: null,
-    duplicates: [],
-    items: [
-      {
-        id: '88888888-8888-4888-8888-888888888888',
-        lineNo: 1,
-        itemKind: 'material',
-        materialId: null,
-        assetId: null,
-        inventoryNumber: null,
-        serialNumber: null,
-        nameRaw: 'Труба',
-        unit: 'шт',
-        qty: '12',
-        comment: null,
-        shippedQty: null,
-        receivedQty: null,
-      },
-    ],
-    attachments: [],
-    events: [],
-    allowedActions: { edit: false, approve: false, reject: false, cancel: true },
+    allowedActions: { ...NO_ACTIONS, cancel: true },
     ...patch,
-  }) as Transfer;
+  });
 
 const candidate = (patch: Partial<TransferLinkCandidate> = {}): TransferLinkCandidate => ({
   id: SHIP,
@@ -91,6 +44,10 @@ const state = vi.hoisted(() => ({
   card: null as unknown,
   shipmentCandidates: [] as unknown[] | Error,
   gets: [] as string[],
+  posts: [] as { path: string; body: unknown }[],
+  preview: null as unknown,
+  site: null as unknown,
+  reject: null as null | { path: string; code: string; message: string },
 }));
 
 vi.mock('../../services/api', () => ({
@@ -102,9 +59,17 @@ vi.mock('../../services/api', () => ({
         return { items: state.shipmentCandidates };
       }
       if (path.includes('/link-candidates')) return { items: [] };
+      if (path.startsWith('/warehouses/sites/')) return state.site;
       return state.card;
     },
-    post: async () => state.card,
+    post: async (path: string, body: unknown) => {
+      if (path.endsWith('/preview')) return state.preview;
+      state.posts.push({ path, body });
+      if (state.reject && path.endsWith(state.reject.path)) {
+        throw Object.assign(new Error(state.reject.message), { code: state.reject.code });
+      }
+      return state.card;
+    },
     delete: async () => state.card,
     patch: async () => state.card,
   },
@@ -117,7 +82,7 @@ vi.mock('../../shared/hooks/usePermissions', () => ({
   usePermissions: () => ({ can: () => true, canView: () => true }),
 }));
 
-const { TransferFactModal } = await import('./TransferFactModals');
+const { ApproveModal, TransferFactModal } = await import('./TransferFactModals');
 const { TransferCardModal } = await import('./TransferCardModal');
 const { likelyTripShipments } = await import('./transferLabels');
 
@@ -145,6 +110,9 @@ beforeEach(() => {
   state.card = card();
   state.shipmentCandidates = [];
   state.gets = [];
+  state.posts = [];
+  state.reject = null;
+  state.preview = { sameSite: true, lines: [], changes: [] };
   useAuthStore.getState().setUser({ id: '11111111-1111-4111-8111-111111111111', email: 'me@test', role: 'manager' } as UserDto);
 });
 afterEach(() => {
@@ -246,5 +214,118 @@ describe('подсказка: сначала отгрузка с планшет�
     fireEvent.click(await screen.findByRole('button', { name: 'Подтвердить приёмку' }));
     expect(await screen.findByText('Попросите менеджера или КПП САД привязать её.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Привязать отгрузку №7856' })).toBeNull();
+  });
+});
+
+const client2 = (node: React.ReactNode) =>
+  render(<QueryClientProvider client={client()}>{node}</QueryClientProvider>);
+const noop = () => undefined;
+/** Переход на одном объекте: КС → ФОРТЭКС. */
+const handover = (patch: Partial<Transfer> = {}) =>
+  card({ from: conSide(FX.siteA, FX.ks), to: conSide(FX.siteA, FX.fx), ...patch });
+
+describe('«Подтвердить передачу» на одном объекте', () => {
+  it('заявленное подставлено, машины нет, планшетных отгрузок не ищем; уходит версия', async () => {
+    const onDone = vi.fn();
+    client2(<TransferFactModal kind="receive" transfer={handover()} onClose={noop} onDone={onDone} />);
+    const qty = screen.getByRole('spinbutton', { name: 'Передать: Труба' }) as HTMLInputElement;
+    expect(qty.value).toBe('12');
+    expect(screen.queryByPlaceholderText('Госномер')).toBeNull();
+    fireEvent.change(qty, { target: { value: '9' } });
+    expect(await screen.findByText(/Труба: 12 → 9/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Подтвердить' }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(state.posts).toHaveLength(1);
+    expect(state.posts[0]!.body).toMatchObject({ version: 2, items: [{ qty: '9' }] });
+    expect(state.gets.some((p) => p.includes('link-candidates'))).toBe(false);
+  });
+
+  it('заявку изменили — понятное сообщение, повтор идёт с тем же id приёмки', async () => {
+    state.reject = { path: '/receive', code: 'version_conflict', message: 'version_conflict' };
+    client2(<TransferFactModal kind="receive" transfer={handover()} onClose={noop} onDone={noop} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Подтвердить' }));
+    expect(await screen.findByText(/Заявку изменили, пока окно было открыто/)).toBeTruthy();
+    state.reject = null;
+    fireEvent.click(screen.getByRole('button', { name: 'Подтвердить' }));
+    await waitFor(() => expect(state.posts).toHaveLength(2));
+    const ids = state.posts.map((p) => (p.body as { deliveryId: string }).deliveryId);
+    expect(ids[0]).toBe(ids[1]);
+  });
+});
+
+describe('«Согласовать»: МОЛ склада оставлен согласующему', () => {
+  it('без выбора МОЛ кнопка закрыта; отправителя в списке нет; выбор уходит в toMolId', async () => {
+    const site = FX.siteA;
+    const holderOf = (m: { id: string; name: string }) => ({
+      holder: `mol:${m.id}`, kind: 'mol', id: m.id, name: m.name, flag: null, positions: 1, assets: 0, stored: 0, siteKind: null,
+    });
+    state.site = { started: true, startDate: '2026-12-18', date: '2026-12-23', site, mols: [holderOf(FX.molA), holderOf(FX.molB)], contractors: [], otherMols: [] };
+    const t = card({
+      from: molSide(site, FX.molA),
+      to: centralSide(site),
+      movements: [
+        {
+          kind: 'move',
+          from: { holder: holderOf(FX.molA), site, stored: false },
+          to: { holder: null, site, stored: false },
+        },
+      ] as unknown as Transfer['movements'],
+    });
+    client2(<ApproveModal transfer={t} onClose={noop} onDone={noop} />);
+    const ok = () => screen.getByRole('button', { name: 'Согласовать' }) as HTMLButtonElement;
+    expect(ok().disabled).toBe(true);
+    await waitFor(() => expect(state.gets.some((p) => p.startsWith(`/warehouses/sites/${site.id}`))).toBe(true));
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'МОЛ склада' }));
+    fireEvent.click(await screen.findByText(FX.molB.name, { selector: '.ant-select-item-option *' }));
+    expect(screen.queryByText(FX.molA.name, { selector: '.ant-select-item-option *' })).toBeNull();
+    expect(ok().disabled).toBe(false);
+    fireEvent.click(ok());
+    await waitFor(() => expect(state.posts).toHaveLength(1));
+    expect(state.posts[0]).toEqual({ path: `/transfers/${TID}/approve`, body: { toMolId: FX.molB.id, version: 2 } });
+  });
+});
+
+describe('исправление и отмена передачи', () => {
+  const done = () =>
+    handover({
+      state: 'received',
+      items: [cardItem({ receivedQty: '12' })],
+      allowedActions: { ...NO_ACTIONS, correct: true, revoke: true },
+    });
+  const openMenu = async (item: string) => {
+    renderCard();
+    fireEvent.mouseEnter(await screen.findByRole('button', { name: /Ещё/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Ещё/ }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: item }));
+  };
+
+  it('«Исправить количество»: нужны новое количество и причина', async () => {
+    state.card = done();
+    await openMenu('Исправить количество');
+    const ok = () => screen.getByRole('button', { name: 'Исправить' }) as HTMLButtonElement;
+    await waitFor(() => expect(ok().disabled).toBe(true));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Причина' }), { target: { value: 'пересчитали' } });
+    expect(ok().disabled).toBe(true);
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Передано: Труба' }), { target: { value: '10' } });
+    expect(ok().disabled).toBe(false);
+    fireEvent.click(ok());
+    await waitFor(() => expect(state.posts).toHaveLength(1));
+    expect(state.posts[0]).toMatchObject({
+      path: `/transfers/${TID}/correct`,
+      body: { version: 2, reason: 'пересчитали', items: [{ qty: '10' }] },
+    });
+  });
+
+  it('«Отменить передачу»: материал уже передан дальше — отказ сервера виден в окне', async () => {
+    state.card = done();
+    state.reject = { path: '/revoke', code: 'dependent_movements', message: 'Сначала исправьте П-15: материал уже передан дальше' };
+    await openMenu('Отменить передачу');
+    const input = await screen.findByPlaceholderText('Причина (обязательно)');
+    const ok = screen.getByRole('button', { name: 'Отменить передачу' }) as HTMLButtonElement;
+    expect(ok.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: 'не тому' } });
+    fireEvent.click(ok);
+    expect(await screen.findByText(/Сначала исправьте П-15/)).toBeTruthy();
+    expect(state.posts[0]).toEqual({ path: `/transfers/${TID}/revoke`, body: { version: 2, reason: 'не тому' } });
   });
 });

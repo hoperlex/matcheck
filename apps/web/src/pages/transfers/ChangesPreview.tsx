@@ -1,0 +1,117 @@
+// «Что изменится»: было → станет по держателям. Считает сервер той же функцией, что потом
+// проводит передачу; здесь только показ. Общий блок формы, согласования и подтверждения.
+
+import { Alert, Spin, Table, Typography } from 'antd';
+import type { TransferPreviewResponse } from '@matcheck/contracts';
+import { qtyRu } from '../../services/warehouses';
+import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
+import { holderTitle } from './sides';
+
+type Change = TransferPreviewResponse['changes'][number];
+type Group = { key: string; name: string; unit: string; purpose: Change['purpose']; list: Change[] };
+
+/** Изменения идут по строкам заявки: соседние с одной позицией — один ряд таблицы. */
+export function groupChanges(changes: Change[]): Group[] {
+  const out: Group[] = [];
+  for (const c of changes) {
+    const last = out[out.length - 1];
+    if (last && last.name === c.name && last.unit === c.unit && last.purpose === c.purpose) last.list.push(c);
+    else out.push({ key: String(out.length), name: c.name, unit: c.unit, purpose: c.purpose, list: [c] });
+  }
+  return out;
+}
+
+const signed = (v: string) => (Number(v) > 0 ? `+${qtyRu(v)}` : qtyRu(v).replace('-', '−'));
+
+function Balance({ b }: { b: Change['qty'] }) {
+  if (b.before === null || b.after === null) return <b>{signed(b.delta)}</b>;
+  return (
+    <span>
+      {qtyRu(b.before)} → <Typography.Text strong type={Number(b.after) < 0 ? 'danger' : undefined}>{qtyRu(b.after)}</Typography.Text>
+    </span>
+  );
+}
+
+function ChangeLine({ c, withSite }: { c: Change; withSite: boolean }) {
+  const moved = Number(c.qty.delta) !== 0;
+  return (
+    <div>
+      {c.holder ? holderTitle(c.holder) : 'МОЛ склада — выберет согласующий'}
+      {withSite ? <Typography.Text type="secondary"> · {c.site.code}</Typography.Text> : null}
+      {': '}
+      {moved ? (
+        <Balance b={c.qty} />
+      ) : (
+        <span>числится {c.qty.after === null ? 'столько же' : `${qtyRu(c.qty.after)}, как было`}</span>
+      )}
+      {c.stored ? (
+        <Typography.Text type="secondary">
+          , на хранении{' '}
+          {Number(c.stored.delta) === 0 && c.stored.after !== null ? (
+            <span>{qtyRu(c.stored.after)}, как было</span>
+          ) : (
+            <Balance b={c.stored} />
+          )}
+        </Typography.Text>
+      ) : null}
+    </div>
+  );
+}
+
+export function ChangesPreview({
+  data,
+  loading,
+  error,
+  siteCode,
+  hint,
+}: {
+  data: TransferPreviewResponse | undefined;
+  loading: boolean;
+  error: string | null;
+  /** Код объекта — для подписи перехода на одном объекте. */
+  siteCode: string | undefined;
+  /** Почему показывать ещё нечего. */
+  hint?: string | null;
+}) {
+  if (error) return <Alert type="error" showIcon message={error} />;
+  if (hint) return <Typography.Text type="secondary">{hint}</Typography.Text>;
+  if (!data) return loading ? <Spin size="small" /> : null;
+  const groups = groupChanges(data.changes);
+  return (
+    <div data-testid="transfer-changes" style={{ opacity: loading ? 0.6 : 1 }}>
+      <Table<Group>
+        size="small"
+        rowKey="key"
+        dataSource={groups}
+        pagination={{ pageSize: 10, hideOnSinglePage: true, showSizeChanger: false, size: 'small' }}
+        locale={{ emptyText: 'Ничего не изменится' }}
+        columns={[
+          {
+            title: 'Наименование',
+            key: 'name',
+            render: (_, g) => (
+              <span>
+                {g.name}
+                {g.purpose ? (
+                  <Typography.Text type="secondary"> · {DELIVERY_PURPOSE_LABELS[g.purpose]}</Typography.Text>
+                ) : null}
+              </span>
+            ),
+          },
+          { title: 'Ед.', dataIndex: 'unit', key: 'unit', width: 70 },
+          {
+            title: 'Числится: было → станет',
+            key: 'changes',
+            width: '52%',
+            render: (_, g) => g.list.map((c, n) => <ChangeLine key={n} c={c} withSite={!data.sameSite} />),
+          },
+        ]}
+      />
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {data.sameSite
+          ? `Материал остаётся на ${siteCode ?? 'объекте'}: меняется только, за кем он числится. Остатки изменятся после согласования и «Подтвердить передачу».`
+          : 'Остатки изменятся, когда получатель подтвердит приёмку. До этого груз числится за отправителем.'}
+      </Typography.Text>
+    </div>
+  );
+}

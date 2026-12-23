@@ -33,8 +33,31 @@ import { usePermissions } from '../../shared/hooks/usePermissions';
 import { operationCardUrl } from '../../shared/listMemory';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
 import { openTransferAttachment, transfersApi, transfersKeys } from '../../services/transfers';
-import { ReasonModal, TransferFactModal, transferErrorText, type FactKind } from './TransferFactModals';
-import { SOURCE_LABELS, eventText, flagLabels, opStatusLabel, qtyDiff, stateLabel, transferNo } from './transferLabels';
+import { warehousesKeys } from '../../services/warehouses';
+import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
+import { MaterialTypes } from '../warehouses/shared';
+import {
+  ApproveModal,
+  CorrectModal,
+  ReasonModal,
+  TransferFactModal,
+  custodyText,
+  transferErrorText,
+  type FactKind,
+  type ReasonKind,
+} from './TransferFactModals';
+import { TransferRoute, holderTitle, sideTitle } from './sides';
+import { copyInitial, shortageInitial, type TransferFormInitial } from './transferForm';
+import {
+  SOURCE_LABELS,
+  eventText,
+  flagLabels,
+  visibleEvents,
+  opStatusLabel,
+  qtyDiff,
+  stateLabel,
+  transferNo,
+} from './transferLabels';
 
 const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
 
@@ -66,7 +89,8 @@ export function TransferCardModal({
   transferId: string;
   onClose: () => void;
   onEdit: (card: Transfer) => void;
-  onRepeat: (card: Transfer) => void;
+  /** Новая заявка по этой: довоз недостачи или «Создать заново». */
+  onRepeat: (initial: TransferFormInitial) => void;
 }) {
   const qc = useQueryClient();
   const user = useAuthStore((s) => s.user);
@@ -78,7 +102,9 @@ export function TransferCardModal({
     setFact(null);
     setFactPicked(null);
   };
-  const [reason, setReason] = useState<'reject' | 'cancel' | null>(null);
+  const [reason, setReason] = useState<ReasonKind | null>(null);
+  const [approving, setApproving] = useState(false);
+  const [correcting, setCorrecting] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const card = useQuery({
@@ -92,6 +118,8 @@ export function TransferCardModal({
     void qc.invalidateQueries({ queryKey: [...transfersKeys.all, 'list'] });
     void qc.invalidateQueries({ queryKey: ['deliveries'] });
     void qc.invalidateQueries({ queryKey: ['shipments'] });
+    // Остатки, резерв и «в пути» в «Складах» считаются от перемещений.
+    void qc.invalidateQueries({ queryKey: warehousesKeys.all });
   };
   const run = async (fn: () => Promise<Transfer>, ok: string) => {
     setBusy(true);
@@ -139,9 +167,14 @@ export function TransferCardModal({
 
   const actions: { key: string; label: string; primary?: boolean; danger?: boolean; onClick: () => void }[] = [];
   if (t.allowedActions.approve) {
-    actions.push({ key: 'approve', label: 'Согласовать', onClick: () => void run(() => transfersApi.approve(t.id), 'Заявка согласована') });
+    actions.push({ key: 'approve', label: 'Согласовать', onClick: () => setApproving(true) });
   }
-  if (!closed && t.state !== 'received') {
+  // На одном объекте рейса нет: после согласования — одно действие «Подтвердить передачу».
+  if (t.sameSite) {
+    if (!closed && t.state === 'approved' && canReceive) {
+      actions.push({ key: 'receive', label: 'Подтвердить передачу', onClick: () => setFact('receive') });
+    }
+  } else if (!closed && t.state !== 'received') {
     if (canReceive && t.state !== 'requested' && t.state !== 'approved') {
       actions.push({ key: 'receive', label: 'Подтвердить приёмку', onClick: () => setFact('receive') });
     }
@@ -161,7 +194,7 @@ export function TransferCardModal({
   // Отгрузку отмечает отправитель; оформленную системой по приёмке — уточняет (та же
   // отгрузка: количество, госномер), в том числе после приёмки. До прибытия это
   // следующий шаг рейса — первой кнопкой, после — в меню.
-  if (!closed && canShip && shipmentPending) {
+  if (!t.sameSite && !closed && canShip && shipmentPending) {
     const ship = {
       key: 'ship',
       label: t.shipment?.auto ? 'Уточнить отгрузку' : 'Отметить отгрузку',
@@ -170,15 +203,29 @@ export function TransferCardModal({
     if (t.delivery) actions.push(ship);
     else actions.splice(t.allowedActions.approve ? 1 : 0, 0, ship);
   }
-  if (t.state === 'received' && t.flags.discrepancy && can('operations.transfers', 'create')) {
-    actions.push({ key: 'repeat', label: 'Оформить довоз', onClick: () => onRepeat(t) });
+  const canCreate = isMember || can('operations.transfers', 'create');
+  if (!t.sameSite && t.state === 'received' && t.flags.discrepancy && canCreate) {
+    actions.push({ key: 'repeat', label: 'Оформить довоз', onClick: () => onRepeat(shortageInitial(t)) });
+  }
+  if (t.allowedActions.correct) {
+    actions.push({ key: 'correct', label: 'Исправить количество', onClick: () => setCorrecting(true) });
   }
   if (t.allowedActions.edit) actions.push({ key: 'edit', label: 'Править', onClick: () => onEdit(t) });
   if (t.allowedActions.reject) actions.push({ key: 'reject', label: 'Отклонить', danger: true, onClick: () => setReason('reject') });
   if (t.allowedActions.cancel) actions.push({ key: 'cancel', label: 'Отменить заявку', danger: true, onClick: () => setReason('cancel') });
-  const [main, ...rest] = actions;
+  if (t.allowedActions.revoke) {
+    actions.push({ key: 'revoke', label: 'Отменить передачу', danger: true, onClick: () => setReason('revoke') });
+  }
+  if (closed && canCreate) {
+    actions.push({ key: 'copy', label: 'Создать заново', onClick: () => onRepeat(copyInitial(t)) });
+  }
+  // Подтверждённую передачу правят редко: оба действия — в меню, крупной кнопки нет.
+  const menuOnly = t.sameSite && t.state === 'received';
+  const main = menuOnly ? undefined : actions[0];
+  const rest = menuOnly ? actions : actions.slice(1);
 
-  const s = stateLabel(t.state);
+  const s = stateLabel(t.state, t.sameSite);
+  const events = visibleEvents(t.events, t.sameSite);
   const hasDup = t.duplicates.length > 0;
   const itemColumns = [
     { title: '#', dataIndex: 'lineNo', width: 40 },
@@ -194,20 +241,53 @@ export function TransferCardModal({
               {i.serialNumber ? ` сер. ${i.serialNumber}` : ''}
             </Tag>
           ) : null}
+          {i.purpose ? <Tag style={{ marginLeft: 6 }}>{DELIVERY_PURPOSE_LABELS[i.purpose]}</Tag> : null}
           {i.comment ? <Typography.Text type="secondary"> · {i.comment}</Typography.Text> : null}
         </span>
       ),
     },
+    ...(t.from.kind === 'central'
+      ? [
+          {
+            title: 'Чья позиция',
+            key: 'holder',
+            width: 220,
+            render: (_: unknown, i: TransferItem) =>
+              i.holder ? (
+                <span>
+                  {holderTitle(i.holder)}
+                  {i.fromStorage ? (
+                    <Tag color="cyan" style={{ marginLeft: 6 }}>
+                      с хранения
+                    </Tag>
+                  ) : null}
+                </span>
+              ) : (
+                '—'
+              ),
+          },
+        ]
+      : []),
+    {
+      title: 'Тип',
+      key: 'types',
+      width: 170,
+      render: (_: unknown, i: TransferItem) => <MaterialTypes types={i.types} />,
+    },
     { title: 'Ед.', dataIndex: 'unit', width: 60 },
     { title: 'Заявлено', dataIndex: 'qty', width: 90 },
-    {
-      title: 'Отгружено',
-      key: 'shipped',
-      width: 120,
-      render: (_: unknown, i: TransferItem) =>
-        i.shippedQty === null ? '—' : `${i.shippedQty}${t.shipment?.auto ? ' (по приёмке)' : ''}`,
-    },
-    { title: 'Принято', key: 'received', width: 90, render: (_: unknown, i: TransferItem) => i.receivedQty ?? '—' },
+    ...(t.sameSite
+      ? []
+      : [
+          {
+            title: 'Отгружено',
+            key: 'shipped',
+            width: 120,
+            render: (_: unknown, i: TransferItem) =>
+              i.shippedQty === null ? '—' : `${i.shippedQty}${t.shipment?.auto ? ' (по приёмке)' : ''}`,
+          },
+        ]),
+    { title: t.sameSite ? 'Передано' : 'Принято', key: 'received', width: 90, render: (_: unknown, i: TransferItem) => i.receivedQty ?? '—' },
     ...t.duplicates.map((d) => ({
       title: `Повтор: ${d.side === 'delivery' ? 'приёмка' : 'отгрузка'} №${d.displayId}`,
       key: `dup-${d.id}`,
@@ -236,10 +316,10 @@ export function TransferCardModal({
       title={
         <Space wrap>
           <span>
-            {transferNo(t.displayId)} · {t.fromSite.code} → {t.toSite.code}
+            {transferNo(t.displayId)} · <TransferRoute t={t} tags={false} />
           </span>
           <Tag color={s.color}>{s.label}</Tag>
-          {flagLabels(t.flags).map((f) => (
+          {flagLabels(t.flags, t.sameSite).map((f) => (
             <Tag key={f.key} color={f.color}>
               {f.label}
             </Tag>
@@ -266,15 +346,35 @@ export function TransferCardModal({
         ) : null}
       </Space>
 
-      <Descriptions size="small" column={2} bordered>
-        <Descriptions.Item label="Откуда">
-          {t.fromSite.code} · {t.fromSite.name}
-          {t.fromMol ? ` · МОЛ ${t.fromMol.name}` : ''}
+      <Descriptions size="small" column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }} bordered>
+        <Descriptions.Item label="От кого">
+          {t.from.site.code} · {t.from.site.name}
+          <div>
+            <b>{sideTitle(t.from)}</b>
+          </div>
         </Descriptions.Item>
-        <Descriptions.Item label="Куда">
-          {t.toSite.code} · {t.toSite.name}
-          {t.toMol ? ` · МОЛ ${t.toMol.name}` : ''}
+        <Descriptions.Item label="Кому">
+          {t.to.site.code} · {t.to.site.name}
+          <div>
+            <b>{sideTitle(t.to)}</b>
+            {t.to.kind === 'central' && t.to.mol ? ` · принимает МОЛ ${t.to.mol.name}` : ''}
+          </div>
         </Descriptions.Item>
+        {t.sameSite || t.viaCentral || t.centralCustody ? (
+          <Descriptions.Item label="Как" span="filled">
+            {t.sameSite ? <div>Переход на объекте {t.from.site.code}, по документам, без вывоза</div> : null}
+            {t.viaCentral ? (
+              <div>
+                Через Центральный склад {t.viaSite?.code ?? ''}
+                {t.viaMol ? ` · МОЛ ${t.viaMol.name}` : ''}
+              </div>
+            ) : null}
+            {t.centralCustody ? <div>{custodyText(t)}</div> : null}
+            {t.movements.some((m) => m.to.holder === null) ? (
+              <Typography.Text type="warning">МОЛ склада выберет согласующий</Typography.Text>
+            ) : null}
+          </Descriptions.Item>
+        ) : null}
         <Descriptions.Item label="Создал">
           {t.createdBy?.name ?? '—'}, {formatDateTimeRu(t.createdAt)}
         </Descriptions.Item>
@@ -287,14 +387,16 @@ export function TransferCardModal({
                 ? `Отменил ${t.cancelledBy?.name ?? '—'}${t.cancelledReason ? `: ${t.cancelledReason}` : ''}`
                 : 'ждёт согласования (согласует не автор)'}
         </Descriptions.Item>
-        <Descriptions.Item label="Операции" span={2}>
-          <Space split="·">
-            {t.shipment ? <OpLink kind="shipment" op={t.shipment} auto={t.shipment.auto} /> : <span>отгрузки нет</span>}
-            {t.delivery ? <OpLink kind="delivery" op={t.delivery} /> : <span>приёмки нет</span>}
-          </Space>
-        </Descriptions.Item>
+        {t.sameSite ? null : (
+          <Descriptions.Item label="Операции" span="filled">
+            <Space split="·">
+              {t.shipment ? <OpLink kind="shipment" op={t.shipment} auto={t.shipment.auto} /> : <span>отгрузки нет</span>}
+              {t.delivery ? <OpLink kind="delivery" op={t.delivery} /> : <span>приёмки нет</span>}
+            </Space>
+          </Descriptions.Item>
+        )}
         {t.comment ? (
-          <Descriptions.Item label="Комментарий" span={2}>
+          <Descriptions.Item label="Комментарий" span="filled">
             {t.comment}
           </Descriptions.Item>
         ) : null}
@@ -403,12 +505,12 @@ export function TransferCardModal({
       <Typography.Title level={5} style={{ marginTop: 16 }}>
         История
       </Typography.Title>
-      {t.events.length ? (
+      {events.length ? (
         <Table
           rowKey="id"
           size="small"
           pagination={false}
-          dataSource={[...t.events].reverse()}
+          dataSource={[...events].reverse()}
           columns={[
             {
               title: 'Что',
@@ -417,7 +519,7 @@ export function TransferCardModal({
                 <span>
                   {e.actor ? <b>{e.actor.name}</b> : e.source === 'system' ? <b>Система</b> : null}
                   {e.actor || e.source === 'system' ? ' — ' : ''}
-                  {eventText(e)}
+                  {eventText(e, t.sameSite)}
                   {e.mol ? <Typography.Text type="secondary"> · МОЛ по заявке: {e.mol.name}</Typography.Text> : null}
                 </span>
               ),
@@ -459,15 +561,43 @@ export function TransferCardModal({
           }}
         />
       ) : null}
+      {approving ? (
+        <ApproveModal
+          transfer={t}
+          onClose={() => setApproving(false)}
+          onDone={(next) => {
+            apply(next);
+            setApproving(false);
+          }}
+        />
+      ) : null}
+      {correcting ? (
+        <CorrectModal
+          transfer={t}
+          onClose={() => setCorrecting(false)}
+          onDone={(next) => {
+            apply(next);
+            setCorrecting(false);
+          }}
+        />
+      ) : null}
       {reason ? (
         <ReasonModal
           kind={reason}
+          transferId={t.id}
           onClose={() => setReason(null)}
           onSubmit={async (text) => {
-            const next = reason === 'reject' ? await transfersApi.reject(t.id, text) : await transfersApi.cancel(t.id, text);
+            const next =
+              reason === 'reject'
+                ? await transfersApi.reject(t.id, text)
+                : reason === 'revoke'
+                  ? await transfersApi.revoke(t.id, { version: t.version, reason: text })
+                  : await transfersApi.cancel(t.id, text);
             apply(next);
             setReason(null);
-            message.success(reason === 'reject' ? 'Заявка отклонена' : 'Заявка отменена');
+            message.success(
+              reason === 'reject' ? 'Заявка отклонена' : reason === 'revoke' ? 'Передача отменена' : 'Заявка отменена',
+            );
           }}
         />
       ) : null}

@@ -40,7 +40,8 @@ import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
 import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
 import { operationCardUrl } from '../../shared/listMemory';
 import { DELIVERY_PURPOSE_OPTIONS } from '../../shared/utils/deliveryPurpose';
-import { TransferFormModal, type TransferFormInitial } from '../transfers/TransferFormModal';
+import { TransferFormModal } from '../transfers/TransferFormModal';
+import type { TransferFormInitial } from '../transfers/transferForm';
 import { draftFromPosition } from '../transfers/StockPickerModal';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
 import { HolderUploadModal } from './HolderUploadModal';
@@ -54,6 +55,7 @@ import {
   MaterialTypeSelect,
   PeriodControl,
   PositionMarks,
+  StoredNote,
   TYPE_COLUMN_HINT,
   TYPE_COLUMN_WIDTH,
   entryQty,
@@ -145,12 +147,12 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
     enabled: me && isMember,
     staleTime: 60_000,
   });
+  // Контрагент без пары в справочнике подрядчиков стороной перемещения быть не может.
   const canMove =
     isCurrent &&
     !!info?.started &&
-    (me && isMember
-      ? (info?.holder.kind === 'mol' || info?.holder.kind === 'contractor') && !!memberOptions.data
-      : perms.can('operations.transfers', 'create') && info?.holder.kind === 'mol');
+    (info.holder.kind === 'mol' || info.holder.kind === 'contractor') &&
+    (me && isMember ? !!memberOptions.data : perms.can('operations.transfers', 'create'));
 
   const rows: Row[] = useMemo(() => {
     const items = data.data?.items ?? [];
@@ -184,9 +186,8 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
     if (moveBlocked || !info) return;
     setForm({
       fromSiteId: selectedPositions[0]!.site.id,
-      // У подрядчика МОЛ-отправителя нет: заявка подрядчика (форма в режиме «Пользователя»).
-      fromMolId: info.holder.kind === 'mol' ? info.holder.id : null,
-      items: selectedPositions.map(draftFromPosition),
+      from: info.holder.holder,
+      items: selectedPositions.map((p) => draftFromPosition(p)),
     });
   };
 
@@ -260,6 +261,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
               ⚠
             </Tooltip>
           ) : null}
+          <StoredNote p={p} />
         </Typography.Text>
       )),
     },
@@ -274,12 +276,12 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
           },
           {
             title: (
-              <HeaderHint title="Доступно" hint="Можно переместить сейчас: числится − в пути − в заявках." />
+              <HeaderHint title="Доступно" hint="Можно переместить сейчас: числится − в пути − в заявках − на хранении на Центральном складе." />
             ),
             key: 'available',
             width: 120,
             align: 'right' as const,
-            render: itemCell((p) => num(p.available)),
+            render: itemCell((p) => num(p.free.available)),
           },
         ]
       : []),
@@ -454,7 +456,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
                   hideSelectAll: true,
                   onChange: (keys) => setSelected((keys as string[]).filter((k) => !k.startsWith('g:'))),
                   getCheckboxProps: (r) => ({
-                    disabled: r.kind === 'group' || Number(r.p.available ?? r.p.qty) <= 0,
+                    disabled: r.kind === 'group' || Number(r.p.free.available ?? r.p.free.qty) <= 0,
                     style: r.kind === 'group' ? { display: 'none' } : undefined,
                   }),
                 }
@@ -511,7 +513,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
               width: 110,
               align: 'right',
               render: (_, e) => (
-                <Typography.Text type={e.kind === 'shipped' ? 'warning' : Number(e.qty) < 0 ? 'danger' : undefined}>
+                <Typography.Text type={e.kind === 'shipped' ? 'warning' : e.kind !== 'storage' && Number(e.qty) < 0 ? 'danger' : undefined}>
                   {entryQty(e)} {e.unit}
                 </Typography.Text>
               ),
@@ -533,7 +535,10 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
             setCardId(null);
             setEditing(card);
           }}
-          onRepeat={() => undefined}
+          onRepeat={(next) => {
+            setCardId(null);
+            setForm(next);
+          }}
         />
       ) : null}
       {editing ? (
@@ -552,7 +557,8 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
         <TransferFormModal
           editing={null}
           initial={form}
-          lockFrom
+          // Отмеченные позиции — этого держателя; копия закрытой заявки объект не фиксирует.
+          lockFrom={!form.to}
           member={me && isMember ? memberOptions.data : undefined}
           onClose={() => setForm(null)}
           onSaved={(card: Transfer) => {
