@@ -731,6 +731,7 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['POST /api/v1/transfers/:id/attachments', st('operations.transfers', 'edit')],
   ['DELETE /api/v1/transfers/:id/attachments/:attachmentId', st('operations.transfers', 'edit')],
   ['GET /api/v1/transfers/:id/attachments/:attachmentId/file', st('operations.transfers', 'view')],
+  ['GET /api/v1/transfers/:id/print/waybill.pdf', st('operations.transfers', 'view')],
   ['GET /api/v1/transfers/items-template.xlsx', st('operations.transfers', 'create')],
   ['POST /api/v1/transfers/items-import', st('operations.transfers', 'create')],
   [

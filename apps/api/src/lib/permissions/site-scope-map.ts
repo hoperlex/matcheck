@@ -41,6 +41,7 @@ const ENFORCED = [
   'GET /api/v1/transfers/:id',
   'GET /api/v1/transfers/:id/link-candidates',
   'GET /api/v1/transfers/:id/attachments/:attachmentId/file',
+  'GET /api/v1/transfers/:id/print/waybill.pdf',
   // Счётчики Операций
   'GET /api/v1/reports/operations-counters',
   // Склады: записи книги фильтруются по объекту до агрегации (domain/warehouse/ledger.ts).

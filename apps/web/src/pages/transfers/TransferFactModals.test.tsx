@@ -246,7 +246,8 @@ describe('«Подтвердить передачу» на одном объек
     fireEvent.click(screen.getByRole('button', { name: 'Подтвердить' }));
     expect(await screen.findByText(/Заявку изменили, пока окно было открыто/)).toBeTruthy();
     state.reject = null;
-    fireEvent.click(screen.getByRole('button', { name: 'Подтвердить' }));
+    // Сообщение появляется раньше, чем кнопка выходит из «загрузки».
+    fireEvent.click(await screen.findByRole('button', { name: 'Подтвердить' }));
     await waitFor(() => expect(state.posts).toHaveLength(2));
     const ids = state.posts.map((p) => (p.body as { deliveryId: string }).deliveryId);
     expect(ids[0]).toBe(ids[1]);

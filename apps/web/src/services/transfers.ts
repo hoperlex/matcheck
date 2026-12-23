@@ -81,20 +81,46 @@ export const transfersApi = {
   importItems: (file: File) => apiUploadFile<TransferItemsImportResponse>('/transfers/items-import', file),
 };
 
-/** Скачать вложение (с авторизацией) и открыть: PDF и фото — во вкладке, Excel — файлом. */
+/**
+ * Файл с авторизацией — в новой вкладке. Вкладка открывается сразу по нажатию: открытую
+ * после загрузки браузер блокирует. noopener в window.open не подходит — с ним он всегда
+ * возвращает null, и вкладку не отличить от заблокированной; связь рвём сами. Вкладка не
+ * открылась — файл скачивается.
+ */
+async function openInTab(path: string, fileName: string): Promise<void> {
+  const tab = window.open('about:blank', '_blank');
+  if (tab) tab.opener = null;
+  try {
+    const { blob, filename } = await apiDownload(path);
+    if (!tab) {
+      saveBlobAsFile(blob, filename || fileName);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    tab.location.href = url;
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  } catch (err) {
+    tab?.close();
+    throw err;
+  }
+}
+
+/** Вложение: PDF и фото — во вкладке, Excel — файлом. */
 export async function openTransferAttachment(
   transferId: string,
   attachment: { id: string; fileName: string; mime: string },
 ): Promise<void> {
-  const { blob } = await apiDownload(`/transfers/${transferId}/attachments/${attachment.id}/file`);
+  const path = `/transfers/${transferId}/attachments/${attachment.id}/file`;
   if (attachment.mime === 'application/pdf' || attachment.mime.startsWith('image/')) {
-    const url = URL.createObjectURL(blob);
-    const w = window.open(url, '_blank', 'noopener');
-    if (!w) saveBlobAsFile(blob, attachment.fileName);
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    return;
+    return openInTab(path, attachment.fileName);
   }
+  const { blob } = await apiDownload(path);
   saveBlobAsFile(blob, attachment.fileName);
+}
+
+/** Накладная MatCheck: PDF строит сервер, каждый раз заново — количество могли исправить. */
+export function openTransferWaybill(t: { id: string; displayId: number }): Promise<void> {
+  return openInTab(`/transfers/${t.id}/print/waybill.pdf`, `Накладная П-${t.displayId}.pdf`);
 }
 
 export async function downloadItemsTemplate(): Promise<void> {

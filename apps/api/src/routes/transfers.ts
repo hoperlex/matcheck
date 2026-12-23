@@ -33,6 +33,8 @@ import {
   TransferSchema,
   TransferUpdateSchema,
 } from '@matcheck/contracts';
+import { createBoundedLimiter, LimiterBusyError } from '../lib/bounded-limiter.js';
+import { PdfRenderError } from '../lib/pdf.js';
 import { assertPermission } from '../lib/permissions/assert.js';
 import type { AuthUser } from '../plugins/auth.js';
 import { publishEvent } from './events.js';
@@ -67,6 +69,7 @@ import { itemsTemplate, parseItemsXlsx } from '../domain/transfers/items-import.
 import { assertMemberTransferBody } from '../domain/transfers/member.js';
 import { correctTransfer, revokeTransfer } from '../domain/transfers/corrections.js';
 import { previewTransfer, previewTransferCard } from '../domain/transfers/preview.js';
+import { isPrintable, renderWaybillPdf, waybillFileName } from '../domain/transfers/print/waybill.js';
 
 type MultipartFile = { filename: string; toBuffer: () => Promise<Buffer> };
 type MultipartRequest = {
@@ -547,6 +550,56 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
         .header('content-disposition', disposition(inline ? 'inline' : 'attachment', file.fileName))
         .header('cache-control', 'private, max-age=300')
         .send(file.body);
+    },
+  );
+
+  // Рендер PDF держит память и процессор API: сверх очереди — сразу 503, а не копить запросы.
+  const pdfSlot = createBoundedLimiter({ concurrency: 2, maxQueue: 8 });
+
+  // Накладная MatCheck: печатается то же, что в карточке. Видна тем, кому заявка видна
+  // целиком: держатель отдельной строки склада чужие строки не напечатает.
+  r.get(
+    '/api/v1/transfers/:id/print/waybill.pdf',
+    {
+      preHandler: [
+        app.authenticate,
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor', 'member'),
+      ],
+      schema: { params: IdParams },
+    },
+    async (req, reply) => {
+      await assertPermission(req, 'operations.transfers', 'view');
+      const actor = actorOf(req);
+      const card = (await transferVisible(app.db, req.params.id, actor))
+        ? await loadTransferCard(app.db, req.params.id, actor)
+        : null;
+      if (!card) return reply.code(404).send({ error: 'not_found', message: 'Перемещение не найдено' });
+      if (!isPrintable(card)) {
+        return reply
+          .code(409)
+          .send({ error: 'transfer_closed', message: 'Заявка отклонена или отменена — печатать нечего' });
+      }
+      try {
+        const pdf = await pdfSlot(() => renderWaybillPdf(card));
+        return reply
+          .header('content-type', 'application/pdf')
+          .header('content-disposition', disposition('inline', waybillFileName(card)))
+          // Количество могут исправить — прежний файл показывать нельзя.
+          .header('cache-control', 'private, no-store')
+          .header('x-content-type-options', 'nosniff')
+          .send(pdf);
+      } catch (err) {
+        if (err instanceof LimiterBusyError) {
+          req.log.warn({ transferId: card.id, ...pdfSlot.stats() }, 'transfer waybill: queue full');
+          return reply
+            .code(503)
+            .header('retry-after', '5')
+            .send({ error: 'busy', message: 'Сервер занят построением других PDF — повторите через несколько секунд' });
+        }
+        if (!(err instanceof PdfRenderError)) throw err;
+        req.log.error({ err, transferId: card.id }, 'transfer waybill: render failed');
+        return reply.code(502).send({ error: 'render_failed', message: 'Не удалось построить накладную — попробуйте ещё раз' });
+      }
     },
   );
 

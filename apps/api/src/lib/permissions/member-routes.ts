@@ -31,6 +31,7 @@ export const MEMBER_ROUTES: ReadonlySet<string> = new Set<string>([
   'POST /api/v1/transfers/:id/attachments',
   'DELETE /api/v1/transfers/:id/attachments/:attachmentId',
   'GET /api/v1/transfers/:id/attachments/:attachmentId/file',
+  'GET /api/v1/transfers/:id/print/waybill.pdf',
   'GET /api/v1/transfers/items-template.xlsx',
   'POST /api/v1/transfers/items-import',
 ]);

@@ -20,19 +20,20 @@ import {
   Upload,
   message,
 } from 'antd';
-import { DeleteOutlined, MoreOutlined, PaperClipOutlined } from '@ant-design/icons';
+import { DeleteOutlined, MoreOutlined, PaperClipOutlined, PrinterOutlined } from '@ant-design/icons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   TRANSFER_ATTACHMENT_EXTENSIONS,
   TRANSFER_ATTACHMENT_MAX_BYTES,
   type Transfer,
   type TransferItem,
+  type UserDto,
 } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { operationCardUrl } from '../../shared/listMemory';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
-import { openTransferAttachment, transfersApi, transfersKeys } from '../../services/transfers';
+import { openTransferAttachment, openTransferWaybill, transfersApi, transfersKeys } from '../../services/transfers';
 import { warehousesKeys } from '../../services/warehouses';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
@@ -80,6 +81,16 @@ function OpLink({ kind, op, auto }: { kind: 'shipment' | 'delivery'; op: { id: s
   );
 }
 
+/**
+ * Заявка видна целиком. «Пользователь» — держатель отдельной строки склада видит только
+ * её, и накладную сервер ему не отдаёт.
+ */
+function seesWhole(t: Transfer, user: UserDto | null): boolean {
+  if (user?.role !== 'member') return true;
+  const own = [user.responsiblePersonId, user.contractorCustomerId].filter(Boolean);
+  return [t.from.mol, t.from.contractor, t.to.mol, t.to.contractor, t.viaMol].some((s) => s && own.includes(s.id));
+}
+
 export function TransferCardModal({
   transferId,
   onClose,
@@ -106,6 +117,7 @@ export function TransferCardModal({
   const [approving, setApproving] = useState(false);
   const [correcting, setCorrecting] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [printing, setPrinting] = useState(false);
 
   const card = useQuery({
     queryKey: transfersKeys.card(transferId),
@@ -224,6 +236,13 @@ export function TransferCardModal({
   const main = menuOnly ? undefined : actions[0];
   const rest = menuOnly ? actions : actions.slice(1);
 
+  const print = () => {
+    setPrinting(true);
+    openTransferWaybill(t)
+      .catch((err: unknown) => message.error(transferErrorText(err)))
+      .finally(() => setPrinting(false));
+  };
+
   const s = stateLabel(t.state, t.sameSite);
   const events = visibleEvents(t.events, t.sameSite);
   const hasDup = t.duplicates.length > 0;
@@ -331,6 +350,11 @@ export function TransferCardModal({
         {main ? (
           <Button type="primary" danger={main.danger} loading={busy} onClick={main.onClick}>
             {main.label}
+          </Button>
+        ) : null}
+        {!closed && seesWhole(t, user) ? (
+          <Button icon={<PrinterOutlined />} loading={printing} onClick={print}>
+            Печать
           </Button>
         ) : null}
         {rest.length ? (

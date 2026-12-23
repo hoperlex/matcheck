@@ -13,12 +13,10 @@
  * Неполный разбор не прячется: updCompletenessWarnings перечисляет, что не
  * сходится, и список выводится красной рамкой вверху первой страницы.
  *
- * pdfmake подключается лениво, при первом рендере: если с пакетом или его
- * шрифтами что-то не так, падает один этот маршрут, а не старт всего API.
+ * Сам рендер, его пределы и настройка pdfmake — в lib/pdf.ts.
  */
-import { createRequire } from 'node:module';
-import { dirname, join, sep } from 'node:path';
-import type { PdfContent, PdfDocumentDefinition, PdfMake } from 'pdfmake';
+import type { PdfContent, PdfDocumentDefinition } from 'pdfmake';
+import { PDF_MAX_BYTES, PdfRenderError, renderPdf } from '../../lib/pdf.js';
 import type { UpdDocRef, UpdItem, UpdParsed, UpdParty, UpdShipParty } from './upd.parser.js';
 
 /** Больше не читаем из S3: реальный максимум реестра — 401 КБ (замер 12.10.2026). */
@@ -26,12 +24,7 @@ export const UPD_PDF_MAX_XML_BYTES = 2 * 1024 * 1024;
 /** Реальный максимум — 458 позиций; 1000 строк рендерятся за полсекунды. */
 export const UPD_PDF_MAX_ITEMS = 1000;
 /** Потолок готового файла: 1000 строк дают около 300 КБ. */
-export const UPD_PDF_MAX_BYTES = 10 * 1024 * 1024;
-/**
- * Потолок времени одного рендера. Промис getBuffer у pdfmake не слушает
- * ошибку потока и при сбое посреди записи ждал бы вечно, держа слот.
- */
-const RENDER_TIMEOUT_MS = 20_000;
+export const UPD_PDF_MAX_BYTES = PDF_MAX_BYTES;
 
 /** PDF не построился или не прошёл проверку готового файла. */
 export class UpdPdfRenderError extends Error {
@@ -380,49 +373,6 @@ export function buildUpdPdfDefinition(
   };
 }
 
-let engine: Promise<PdfMake> | null = null;
-
-/**
- * pdfmake 0.3 — синглтон с глобальными шрифтами и политиками доступа.
- * Настраиваем один раз: сеть запрещена совсем (в документе только текст),
- * с диска можно читать лишь каталог шрифтов Roboto из самого пакета —
- * в нём есть кириллица, а путь не зависит от шрифтов, установленных в образе.
- */
-function loadEngine(): Promise<PdfMake> {
-  engine ??= (async () => {
-    const pdfmake = (await import('pdfmake')).default;
-    const fontDir = join(
-      dirname(createRequire(import.meta.url).resolve('pdfmake/package.json')),
-      'fonts',
-      'Roboto',
-    );
-    pdfmake.setUrlAccessPolicy(() => false);
-    pdfmake.setLocalAccessPolicy((path) => path.startsWith(fontDir + sep));
-    pdfmake.setFonts({
-      Roboto: {
-        normal: join(fontDir, 'Roboto-Regular.ttf'),
-        bold: join(fontDir, 'Roboto-Medium.ttf'),
-        italics: join(fontDir, 'Roboto-Italic.ttf'),
-        bolditalics: join(fontDir, 'Roboto-MediumItalic.ttf'),
-      },
-    });
-    return pdfmake;
-  })().catch((err: unknown) => {
-    // Не запоминаем сбой: следующая попытка загрузит модуль заново.
-    engine = null;
-    throw err;
-  });
-  return engine;
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new UpdPdfRenderError(`рендер дольше ${ms} мс`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
 /**
  * PDF-представление УПД. Лимиты на размер XML и число позиций проверяет
  * вызывающий — до чтения S3 и до рендера; здесь проверяется готовый файл.
@@ -436,20 +386,10 @@ export async function renderUpdPdf(
   const warnings = updCompletenessWarnings(parsed);
   let pdf: Buffer;
   try {
-    const pdfmake = await loadEngine();
-    pdf = await withTimeout(
-      pdfmake.createPdf(buildUpdPdfDefinition(parsed, warnings)).getBuffer(),
-      RENDER_TIMEOUT_MS,
-    );
+    pdf = await renderPdf(buildUpdPdfDefinition(parsed, warnings));
   } catch (err) {
-    if (err instanceof UpdPdfRenderError) throw err;
+    if (err instanceof PdfRenderError) throw new UpdPdfRenderError(err.message, { cause: err.cause });
     throw new UpdPdfRenderError('pdfmake не построил документ', { cause: err });
-  }
-  if (pdf.length > UPD_PDF_MAX_BYTES) {
-    throw new UpdPdfRenderError(`PDF ${pdf.length} байт больше потолка ${UPD_PDF_MAX_BYTES}`);
-  }
-  if (pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
-    throw new UpdPdfRenderError('в результате нет сигнатуры %PDF-');
   }
   return { pdf, warnings };
 }
