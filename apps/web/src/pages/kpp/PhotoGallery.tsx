@@ -1035,6 +1035,30 @@ function PhotoThumb({
             <CheckOutlined />
           </span>
         )}
+        {/* Кадр есть только в этом браузере, ошибки ещё не было: ждёт первого
+            «Сохранить» или очереди отправки. Без подписи он неотличим от
+            загруженного, и никто не знает, что другим фото не видно. */}
+        {photo.uploadedAt === null && (
+          <div
+            style={{
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              bottom: 0,
+              padding: '2px 4px',
+              background: 'rgba(250, 173, 20, 0.92)',
+              color: '#000',
+              fontSize: 11,
+              lineHeight: '14px',
+              textAlign: 'center',
+              borderRadius: '0 0 6px 6px',
+              pointerEvents: 'none',
+              zIndex: 1,
+            }}
+          >
+            Ещё не отправлено
+          </div>
+        )}
         {canDelete && (
           <Popconfirm
             title="Удалить фото?"

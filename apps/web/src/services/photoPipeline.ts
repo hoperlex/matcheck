@@ -109,24 +109,35 @@ export type PhotoUploadOutcome =
 const DEFERRED: PhotoUploadOutcome = { ok: false, deferred: true };
 
 /**
- * Ждёт ли операция создания на сервере. Запись в IndexedDB — главный источник:
- * `server === null` значит «сохранена локально, на сервер ещё не ушла». Записи
- * может не быть вовсе — до первого «Сохранить» новая форма живёт только в
- * состоянии React; тогда решает `operationIsNew` от вызывающего. У существующей
- * операции без записи (снимок не записался) — отправляем сразу, как раньше.
+ * Есть ли операция на сервере — по её записи в IndexedDB. Снимок `server`
+ * кладут /sync и открытие карточки, но /sync доступен не всем ролям. Поэтому
+ * второй признак: `local === null` — черновик снимает только подтверждённая
+ * сервером отправка (mutationQueue: processMutation). Не отправленная новая
+ * операция всегда имеет `local` и `server === null`.
+ */
+function operationOnServer(rec: { server: unknown; local: unknown }): boolean {
+  return rec.server !== null || rec.local === null;
+}
+
+/**
+ * Ждёт ли операция создания на сервере. Запись в IndexedDB — главный источник
+ * (operationOnServer). Записи может не быть вовсе — до первого «Сохранить»
+ * новая форма живёт только в состоянии React; тогда решает `operationIsNew` от
+ * вызывающего. У существующей операции без записи (снимок не записался) —
+ * отправляем сразу, как раньше.
  */
 async function operationAwaitsCreation(
   operationKind: OperationKind,
   operationId: string,
   operationIsNew: boolean,
 ): Promise<boolean> {
-  const rec: { server: unknown } | undefined = await withDb(
-    async (dbi): Promise<{ server: unknown } | undefined> =>
+  const rec = await withDb(
+    async (dbi): Promise<{ server: unknown; local: unknown } | undefined> =>
       operationKind === 'shipment'
         ? dbi.get('shipments', operationId)
         : dbi.get('deliveries', operationId),
   );
-  if (rec) return rec.server === null;
+  if (rec) return !operationOnServer(rec);
   return operationIsNew;
 }
 
@@ -483,10 +494,10 @@ export async function retryPendingUploads(): Promise<void> {
       // Ждём следующего прохода runSync после успешного push *_upsert.
       if (p.operationKind === 'shipment') {
         const sh = await withDb((dbi) => dbi.get('shipments', p.deliveryId), owner);
-        if (!sh || sh.server === null) continue;
+        if (!sh || !operationOnServer(sh)) continue;
       } else {
         const dlv = await withDb((dbi) => dbi.get('deliveries', p.deliveryId), owner);
-        if (!dlv || dlv.server === null) continue;
+        if (!dlv || !operationOnServer(dlv)) continue;
       }
       if (recoverable && !(await markRecoveryTried(p.id, owner))) continue;
       try {

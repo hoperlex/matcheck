@@ -10,7 +10,7 @@ import { QueryProvider } from './app/providers/QueryProvider';
 import { AuthProvider } from './app/providers/AuthProvider';
 import { useQueryClient } from '@tanstack/react-query';
 import { setupInvalidation, sseAvailableForRole } from './services/invalidation';
-import { startSyncLoop, syncAvailableForRole } from './services/sync';
+import { startSyncLoop, syncLoopNeededForRole } from './services/sync';
 import { narrowStickySiteFilter, reconcileLocalAccess } from './services/localAccessKey';
 import { useAuthStore } from './stores/auth';
 import { UpdateBanner } from './shared/ui/UpdateBanner';
@@ -47,9 +47,9 @@ function SideEffects() {
     // Только id (UUID, не ПДн) — чтобы видеть, чья сессия словила ошибку.
     Sentry.setUser(user ? { id: user.id } : null);
     if (!user) return;
-    // Офлайн-синхронизация есть не у всех ролей: contractor и monitor получают
-    // на /api/v1/sync 403. Раньше цикл стартовал для любого залогиненного и раз
-    // в минуту стучался в закрытую дверь.
+    // Фоновый проход нужен всем, у кого есть локальная база: он досылает правки
+    // и фото. Дельту /api/v1/sync внутри него запрашивают только роли, которым
+    // сервер её отдаёт (contractor и monitor получили бы 403) — см. runSync.
     //
     // Сначала — сверка ключа локальной базы пользователя
     // (services/localAccessKey.ts): при смене его области доступа кеш
@@ -62,7 +62,7 @@ function SideEffects() {
       .catch(() => 'none')
       .finally(() => {
         if (cancelled) return;
-        if (syncAvailableForRole(user.role)) teardownSync = startSyncLoop();
+        if (syncLoopNeededForRole(user.role)) teardownSync = startSyncLoop();
       });
     return () => {
       cancelled = true;

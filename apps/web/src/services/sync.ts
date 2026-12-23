@@ -6,7 +6,7 @@ import { pushPendingMutations, withQueueLock } from './mutationQueue';
 import { getDbOwner, getSetting, setSetting, withDb } from '../lib/db';
 import { useAuthStore } from '../stores/auth';
 import { retryPendingUploads } from './photoPipeline';
-import { localCacheEnabled } from '../lib/localCache';
+import { localCacheEnabled, noLocalCacheRole } from '../lib/localCache';
 import { isSessionHold } from './sessionHold';
 import { onSessionResumed } from './session';
 
@@ -17,15 +17,26 @@ const CURSOR_KEY = 'sync_cursor';
  * (`app.authorize('admin', 'manager', 'inspector_kpp')` в
  * apps/api/src/routes/sync.ts) — contractor и monitor получают там 403.
  *
- * Гонять цикл для запрещённой роли бессмысленно вдвойне: каждый тик тратит
- * аутентификацию и оставляет запись в unauthorized_access_log, а данных всё
- * равно не приносит.
+ * Запрашивать дельту для запрещённой роли бессмысленно вдвойне: каждый запрос
+ * тратит аутентификацию и оставляет запись в unauthorized_access_log, а данных
+ * всё равно не приносит. На ОТПРАВКУ правок и фото этот список не влияет —
+ * см. syncLoopNeededForRole.
  */
 const SYNC_ROLES: readonly UserDto['role'][] = ['admin', 'manager', 'inspector_kpp'];
 
-/** Есть ли у роли доступ к офлайн-синхронизации. */
+/** Отдаёт ли сервер роли дельту GET /api/v1/sync. */
 export function syncAvailableForRole(role: UserDto['role'] | undefined): boolean {
   return role !== undefined && SYNC_ROLES.includes(role);
+}
+
+/**
+ * Нужен ли роли фоновый проход: он есть у всех, у кого есть локальная база, —
+ * правки и фото в ней ждут отправки независимо от доступа к /sync. Монитору
+ * дельта закрыта, но приёмки и фото он создаёт: пока цикл зависел от /sync,
+ * фото, добавленные до первого «Сохранить», навсегда оставались в браузере.
+ */
+export function syncLoopNeededForRole(role: UserDto['role'] | undefined): boolean {
+  return role !== undefined && !noLocalCacheRole(role);
 }
 
 export async function pullSync(): Promise<void> {
@@ -82,8 +93,17 @@ export function runSync(): Promise<void> {
     if (!auth.accessToken || auth.idle) return;
     try {
       await pushPendingMutations();
-      await pullSync();
-      // После push+pull часть фото может быть готова к загрузке
+      // Получение дельты не должно решать судьбу отправки: роли без /sync её
+      // пропускают, а сбой (5xx, сеть) не отменяет отправку фото ниже.
+      if (syncAvailableForRole(auth.user?.role)) {
+        try {
+          await pullSync();
+        } catch (err) {
+          if (isSessionHold(err)) throw err;
+          console.warn('sync pull failed', err);
+        }
+      }
+      // После push часть фото может быть готова к загрузке
       // (delivery теперь существует на сервере — /photos/presign не даст 404).
       await retryPendingUploads();
     } catch (err) {
