@@ -252,6 +252,58 @@ export const WarehousePositionSchema = z.object({
 });
 export type WarehousePosition = z.infer<typeof WarehousePositionSchema>;
 
+/** Столбцы «Всех позиций» и «Материалов», по которым сортирует сервер. */
+export const WAREHOUSE_POSITION_SORTS = [
+  'name',
+  'type',
+  'unit',
+  'purpose',
+  'holder',
+  'site',
+  'opening',
+  'received',
+  'transferIn',
+  'transferOut',
+  'correction',
+  'qty',
+  'reserved',
+  'available',
+] as const;
+export const WarehousePositionSortSchema = z.enum(WAREHOUSE_POSITION_SORTS);
+export type WarehousePositionSort = z.infer<typeof WarehousePositionSortSchema>;
+
+/**
+ * Условия по количеству. positive и negative — знак остатка (вместе — «или»), остальные —
+ * «есть»: в заявках, доступно к перемещению (обе — только на сегодня), обороты периода.
+ */
+export const WAREHOUSE_ONLY = [
+  'positive',
+  'negative',
+  'reserved',
+  'available',
+  'received',
+  'transferIn',
+  'transferOut',
+  'correction',
+] as const;
+export const WarehouseOnlySchema = z.enum(WAREHOUSE_ONLY);
+export type WarehouseOnly = z.infer<typeof WarehouseOnlySchema>;
+
+const SortOrderSchema = z.enum(['asc', 'desc']);
+
+/** Список через запятую — для значений, в которых запятой не бывает. */
+const csvOf = <T extends z.ZodTypeAny>(item: T) =>
+  z
+    .string()
+    .transform((v) => [...new Set(v.split(',').map((x) => x.trim()).filter(Boolean))])
+    .pipe(z.array(item).max(200));
+
+/** Параметр повтором (?unit=шт&unit=м²): в единице запятая возможна. */
+const repeatedText = z
+  .union([z.string(), z.array(z.string())])
+  .transform((v) => [...new Set((Array.isArray(v) ? v : [v]).map((x) => x.trim()).filter(Boolean))])
+  .pipe(z.array(z.string().max(100)).max(100));
+
 const PositionsQueryShape = {
   /** Остаток на конец дня. Не задан — сегодня. Взаимоисключается с from/to. */
   date: Day.optional(),
@@ -266,6 +318,13 @@ const PositionsQueryShape = {
   type: WarehouseTypeFilterSchema.optional(),
   /** Показывать позиции с нулём на конец (в режиме периода — с оборотами). */
   includeZero: z.coerce.boolean().optional(),
+  /** Единицы позиции (повтором). */
+  unit: repeatedText.optional(),
+  /** Условия по количеству (через запятую). */
+  only: csvOf(WarehouseOnlySchema).optional(),
+  /** Столбец сортировки. Не задан — прежний порядок: код объекта, наименование. */
+  sort: WarehousePositionSortSchema.optional(),
+  order: SortOrderSchema.default('asc'),
   limit: z.coerce.number().int().positive().max(500).default(200),
   offset: z.coerce.number().int().nonnegative().default(0),
 };
@@ -273,6 +332,8 @@ const PositionsQueryShape = {
 export const WarehouseItemsQuerySchema = z.object({
   ...PositionsQueryShape,
   holderKind: z.enum(['mol', 'contractor']).optional(),
+  /** За кем числится: держатели через запятую. */
+  holder: csvOf(WarehouseHolderRefSchema).optional(),
 });
 export type WarehouseItemsQuery = z.infer<typeof WarehouseItemsQuerySchema>;
 
@@ -300,6 +361,10 @@ export const WarehousePositionsResponseSchema = z.object({
    * (объект, поиск, признак). Позиция с двумя типами считается в обоих.
    */
   typeCounts: z.array(z.object({ type: WarehouseTypeFilterSchema, positions: z.number().int() })),
+  /** Единицы списка и сколько позиций у каждой — при остальных фильтрах запроса. */
+  unitCounts: z.array(z.object({ unit: z.string(), positions: z.number().int() })),
+  /** Сколько позиций списка на каждом объекте при всех фильтрах; сумма равна total. */
+  siteTotals: z.array(z.object({ siteId: z.string().uuid(), positions: z.number().int() })),
   /**
    * Подтверждённые приёмки перемещений, где строки не сопоставлены с заявкой: эти
    * строки ни с одной стороны не переносятся, пока их не сопоставят.
@@ -358,11 +423,20 @@ export const WarehouseEntrySchema = z.object({
 });
 export type WarehouseEntry = z.infer<typeof WarehouseEntrySchema>;
 
+export const WAREHOUSE_HISTORY_SORTS = ['at', 'site', 'name', 'kind', 'qty'] as const;
+export const WarehouseHistorySortSchema = z.enum(WAREHOUSE_HISTORY_SORTS);
+export type WarehouseHistorySort = z.infer<typeof WarehouseHistorySortSchema>;
+
 export const WarehouseHistoryQuerySchema = z.object({
   from: Day.optional(),
   to: Day.optional(),
   siteId: z.string().optional(),
   q: z.string().trim().max(200).optional(),
+  /** Операции (через запятую). */
+  kind: csvOf(WarehouseEntryKindSchema).optional(),
+  /** Столбец сортировки. Не задан — сначала последние. */
+  sort: WarehouseHistorySortSchema.optional(),
+  order: SortOrderSchema.default('asc'),
   limit: z.coerce.number().int().positive().max(500).default(200),
   offset: z.coerce.number().int().nonnegative().default(0),
 });

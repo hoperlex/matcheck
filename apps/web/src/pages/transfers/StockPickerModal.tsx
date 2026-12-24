@@ -250,9 +250,9 @@ export function StockPickerModal({
                 render: (_, r) => <MaterialTypes types={r.p.types} />,
               },
               { title: 'Ед.', key: 'unit', width: 70, render: (_, r) => r.p.unit },
-              { title: 'Числится', key: 'qty', width: 95, align: 'right', render: (_, r) => qtyRu(r.p[r.part].qty) },
+              { title: 'Остаток', key: 'qty', width: 95, align: 'right', render: (_, r) => qtyRu(r.p[r.part].qty) },
               {
-                title: <Tooltip title="Числится − в пути − уже в заявках">Доступно</Tooltip>,
+                title: <Tooltip title="Остаток − в пути − уже в заявках">Доступно</Tooltip>,
                 key: 'available',
                 width: 95,
                 align: 'right',

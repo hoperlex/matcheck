@@ -8,14 +8,17 @@
  *   - форма: «больше доступного» — на одном объекте — ошибка у строки, между объектами — предупреждение;
  *   - «Объекты»: кто на складе объекта, открытие формы с отправителем;
  *   - меню: «Склады» у админа, менеджера и мониторинга, у инспектора — нет;
- *   - колонка «Учётка» (Э5c): роль, число учёток, не включённые.
+ *   - столбец «Учётная запись» (Э5c): роль, число записей, не включённые;
+ *   - вкладки раздела на странице человека и возврат в тот же список; сортировка и воронки
+ *     уходят на сервер; ошибка загрузки — не «ничего не числится»; отметки переживают поиск.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UserDto, WarehouseHolderResponse, WarehousePosition, WarehouseSiteHolder, WarehouseSiteResponse, WarehouseSitesResponse } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
+import { useListMemoryRecorder } from '../../shared/hooks/useListMemoryRecorder';
 
 const MOL = '11111111-1111-4111-8111-111111111111';
 const SA = '22222222-2222-4222-8222-222222222222';
@@ -84,6 +87,14 @@ const holderResponse = (): WarehouseHolderResponse => ({
     { type: 'low_value', positions: 1 },
     { type: 'none', positions: 1 },
   ],
+  unitCounts: [
+    { unit: 'пог. м', positions: 1 },
+    { unit: 'шт', positions: 2 },
+  ],
+  siteTotals: [
+    { siteId: SA, positions: 2 },
+    { siteId: SB, positions: 1 },
+  ],
   unmatched: [],
   anchor: { uploadId: '55555555-5555-4555-8555-555555555555', asOfDate: '2026-01-10' },
 });
@@ -109,7 +120,7 @@ const sitesResponse = (): WarehouseSitesResponse => ({
     {
       ...siteA,
       mols: { holders: 1, positions: 2670, assets: 333 },
-      contractors: { holders: 1, positions: 3, assets: 0 },
+      contractors: { holders: 1, withStock: 1, positions: 3, assets: 0 },
       total: { positions: 2673, assets: 333 },
       inTransitOut: 1,
       inTransitIn: 0,
@@ -130,20 +141,22 @@ const siteResponse = (): WarehouseSiteResponse => ({
   otherMols: [],
 });
 
-const state = vi.hoisted(() => ({ started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[], gets: [] as string[], preview: {} as object }));
+const state = vi.hoisted(() => ({ fail: '', positions: [] as unknown[], started: true, posts: [] as { path: string; body: unknown }[], holders: [] as unknown[], gets: [] as string[], preview: {} as object }));
 
 vi.mock('../../services/api', () => ({
   api: {
     get: async (path: string) => {
       state.gets.push(path);
+      if (state.fail && path.startsWith(state.fail)) throw new Error('сбой');
       if (path.startsWith('/warehouses/settings')) return { startDate: state.started ? '2026-01-01' : null };
       if (path.startsWith(`/warehouses/holders/${encodeURIComponent(`mol:${MOL}`)}`)) return holderResponse();
       if (path.startsWith('/warehouses/sites/')) return siteResponse();
       if (path.startsWith('/warehouses/sites')) return sitesResponse();
       if (path.startsWith('/warehouses?')) {
+        if (path.includes('kind=contractor')) return { started: state.started, startDate: '2026-01-01', date: TODAY, items: [], total: 0 };
         return { started: state.started, startDate: '2026-01-01', date: TODAY, items: state.holders, total: state.holders.length };
       }
-      if (path.startsWith('/warehouses')) return { started: state.started, startDate: null, date: TODAY, items: [], total: 0, typeCounts: [], sites: [], unmatched: [] };
+      if (path.startsWith('/warehouses')) return { started: state.started, startDate: null, date: TODAY, items: state.positions, total: state.positions.length, typeCounts: [], unitCounts: [{ unit: 'пог. м', positions: 1 }, { unit: 'л, канистра', positions: 2 }], siteTotals: [], sites: [], unmatched: [] };
       return { items: [], total: 0 };
     },
     post: async (path: string, body: unknown) => {
@@ -174,10 +187,23 @@ const { filterByRole } = await import('../../app/layout/navItems');
 const user = (role: UserDto['role']) =>
   ({ id: '99999999-9999-4999-8999-999999999999', email: 'u@test', role, fullName: 'Тест', siteId: null, siteIds: [] }) as unknown as UserDto;
 
+/** Заголовки столбцов: таблица рисует шапку дважды (вторая — для ширин). */
+const headers = () => [...document.querySelectorAll('.ant-table-header thead th')].map((h) => h.textContent);
+
+/** Адрес страницы: память списков пишет оболочка портала, здесь её место занимает Address. */
+let address = '';
+function Address() {
+  const l = useLocation();
+  address = l.pathname + l.search;
+  useListMemoryRecorder();
+  return null;
+}
+
 function renderAt(path: string) {
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <MemoryRouter initialEntries={[path]}>
+        <Address />
         <Routes>
           <Route path="/warehouses" element={<WarehousesPage />} />
           <Route path="/warehouses/:holder" element={<HolderMaterialsPage />} />
@@ -193,6 +219,9 @@ beforeEach(() => {
   state.holders = [];
   state.gets = [];
   state.preview = {};
+  state.fail = '';
+  state.positions = [];
+  sessionStorage.clear();
   useAuthStore.setState({ user: user('manager') } as never);
 });
 afterEach(() => cleanup());
@@ -213,12 +242,15 @@ describe('«Склады»', () => {
   it('материалы держателя: карточки объектов, группы, пометки в пути', async () => {
     renderAt(`/warehouses/mol:${MOL}`);
     expect(await screen.findByText('Кенгашев Улмас Аллабердиевич')).toBeTruthy();
-    expect(screen.getByText('Остатки загружены на начало 10.01.2026; дальше — приёмки и перемещения.')).toBeTruthy();
-    // Карточки объектов и группы таблицы.
-    expect(screen.getAllByText('Д56').length).toBeGreaterThan(0);
+    expect(screen.getByText('Остатки из 1С на 10.01.2026')).toBeTruthy();
+    // Кнопки объектов и строки объектов в таблице.
+    expect(screen.getAllByText(/Д56 · ЖК ДОМ 56/).length).toBeGreaterThan(1);
     expect(await screen.findByText('Профиль Т-образный')).toBeTruthy();
     expect(screen.getByText('П-15')).toBeTruthy();
     expect(screen.getByText(/в пути 40/)).toBeTruthy();
+    // У объекта — число позиций от сервера (по всему списку), а не строк на странице.
+    expect(screen.getByText('2 позиции')).toBeTruthy();
+    expect(screen.getByText('1 позиция')).toBeTruthy();
   });
 
   it('колонка «Тип»: один, два (позиция на двух счетах) и «—»', async () => {
@@ -291,6 +323,160 @@ describe('«Склады»', () => {
   });
 });
 
+/** Открыть воронку столбца, отметить значения и применить. */
+async function funnel(title: string, ...values: string[]) {
+  const th = [...document.querySelectorAll<HTMLElement>('.ant-table-header thead th')].find((h) => h.textContent === title)!;
+  fireEvent.click(th.querySelector('.ant-table-filter-trigger')!);
+  const dialog = await screen.findByRole('dialog', { name: /^Фильтр:/ });
+  for (const v of values) fireEvent.click(await within(dialog).findByText(v));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Применить' }));
+}
+const sortBy = (title: string) =>
+  fireEvent.click(
+    [...document.querySelectorAll<HTMLElement>('.ant-table-header thead th')]
+      .find((h) => h.textContent === title)!
+      .querySelector('.ant-table-column-sorters')!,
+  );
+const asked = (re: RegExp) => waitFor(() => expect(state.gets.some((p) => re.test(decodeURIComponent(p)))).toBe(true));
+
+describe('возврат в список', () => {
+  const people = () => {
+    const row = (n: number, name: string, positions: number, kind: string) => ({
+      ...holder,
+      holder: n ? `mol:0000000${n}-0000-4000-8000-000000000000` : `mol:${MOL}`,
+      name,
+      sites: [{ ...siteA, positions }],
+      positions,
+      inTransitOut: [],
+      inTransitIn: [],
+      lastMovementAt: '2026-12-20T10:00:00.000Z',
+      lastMovementKind: kind,
+    });
+    state.holders = [row(0, 'Кенгашев Улмас Аллабердиевич', 306, 'receipt'), row(1, 'Архипов Алексей', 2142, 'receipt'), row(2, 'Беляев Борис', 5, 'upload')];
+  };
+  const shown = () => [...document.querySelectorAll('tbody tr.ant-table-row td:first-child')].map((d) => d.textContent);
+
+  it('сортировка и воронка — по всему списку и в адресе; «К списку» и вкладка возвращают тот же список', async () => {
+    people();
+    renderAt(`/warehouses?site=${SA}`);
+    await screen.findByText('Беляев Борис');
+    expect(shown()).toEqual(['Архипов Алексей', 'Беляев Борис', 'Кенгашев Улмас Аллабердиевич']);
+    sortBy('Всего позиций');
+    await waitFor(() => expect(shown()).toEqual(['Архипов Алексей', 'Кенгашев Улмас Аллабердиевич', 'Беляев Борис']));
+    await funnel('Последняя операция', 'приёмка');
+    await waitFor(() => expect(shown()).toEqual(['Архипов Алексей', 'Кенгашев Улмас Аллабердиевич']));
+    expect(screen.getByText('Последняя операция: приёмка')).toBeTruthy();
+    const list = address;
+    expect(new URLSearchParams(list.split('?')[1]).get('sort')).toBe('positions');
+
+    fireEvent.click(screen.getByText('Кенгашев Улмас Аллабердиевич'));
+    await screen.findByText('Профиль Т-образный');
+    expect(address).toBe(`/warehouses/mol:${MOL}`);
+    // Вкладки раздела — и здесь; выделена та, откуда пришли.
+    expect(screen.getByRole('tab', { name: 'Ответственные (МОЛ)' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByText('К списку'));
+    await waitFor(() => expect(address).toBe(list));
+    await waitFor(() => expect(shown()).toEqual(['Архипов Алексей', 'Кенгашев Улмас Аллабердиевич']));
+
+    fireEvent.click(screen.getByText('Кенгашев Улмас Аллабердиевич'));
+    await screen.findByText('Профиль Т-образный');
+    fireEvent.click(screen.getByRole('tab', { name: 'Ответственные (МОЛ)' }));
+    await waitFor(() => expect(address).toBe(list));
+
+    fireEvent.click(screen.getByRole('button', { name: /Сбросить/ }));
+    await waitFor(() => expect(address).toBe('/warehouses'));
+  });
+
+  it('по этим фильтрам ничего нет — а не «ни у кого ничего не числится»', async () => {
+    renderAt('/warehouses?q=Неттакого');
+    expect(await screen.findByText('По этим фильтрам ничего нет')).toBeTruthy();
+    cleanup();
+    renderAt('/warehouses');
+    expect(await screen.findByText('Ни у кого ничего не числится')).toBeTruthy();
+  });
+
+  it('ошибка загрузки — сообщение и «Повторить»', async () => {
+    people();
+    state.fail = '/warehouses?';
+    renderAt('/warehouses');
+    expect(await screen.findByText('Не удалось загрузить: ответственных')).toBeTruthy();
+    expect(screen.queryByText('Ни у кого ничего не числится')).toBeNull();
+    state.fail = '';
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить' }));
+    expect(await screen.findByText('Беляев Борис')).toBeTruthy();
+    cleanup();
+    state.fail = '/warehouses/settings';
+    renderAt('/warehouses');
+    expect(await screen.findByText('Не удалось загрузить: настройки учёта')).toBeTruthy();
+    expect(screen.queryByText('Учёт ещё не начат')).toBeNull();
+  });
+});
+
+describe('сортировка и воронки позиций — на сервере', () => {
+  it('«Все позиции»: порядок, единица с запятой, знак остатка, за кем числится', async () => {
+    state.positions = [profile];
+    state.holders = [{ ...holder, sites: [], positions: 1, inTransitOut: [], inTransitIn: [], lastMovementAt: null, lastMovementKind: null }];
+    renderAt('/warehouses?tab=items');
+    await screen.findByText('Профиль Т-образный');
+    expect(headers()).toEqual(['Наименование', 'За кем числится', 'Объект', 'Тип', 'Ед. изм.', 'Остаток']);
+    sortBy('Остаток');
+    await asked(/\/warehouses\/items\?.*sort=qty&order=desc/);
+    await funnel('Ед. изм.', 'пог. м (1)', 'л, канистра (2)');
+    await waitFor(() => {
+      const last = new URLSearchParams(state.gets.filter((p) => p.startsWith('/warehouses/items')).at(-1)!.split('?')[1]);
+      // Повтором параметра: запятая внутри единицы список не разрывает.
+      expect(last.getAll('unit')).toEqual(['пог. м', 'л, канистра']);
+      expect(last.get('sort')).toBe('qty');
+    });
+    await funnel('Остаток', 'Меньше нуля');
+    await asked(/only=negative/);
+    expect(screen.getByText('Остаток: меньше нуля')).toBeTruthy();
+    await funnel('За кем числится', 'Кенгашев Улмас Аллабердиевич');
+    await asked(new RegExp(`holder=mol:${MOL}`));
+  });
+
+  it('за период — понятные названия и воронка «есть поступления»; обычный фильтр прежний', async () => {
+    renderAt(`/warehouses/mol:${MOL}?from=2026-12-01&to=${TODAY}&only=reserved,received&sort=available`);
+    await screen.findByText('Профиль Т-образный');
+    expect(headers()).toEqual([
+      'Наименование',
+      'Тип',
+      'Ед. изм.',
+      'Признак',
+      'Остаток на начало',
+      'Поступило по приёмкам',
+      'Получено перемещением',
+      'Передано перемещением',
+      'Поправка при загрузке остатков',
+      'Остаток на конец',
+    ]);
+    // «В заявках» и «Доступно» — столбцы «на сегодня»: за период их условия не действуют.
+    const sent = state.gets.filter((p) => p.includes('/holders/') && p.includes('limit=200')).at(-1)!;
+    expect(new URLSearchParams(sent.split('?')[1]).get('only')).toBe('received');
+    expect(sent).not.toContain('sort=');
+  });
+
+  it('объекты человека не пропадают, когда выбран один', async () => {
+    renderAt(`/warehouses/mol:${MOL}?site=${SA}`);
+    await screen.findByText('Профиль Т-образный');
+    const buttons = screen.getAllByRole('button', { pressed: false }).map((b) => b.textContent);
+    expect(buttons).toEqual(expect.arrayContaining(['Все объекты 3', 'ЗИЛ18 · ЖК ЗИЛАРТ 1']));
+    expect(screen.getByRole('button', { pressed: true }).textContent).toBe('Д56 · ЖК ДОМ 56 2');
+    expect(state.gets.some((p) => p.includes('limit=1') && !p.includes('siteId='))).toBe(true);
+  });
+
+  it('отметка для перемещения переживает поиск; «Снять отметки»', async () => {
+    renderAt(`/warehouses/mol:${MOL}`);
+    await screen.findByText('Профиль Т-образный');
+    fireEvent.click(within(screen.getByText('Профиль Т-образный').closest('tr')!).getByRole('checkbox'));
+    fireEvent.change(screen.getByPlaceholderText('Наименование'), { target: { value: 'кассет' } });
+    await asked(/q=кассет/);
+    expect(screen.getByRole('button', { name: /Переместить выбранное \(1\)/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Снять отметки' }));
+    expect((screen.getByRole('button', { name: /Переместить выбранное$/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
 describe('список ответственных', () => {
   it('понятные заголовки; «1 перемещение» раскрывает маршрут, получателя и позиции; последняя операция с видом', async () => {
     state.holders = [
@@ -317,9 +503,15 @@ describe('список ответственных', () => {
     ];
     renderAt('/warehouses');
     expect(await screen.findByText('Кенгашев Улмас Аллабердиевич')).toBeTruthy();
-    for (const title of ['Ответственный (МОЛ)', 'Позиций на учёте', 'Отправлено (в пути)', 'Ожидается (в пути)', 'Последняя операция']) {
-      expect(screen.getAllByText(title).length).toBeGreaterThan(0);
-    }
+    expect(headers()).toEqual([
+      'ФИО',
+      'Позиций по объектам',
+      'Всего позиций',
+      'В пути: отправлено',
+      'В пути: к получению',
+      'Последняя операция',
+      'Учётная запись',
+    ]);
     expect(screen.getByText('Ответственные (МОЛ)')).toBeTruthy();
     // Дата по Москве: 15.12 21:30 UTC — уже 16.12.
     expect(screen.getByText('16.12.2026')).toBeTruthy();
@@ -331,7 +523,7 @@ describe('список ответственных', () => {
     expect(screen.getByText('в пути')).toBeTruthy();
   });
 
-  it('«Учётка»: роль одной учётки, число нескольких, не включённые серым; без учёток и без поля — прочерк', async () => {
+  it('«Учётная запись»: роль одной, число нескольких, не включённые серым; без учёток и без поля — прочерк', async () => {
     const row = (n: number, name: string, accounts?: object) => ({
       ...holder,
       holder: `mol:0000000${n}-0000-4000-8000-000000000000`,
@@ -356,7 +548,7 @@ describe('список ответственных', () => {
     ];
     renderAt('/warehouses');
     expect(await screen.findByText('Пользователь Один')).toBeTruthy();
-    expect(screen.getAllByText('Учётка').length).toBeGreaterThan(0);
+    expect(headers()).toContain('Учётная запись');
     const lastCell = (name: string) => {
       const cells = screen.getByText(name).closest('tr')!.querySelectorAll('td');
       return cells[cells.length - 1]!.textContent;
@@ -364,7 +556,7 @@ describe('список ответственных', () => {
     expect(lastCell('Пользователь Один')).toBe('Пользователь');
     expect(lastCell('Менеджер Два')).toBe('Менеджер');
     // Не включённые — второй строкой.
-    expect(lastCell('Подрядчик Три')).toBe('2 учётки+1 не включена');
+    expect(lastCell('Подрядчик Три')).toBe('2 записи+1 не включена');
     expect(lastCell('Заявки Четыре')).toBe('2 не включены');
     expect(lastCell('Заявка Пять')).toBe('не включена');
     expect(lastCell('Без учётки Шесть')).toBe('—');
@@ -391,6 +583,16 @@ describe('вкладка «Объекты»', () => {
   it('склад объекта — материалы МОЛ и подрядчиков; без остатка — одной строкой', async () => {
     await openSite();
     expect(screen.getByText('с объекта 1')).toBeTruthy();
+    expect(headers().filter(Boolean)).toEqual([
+      'Объект',
+      'Позиций у МОЛ (СУ-10)',
+      'Позиций у подрядчиков',
+      'Всего позиций',
+      'В том числе ОС',
+      'Перемещения в пути',
+    ]);
+    // Сначала позиции, потом у кого: «3 · у 1 из 1», а не «1 подрядчик · 3».
+    expect(screen.getByText('· у 1 из 1')).toBeTruthy();
     expect(screen.getByText('Кенгашев Улмас')).toBeTruthy();
     expect(screen.getByText('ООО "КС"')).toBeTruthy();
     expect(screen.getByText('на хранении 1')).toBeTruthy();

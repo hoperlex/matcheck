@@ -35,7 +35,13 @@ export type EffectiveExpense = { kind: ExpenseKind; source: ExpenseSource };
 /** ПрТовРаб: 2 — работа, 3 — услуга. 1 — имущество, 4 — права, 5 — иное. */
 const SERVICE_ITEM_KINDS: ReadonlySet<number> = new Set([2, 3]);
 
-type Pattern = { kind: ExpenseKind; re: RegExp; needsServicePrefix?: true; unless?: RegExp };
+export type ExpensePattern = {
+  kind: ExpenseKind;
+  re: RegExp;
+  needsServicePrefix?: true;
+  unless?: RegExp;
+};
+type Pattern = ExpensePattern;
 
 /** «Транспортные услуги по вывозу бетонного боя» — вывоз отходов, не доставка материалов. */
 const NOT_DELIVERY = /(вывоз|утилизац)/;
@@ -49,7 +55,7 @@ const NOT_PACKAGING = /(акрил|душев|керам|ванн|санузл|�
  * Строгий набор — ловит расход по одному названию (`source: 'rule'`).
  * Каждый корень проверен на боевых строках сканов (08.12) и реестра ЭДО (09.12.2026).
  */
-const RULE_PATTERNS: readonly Pattern[] = [
+export const RULE_PATTERNS: readonly Pattern[] = [
   // Доставка
   { kind: 'delivery', re: /^(авто)?доставк/, unless: NOT_DELIVERY },
   { kind: 'delivery', re: /^(авто|грузо)?перевозк/, unless: NOT_DELIVERY },

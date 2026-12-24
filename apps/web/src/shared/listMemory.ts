@@ -28,6 +28,7 @@ const SECTION_ROOTS = [
   '/documents',
   '/materials',
   '/stats',
+  '/warehouses',
   '/references',
   '/admin',
 ] as const;
@@ -79,6 +80,10 @@ const GLOBAL_KEYS: Record<string, ReadonlyArray<readonly [keyof GlobalFilters, s
     ['contractorIds', 'contractor'],
   ],
 };
+
+/** Общие для вкладок «Складов»: объект и дата. Остальное у каждой вкладки своё. */
+const WAREHOUSE_SHARED_KEYS = ['site', 'date', 'from', 'to'] as const;
+const warehouseTabKey = (tab: string | null): string => `/warehouses#${tab || 'mol'}`;
 
 type OperationType = 'delivery' | 'shipment';
 type OperationsTab = 'expected' | 'accepted';
@@ -194,10 +199,16 @@ export function recordListUrl(pathname: string, search: string): void {
   if (!userId) return;
   const params = new URLSearchParams(search);
   if (CARD_KEYS.some((k) => params.has(k))) return;
+  // Материалы человека открываются из списка «Складов»: это не место раздела. Иначе меню
+  // возвращало бы в карточку вместо списка.
+  if (pathname.startsWith('/warehouses/')) return;
 
   const memory = load(userId);
   memory.byPath[pathname] = params.toString();
   memory.lastInSection[root] = buildUrl(pathname, params);
+  if (pathname === '/warehouses') {
+    memory.byPath[warehouseTabKey(params.get('tab'))] = params.toString();
+  }
   if (pathname === '/operations') {
     const tabParams = new URLSearchParams();
     for (const key of OPERATIONS_TAB_KEYS) {
@@ -276,6 +287,28 @@ export function pageUrl(pathname: string, patch?: SearchParamsPatch): string {
   }
   applyGlobalFilters(pathname, params);
   return buildUrl(pathname, params);
+}
+
+/**
+ * Адрес вкладки «Складов»: её фильтры, сортировка и страница, а объект и дата — те, что
+ * выбраны сейчас. Если объект или дата с тех пор другие, страница снимается.
+ */
+export function warehouseTabUrl(tab: string): string {
+  const memory = loadCurrent();
+  const last = new URLSearchParams(memory?.byPath['/warehouses'] ?? '');
+  const params = new URLSearchParams(memory?.byPath[warehouseTabKey(tab)] ?? '');
+  if (tab === 'mol') params.delete('tab');
+  else params.set('tab', tab);
+  let changed = false;
+  for (const key of WAREHOUSE_SHARED_KEYS) {
+    const next = last.get(key);
+    if (params.get(key) === next) continue;
+    changed = true;
+    if (next) params.set(key, next);
+    else params.delete(key);
+  }
+  if (changed) params.delete('page');
+  return buildUrl('/warehouses', params);
 }
 
 /**

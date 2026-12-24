@@ -42,7 +42,7 @@ function ChangeLine({ c, withSite }: { c: Change; withSite: boolean }) {
       {moved ? (
         <Balance b={c.qty} />
       ) : (
-        <span>числится {c.qty.after === null ? 'столько же' : `${qtyRu(c.qty.after)}, как было`}</span>
+        <span>остаток {c.qty.after === null ? 'столько же' : `${qtyRu(c.qty.after)}, как было`}</span>
       )}
       {c.stored ? (
         <Typography.Text type="secondary">
@@ -100,7 +100,7 @@ export function ChangesPreview({
           },
           { title: 'Ед.', dataIndex: 'unit', key: 'unit', width: 70 },
           {
-            title: 'Числится: было → станет',
+            title: 'Остаток: было → станет',
             key: 'changes',
             width: '52%',
             render: (_, g) => g.list.map((c, n) => <ChangeLine key={n} c={c} withSite={!data.sameSite} />),

@@ -9,6 +9,7 @@ import {
   pageUrl,
   recordListUrl,
   sectionUrl,
+  warehouseTabUrl,
 } from './listMemory';
 
 const USER_A = '11111111-1111-4111-8111-111111111111';
@@ -268,6 +269,25 @@ describe('listMemory', () => {
       recordListUrl(path(card), `?${query(card).toString()}`);
       expect(query(sectionUrl('/operations')).get('feature')).toBe('transit');
       expect(query(sectionUrl('/operations')).has('delivery')).toBe(false);
+    });
+  });
+
+  describe('«Склады»', () => {
+    it('карточка человека — не место раздела: меню ведёт в список с его фильтрами', () => {
+      recordListUrl('/warehouses', '?sort=positions&order=desc&page=2');
+      recordListUrl('/warehouses/mol:1', '?tab=history');
+      expect(sectionUrl('/warehouses')).toBe('/warehouses?sort=positions&order=desc');
+      expect(pageUrl('/warehouses')).toBe('/warehouses?sort=positions&order=desc&page=2');
+    });
+
+    it('у вкладок свои фильтры, объект и дата — общие; другой объект — с первой страницы', () => {
+      recordListUrl('/warehouses', '?site=a&f_last=x&page=3');
+      recordListUrl('/warehouses', '?tab=items&site=a&unit=m&unit=kg&page=5');
+      expect(warehouseTabUrl('mol')).toBe('/warehouses?site=a&f_last=x&page=3');
+      expect(query(warehouseTabUrl('items')).getAll('unit')).toEqual(['m', 'kg']);
+      recordListUrl('/warehouses', '?tab=items&site=b&date=2026-12-20');
+      expect(warehouseTabUrl('mol')).toBe('/warehouses?site=b&f_last=x&date=2026-12-20');
+      expect(warehouseTabUrl('sites')).toBe('/warehouses?tab=sites&site=b&date=2026-12-20');
     });
   });
 });

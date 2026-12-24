@@ -3,7 +3,7 @@
 // отсюда же открывается перемещение — отправитель уже выбран.
 
 import { useState } from 'react';
-import { Alert, Button, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Space, Spin, Table, Tag, Tooltip, Typography, type TableProps } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
@@ -12,10 +12,22 @@ import {
   type WarehouseSiteRow,
 } from '@matcheck/contracts';
 import { warehousesApi, warehousesKeys } from '../../services/warehouses';
+import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
+import type { externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
+import type { ColumnToolsState, ToolColumn } from '../../shared/ui/columnTools';
+import { parseCsvIds } from '../../shared/utils/csvIds';
 import { CENTRAL, type SideRef } from '../transfers/sides';
-import { HeaderHint, HolderTags, plural } from './shared';
+import { tableWidth } from './positionsTable';
+import { HeaderHint, HolderTags, LoadError, busy, countRu as ru, plural } from './shared';
 
-const ru = (n: number) => n.toLocaleString('ru-RU');
+/** Названия воронок вкладки — для меток действующих фильтров. */
+export const SITE_FILTER_TITLE: Record<string, string> = {
+  mols: 'Позиции у МОЛ',
+  contractors: 'Позиции у подрядчиков',
+  assets: 'ОС',
+  transit: 'Перемещения в пути',
+};
+const yesNo = (n: number) => (n ? 'Есть' : 'Нет');
 
 type Actions = {
   /** Нет права или дата не сегодня — кнопок «Переместить» нет. */
@@ -49,6 +61,7 @@ function HolderList({
         columns={[
           {
             key: 'name',
+            className: 'mc-wrap',
             render: (_, h) => (
               <Space size={6} wrap>
                 <span>{h.name}</span>
@@ -61,6 +74,7 @@ function HolderList({
           },
           {
             key: 'positions',
+            className: 'mc-wrap',
             width: 210,
             align: 'right',
             render: (_, h) => (
@@ -79,7 +93,8 @@ function HolderList({
           },
           {
             key: 'actions',
-            width: canMove ? 270 : 130,
+            className: 'mc-wrap',
+            width: canMove ? 290 : 140,
             align: 'right',
             render: (_, h) => (
               <Space>
@@ -123,7 +138,7 @@ function SiteCard({ row, date, ...actions }: { row: WarehouseSiteRow; date: stri
     queryKey: warehousesKeys.site(row.id, { date }),
     queryFn: () => warehousesApi.site(row.id, { date }),
   });
-  if (site.isError) return <Alert type="error" showIcon message="Не удалось загрузить склад объекта" />;
+  if (site.isError) return <LoadError what="склад объекта" onRetry={() => void site.refetch()} />;
   if (!site.data) return <Spin />;
   const sum = (list: WarehouseSiteHolder[]) => list.reduce((s, h) => s + h.positions, 0);
   const section = (title: string, list: WarehouseSiteHolder[]) => (
@@ -134,7 +149,8 @@ function SiteCard({ row, date, ...actions }: { row: WarehouseSiteRow; date: stri
     </div>
   );
   return (
-    <div style={{ padding: '4px 0 8px' }}>
+    // Щелчок внутри раскрытого объекта строку не сворачивает.
+    <div style={{ padding: '4px 0 8px' }} onClick={(e) => e.stopPropagation()}>
       <Space style={{ justifyContent: 'space-between', width: '100%' }} wrap>
         <Typography.Title level={5} style={{ margin: 0 }}>
           Центральный склад {row.code} · {ru(row.total.positions)}{' '}
@@ -157,13 +173,37 @@ function SiteCard({ row, date, ...actions }: { row: WarehouseSiteRow; date: stri
   );
 }
 
+/** Раскрытые объекты в адресе: `open` — их id, «none» — свёрнут и тот, что раскрывается сам. */
+const NONE_OPEN = 'none';
+
 export function WarehouseSitesTab({
   date,
   q,
   siteIds,
   started,
+  emptyText,
+  siteFilter,
+  tools,
+  onTools,
+  open,
+  onOpen,
+  returned,
   ...actions
-}: { date: string; q: string; siteIds: string[]; started: boolean } & Actions) {
+}: {
+  date: string;
+  q: string;
+  siteIds: string[];
+  started: boolean;
+  emptyText: (nothing: string, loaded: boolean) => string;
+  /** Воронка «Объект»: то же поле, что над таблицей. */
+  siteFilter: ReturnType<typeof externalColumnFilter<WarehouseSiteRow>>;
+  tools: ColumnToolsState;
+  onTools: NonNullable<TableProps<WarehouseSiteRow>['onChange']>;
+  open: string | null;
+  onOpen: (open: string | null) => void;
+  /** Объект, из которого ушли к материалам: при возврате он на экране. */
+  returned: string | null;
+} & Actions) {
   const filter = { date, q: q || undefined };
   const sites = useQuery({
     queryKey: warehousesKeys.sites(filter),
@@ -173,82 +213,149 @@ export function WarehouseSitesTab({
   });
   const items = (sites.data?.items ?? []).filter((s) => !siteIds.length || siteIds.includes(s.id));
   // Выбран один объект — сразу раскрыт: за ним и пришли.
-  const only = siteIds.length === 1 && items.length === 1 ? items[0]!.id : null;
-  const [toggled, setToggled] = useState<Record<string, boolean>>({});
-  const isOpen = (id: string) => toggled[id] ?? id === only;
+  const own = siteIds.length === 1 && items.length === 1 ? [items[0]!.id] : [];
+  const opened = open === null ? own : open === NONE_OPEN ? [] : parseCsvIds(open);
+  const toggle = (id: string, on: boolean) => {
+    const next = on ? [...opened, id] : opened.filter((x) => x !== id);
+    onOpen(next.length ? next.join(',') : own.length ? NONE_OPEN : null);
+  };
 
-  if (sites.isError) return <Alert type="error" showIcon message="Не удалось загрузить объекты" />;
+  if (sites.isError) return <LoadError what="объекты" onRetry={() => void sites.refetch()} />;
+
+  const none = <Typography.Text type="secondary">—</Typography.Text>;
+  const columns: ToolColumn<WarehouseSiteRow>[] = [
+    {
+      title: 'Объект',
+      key: 'site',
+      fixed: 'left',
+      ellipsis: false,
+      tools: { text: (r) => `${r.code} · ${r.name}` },
+      ...siteFilter,
+      render: (_: unknown, r) => (
+        <span>
+          <b>{r.code}</b> · {r.name}
+        </span>
+      ),
+    },
+    {
+      title: (
+        <HeaderHint
+          title="Позиций у МОЛ (СУ-10)"
+          hint="Сколько разных позиций числится за МОЛ на объекте и сколько таких МОЛ — это не количество материала."
+        />
+      ),
+      key: 'mols',
+      width: 190,
+      sortDirections: ['descend', 'ascend'],
+      tools: { label: SITE_FILTER_TITLE.mols, text: (r) => yesNo(r.mols.positions), sortValue: (r) => r.mols.positions },
+      render: (_: unknown, r) =>
+        r.mols.holders ? (
+          <span>
+            <span className="mc-wh-count">{ru(r.mols.positions)}</span>{' '}
+            <Typography.Text type="secondary">· {r.mols.holders} МОЛ</Typography.Text>
+          </span>
+        ) : (
+          none
+        ),
+    },
+    {
+      title: (
+        <HeaderHint
+          title="Позиций у подрядчиков"
+          hint="Сколько разных позиций числится за подрядчиками объекта и у скольких из них есть остаток. У многих подрядчиков остатков в MatCheck ещё нет."
+        />
+      ),
+      key: 'contractors',
+      width: 235,
+      sortDirections: ['descend', 'ascend'],
+      tools: {
+        label: SITE_FILTER_TITLE.contractors,
+        text: (r) => yesNo(r.contractors.positions),
+        sortValue: (r) => r.contractors.positions,
+      },
+      render: (_: unknown, r) => {
+        const { holders, withStock, positions } = r.contractors;
+        if (!holders) return none;
+        if (!withStock) {
+          return (
+            <Typography.Text type="secondary">
+              нет остатков · {holders} {plural(holders, 'подрядчик', 'подрядчика', 'подрядчиков')}
+            </Typography.Text>
+          );
+        }
+        return (
+          <span>
+            <span className="mc-wh-count">{ru(positions)}</span>{' '}
+            <Typography.Text type="secondary">
+              · у {withStock} из {holders}
+            </Typography.Text>
+          </span>
+        );
+      },
+    },
+    {
+      title: 'Всего позиций',
+      key: 'total',
+      width: 145,
+      align: 'right',
+      sortDirections: ['descend', 'ascend'],
+      tools: { text: (r) => String(r.total.positions), sortValue: (r) => r.total.positions, filter: false },
+      render: (_: unknown, r) => <b>{ru(r.total.positions)}</b>,
+    },
+    {
+      title: <HeaderHint title="В том числе ОС" hint="Основные средства: оборудование с инвентарным номером." />,
+      key: 'assets',
+      width: 145,
+      align: 'right',
+      sortDirections: ['descend', 'ascend'],
+      tools: { label: SITE_FILTER_TITLE.assets, text: (r) => yesNo(r.total.assets), sortValue: (r) => r.total.assets },
+      render: (_: unknown, r) => ru(r.total.assets),
+    },
+    {
+      title: <HeaderHint title="Перемещения в пути" hint="Перемещения, которые едут с объекта и на объект." />,
+      key: 'transit',
+      width: 190,
+      ellipsis: false,
+      sortDirections: ['descend', 'ascend'],
+      tools: {
+        label: SITE_FILTER_TITLE.transit,
+        text: (r) => yesNo(r.inTransitOut + r.inTransitIn),
+        sortValue: (r) => r.inTransitOut + r.inTransitIn,
+      },
+      render: (_: unknown, r) =>
+        r.inTransitOut || r.inTransitIn ? (
+          <span>
+            {[r.inTransitOut ? `с объекта ${r.inTransitOut}` : null, r.inTransitIn ? `на объект ${r.inTransitIn}` : null]
+              .filter(Boolean)
+              .join(', ')}
+          </span>
+        ) : (
+          none
+        ),
+    },
+  ];
+
   return (
-    <Table<WarehouseSiteRow>
+    <ResponsiveTable<WarehouseSiteRow>
       rowKey="id"
-      size="middle"
-      loading={sites.isLoading}
-      dataSource={items}
-      pagination={false}
-      scroll={{ x: 1080 }}
-      locale={{ emptyText: started ? 'Объектов не нашлось' : 'Учёт ещё не начат' }}
+      items={items}
+      loading={busy(sites)}
+      columns={columns}
+      autoColumnTools={{ total: items.length, state: tools }}
+      onChange={onTools}
+      mobileTable
+      cardRender={() => null}
+      scrollX={48 + tableWidth(columns, 230)}
+      emptyText={emptyText('Объектов не нашлось', !!sites.data)}
+      pagination={{ pageSize: 500, showSizeChanger: false, hideOnSinglePage: false, showTotal: (t) => `Объектов: ${ru(t)}` }}
+      scrollToRow={returned}
       expandable={{
-        expandedRowKeys: items.filter((s) => isOpen(s.id)).map((s) => s.id),
-        onExpand: (open, r) => setToggled((p) => ({ ...p, [r.id]: open })),
+        fixed: 'left',
+        expandedRowKeys: opened,
+        onExpand: (on, r) => toggle(r.id, on),
         expandRowByClick: true,
         expandedRowRender: (r) => <SiteCard row={r} date={date} {...actions} />,
       }}
-      columns={[
-        {
-          title: 'Объект',
-          key: 'site',
-          render: (_, r) => (
-            <span>
-              <b>{r.code}</b> · {r.name}
-            </span>
-          ),
-        },
-        {
-          title: (
-            <HeaderHint
-              title="Материалы МОЛ (СУ-10)"
-              hint="Сколько МОЛ с остатком на объекте и сколько разных позиций за ними числится — это не количество материала."
-            />
-          ),
-          key: 'mols',
-          width: 230,
-          render: (_, r) =>
-            r.mols.holders ? `${r.mols.holders} МОЛ · ${ru(r.mols.positions)}` : <Typography.Text type="secondary">—</Typography.Text>,
-        },
-        {
-          title: (
-            <HeaderHint
-              title="Материалы подрядчиков"
-              hint="Подрядчики объекта и сколько позиций за ними числится. У многих подрядчиков остатков в MatCheck ещё нет."
-            />
-          ),
-          key: 'contractors',
-          width: 250,
-          render: (_, r) =>
-            r.contractors.holders ? (
-              `${r.contractors.holders} ${plural(r.contractors.holders, 'подрядчик', 'подрядчика', 'подрядчиков')} · ${ru(r.contractors.positions)}`
-            ) : (
-              <Typography.Text type="secondary">—</Typography.Text>
-            ),
-        },
-        { title: 'Всего', key: 'total', width: 100, align: 'right', render: (_, r) => <b>{ru(r.total.positions)}</b> },
-        { title: 'Из них ОС', key: 'assets', width: 110, align: 'right', render: (_, r) => ru(r.total.assets) },
-        {
-          title: <HeaderHint title="В пути" hint="Перемещения, которые едут с объекта и на объект." />,
-          key: 'transit',
-          width: 170,
-          render: (_, r) =>
-            r.inTransitOut || r.inTransitIn ? (
-              <span>
-                {[r.inTransitOut ? `с объекта ${r.inTransitOut}` : null, r.inTransitIn ? `на объект ${r.inTransitIn}` : null]
-                  .filter(Boolean)
-                  .join(', ')}
-              </span>
-            ) : (
-              <Typography.Text type="secondary">—</Typography.Text>
-            ),
-        },
-      ]}
     />
   );
 }

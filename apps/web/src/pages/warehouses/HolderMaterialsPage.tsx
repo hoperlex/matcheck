@@ -1,76 +1,81 @@
-// Материалы одного держателя (МОЛ или подрядчика): карточки объектов, позиции по
+// Материалы одного держателя (МОЛ или подрядчика): выбор объекта, позиции по
 // объектам на дату или за период, история движений, путь материала. Менеджер и админ
 // отмечают позиции одного объекта и оформляют перемещение со склада; админ загружает
 // остатки и отменяет загрузки.
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { Alert, Button, Drawer, Popconfirm, Select, Space, Spin, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd';
 import {
-  Alert,
-  Button,
-  Card,
-  Drawer,
-  Popconfirm,
-  Select,
-  Space,
-  Spin,
-  Table,
-  Tabs,
-  Tag,
-  Tooltip,
-  Typography,
-  message,
-} from 'antd';
-import { ArrowLeftOutlined, HistoryOutlined, SwapOutlined, UploadOutlined } from '@ant-design/icons';
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+  ArrowLeftOutlined,
+  CaretDownOutlined,
+  CaretRightOutlined,
+  HistoryOutlined,
+  SwapOutlined,
+  UploadOutlined,
+} from '@ant-design/icons';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import type { Transfer, WarehouseEntry, WarehousePosition } from '@matcheck/contracts';
 import {
-  ME_HOLDER,
-  mskToday,
-  qtyRu,
-  ruDay,
-  warehousesApi,
-  warehousesKeys,
-} from '../../services/warehouses';
+  WAREHOUSE_HISTORY_SORTS,
+  WarehouseEntryKindSchema,
+  type DeliveryPurpose,
+  type Transfer,
+  type WarehouseEntry,
+  type WarehousePosition,
+} from '@matcheck/contracts';
+import { ME_HOLDER, mskToday, ruDay, warehousesApi, warehousesKeys } from '../../services/warehouses';
 import { transfersKeys } from '../../services/transfers';
 import { useAuthStore } from '../../stores/auth';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
+import { ClampText, ResponsiveTable } from '../../shared/ui/ResponsiveTable';
+import { ResetFiltersButton } from '../../shared/ui/ResetFiltersButton';
+import { ActiveFilterChips, type ActiveFilterChip } from '../../shared/ui/ActiveFilterChips';
+import { externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
+import type { ToolColumn } from '../../shared/ui/columnTools';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
-import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
-import { operationCardUrl } from '../../shared/listMemory';
+import { operationCardUrl, pageUrl, warehouseTabUrl } from '../../shared/listMemory';
 import { DELIVERY_PURPOSE_OPTIONS } from '../../shared/utils/deliveryPurpose';
+import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
 import { TransferFormModal } from '../transfers/TransferFormModal';
 import type { TransferFormInitial } from '../transfers/transferForm';
 import { draftFromPosition } from '../transfers/StockPickerModal';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
 import { HolderUploadModal } from './HolderUploadModal';
-import { MyTransfersTab } from './MyTransfersTab';
+import { MyTransfersBucket, MyTransfersTab, type TransfersBucket } from './MyTransfersTab';
 import { TransferCardModal } from '../transfers/TransferCardModal';
+import { HowCounted, WarehouseTabs, WarehousesHeader, readTab, type WarehouseTab } from './WarehousesHeader';
+import { antdOrder, patchAddress, readOrder, readPositions, sortOf, type AddressPatch } from './listAddress';
+import { POSITION_FILTERS_OFF, PositionName, positionChips, positionColumns, positionsFiltered, tableWidth } from './positionsTable';
 import {
+  ENTRY_LABEL,
   EntryDescription,
-  HeaderHint,
   HolderTags,
-  MaterialTypes,
+  LoadError,
   MaterialTypeSelect,
+  NOTHING_FOUND,
   PeriodControl,
-  PositionMarks,
-  StoredNote,
-  TYPE_COLUMN_HINT,
-  TYPE_COLUMN_WIDTH,
+  busy,
+  countRu,
   entryQty,
   formatDateTime,
+  keepWhen,
   periodPatch,
+  plural,
   purposeLabel,
-  readPeriod,
-  readTypeFilter,
   typeFilterPatch,
 } from './shared';
 import { ApiError } from '../../services/api';
 
 const PAGE = 200;
+/** Объектов кнопками; больше — одним полем с поиском, иначе кнопки займут пол-экрана. */
+const SITE_BUTTONS = 8;
+/** Столько объектов помещаются в строку вместе с названием, дальше — кодом. */
+const SITE_NAMES = 3;
 
-type GroupRow = { kind: 'group'; rowKey: string; siteId: string; code: string; name: string; count: number; children: ItemRow[] };
+/** Строка объекта: сколько позиций на нём при выбранных фильтрах — считает сервер. */
+type GroupRow = { kind: 'group'; rowKey: string; code: string; name: string; count: number };
 type ItemRow = { kind: 'item'; rowKey: string; p: WarehousePosition };
 type Row = GroupRow | ItemRow;
 
@@ -84,22 +89,28 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
   const holder = me ? ME_HOLDER : holderParam;
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const wide = useBreakpoint() === 'desktop';
   const role = useAuthStore((s) => s.user?.role);
   const isAdmin = role === 'admin' && !me;
   const isMember = role === 'member';
   const perms = usePermissions();
   const [params, setParams] = useSearchParams();
-  const update = (patch: SearchParamsPatch) => setParams(patchSearchParams(params, patch), { replace: true });
-  const period = readPeriod(params);
+  const update = (patch: AddressPatch) => setParams(patchAddress(params, patch), { replace: true });
+  const st = readPositions(params);
+  const { period, q, type, isCurrent } = st;
   const tabParam = params.get('tab');
   const tab: 'materials' | 'history' | 'transfers' =
     tabParam === 'history' ? 'history' : tabParam === 'transfers' && me ? 'transfers' : 'materials';
   const siteId = params.get('site');
-  const q = params.get('q') ?? '';
-  const purpose = params.get('purpose') ?? undefined;
-  const type = readTypeFilter(params);
+  const purpose = DELIVERY_PURPOSE_OPTIONS.find((o) => o.key === params.get('purpose'))?.key;
+  // У «Истории» свои сортировка и операция: столбцы другие.
+  const historySort = WAREHOUSE_HISTORY_SORTS.find((k) => k === params.get('hsort'));
+  const historyOrder = readOrder(params.get('horder'));
+  const historyKinds = WarehouseEntryKindSchema.options.filter((k) => parseCsvIds(params.get('kind')).includes(k));
   const page = Math.max(1, Number(params.get('page') ?? '1') || 1);
-  const [selected, setSelected] = useState<string[]>([]);
+  // Отмеченные позиции помнятся целиком: при поиске, сортировке и на другой странице их
+  // строк на экране нет, а отметка остаётся.
+  const [selected, setSelected] = useState<ReadonlyMap<string, WarehousePosition>>(new Map());
   const [trail, setTrail] = useState<{ holder: string; key: string; name: string } | null>(null);
   const [form, setForm] = useState<TransferFormInitial | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -107,39 +118,68 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
   // «Мои материалы»: карточка заявки и правка — здесь же, без перехода в «Операции».
   const [cardId, setCardId] = useState<string | null>(null);
   const [editing, setEditing] = useState<Transfer | null>(null);
-  // Группы объектов раскрыты, пока их не свернули: defaultExpandAllRows срабатывает только
-  // на первой отрисовке, а данные приходят позже.
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [bucket, setBucket] = useState<TransfersBucket>('active');
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    setSelected(new Map());
+    setCollapsed(new Set());
+  }, [holder]);
 
+  const day = period.mode === 'date' ? period.date : period.to;
   const filter = {
     ...(period.mode === 'date' ? { date: period.date } : { from: period.from, to: period.to }),
     siteId: siteId ? [siteId] : undefined,
     q: q || undefined,
     purpose,
     type,
+    unit: st.unit,
+    only: st.only,
+    ...(st.sort ? { sort: st.sort, order: st.order } : {}),
     limit: PAGE,
     offset: (page - 1) * PAGE,
   };
   const fetchHolder = (f: Parameters<typeof warehousesApi.me>[0]) =>
     me ? warehousesApi.me(f) : warehousesApi.holder(holder, f);
+  const sameHolder = keepWhen((key) => key[2] === holder);
   const data = useQuery({
     queryKey: warehousesKeys.holder(holder, filter),
     queryFn: () => fetchHolder(filter),
-    placeholderData: keepPreviousData,
+    placeholderData: sameHolder,
     enabled: tab === 'materials',
   });
-  // Шапке нужны держатель и карточки объектов и во вкладке «История».
+  // Держатель и его объекты — отдельным запросом без фильтров: при выбранном объекте список
+  // отвечает только по нему, и остальные объекты пропадали бы с экрана.
   const head = useQuery({
-    queryKey: warehousesKeys.holder(holder, { head: true, date: period.mode === 'date' ? period.date : period.to }),
-    queryFn: () => fetchHolder({ date: period.mode === 'date' ? period.date : period.to, limit: 1 }),
-    enabled: tab !== 'materials',
+    queryKey: warehousesKeys.holder(holder, { head: true, day }),
+    queryFn: () => fetchHolder({ date: day, limit: 1 }),
+    placeholderData: sameHolder,
   });
-  const info = tab === 'materials' ? data.data : head.data;
+  const historyFilter = {
+    to: day,
+    from: period.mode === 'period' ? period.from : undefined,
+    siteId: siteId ? [siteId] : undefined,
+    q: q || undefined,
+    kind: historyKinds,
+    ...(historySort ? { sort: historySort, order: historyOrder } : {}),
+    limit: PAGE,
+    offset: (page - 1) * PAGE,
+  };
+  const history = useQuery({
+    queryKey: warehousesKeys.history(holder, historyFilter),
+    queryFn: () => (me ? warehousesApi.meHistory(historyFilter) : warehousesApi.history(holder, historyFilter)),
+    enabled: tab === 'history',
+    placeholderData: sameHolder,
+  });
+  const info = head.data ?? (tab === 'materials' ? data.data : undefined);
   // Привязки нет (сервер ответил not_bound): ни имени держателя, ни «учёт не начат».
   const notBound = me && [data.error, head.error].some((e) => e instanceof ApiError && e.code === 'not_bound');
+  // Запомненной страницы могло не стать: строк стало меньше.
+  const list = tab === 'materials' ? data : history;
+  const lost = tab !== 'transfers' && page > 1 && !list.isPlaceholderData && list.data?.items.length === 0;
+  useEffect(() => {
+    if (lost) setParams((prev) => patchAddress(prev, { page: null }), { replace: true });
+  }, [lost, setParams]);
 
-  const today = mskToday();
-  const isCurrent = period.mode === 'date' && period.date === today;
   // Варианты формы «Пользователя»: общие справочники ему закрыты.
   const memberOptions = useQuery({
     queryKey: warehousesKeys.transferOptions,
@@ -156,20 +196,22 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
 
   const rows: Row[] = useMemo(() => {
     const items = data.data?.items ?? [];
-    if (siteId) return items.map((p) => ({ kind: 'item', rowKey: rowKeyOf(p), p }) as ItemRow);
-    const groups = new Map<string, GroupRow>();
+    const out: Row[] = [];
+    let group: string | null = null;
     for (const p of items) {
-      if (!groups.has(p.site.id)) {
-        groups.set(p.site.id, { kind: 'group', rowKey: `g:${p.site.id}`, siteId: p.site.id, code: p.site.code, name: p.site.name, count: 0, children: [] });
+      if (!siteId && p.site.id !== group) {
+        group = p.site.id;
+        const count = data.data?.siteTotals?.find((s) => s.siteId === p.site.id)?.positions ?? 0;
+        out.push({ kind: 'group', rowKey: `g:${p.site.id}`, code: p.site.code, name: p.site.name, count });
       }
-      const g = groups.get(p.site.id)!;
-      g.children.push({ kind: 'item', rowKey: rowKeyOf(p), p });
-      g.count += 1;
+      if (siteId || !collapsed.has(`g:${p.site.id}`)) out.push({ kind: 'item', rowKey: rowKeyOf(p), p });
     }
-    return [...groups.values()];
-  }, [data.data, siteId]);
+    return out;
+  }, [data.data, siteId, collapsed]);
   const byKey = useMemo(() => new Map((data.data?.items ?? []).map((p) => [rowKeyOf(p), p] as const)), [data.data]);
-  const selectedPositions = selected.map((k) => byKey.get(k)).filter((p): p is WarehousePosition => !!p);
+  // Строка на экране — свежая; ушедшая с экрана — какой была при отметке (остаток перед
+  // заявкой всё равно проверяет сервер).
+  const selectedPositions = [...selected].map(([k, p]) => byKey.get(k) ?? p);
   const selectedSites = new Set(selectedPositions.map((p) => p.site.id));
   const moveBlocked =
     selectedPositions.length === 0
@@ -190,197 +232,360 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
       items: selectedPositions.map((p) => draftFromPosition(p)),
     });
   };
+  const setPage = (p: number) => update({ page: p > 1 ? String(p) : null });
+  const setPurpose = (v: string | undefined) => update({ purpose: v ?? null, page: null });
 
-  const isPeriod = period.mode === 'period';
-  const showPurpose = (data.data?.items ?? []).some((p) => p.purpose);
-  const num = (v: string | null) => qtyRu(v);
-  const itemCell = (render: (p: WarehousePosition) => ReactNode) => (_: unknown, r: Row) =>
-    r.kind === 'item' ? render(r.p) : null;
-
-  const columns = [
+  const col = positionColumns<Row>({
+    st,
+    counts: data.data,
+    update,
+    pick: (r) => (r.kind === 'item' ? r.p : null),
+    defaultSort: 'name',
+    today: isCurrent,
+  });
+  // Столбец не исчезает вместе со строками, когда по нему фильтруют или сортируют.
+  const showPurpose =
+    !!purpose ||
+    st.sort === 'purpose' ||
+    info?.holder.kind === 'contractor' ||
+    (data.data?.items ?? []).some((p) => p.purpose);
+  const purposeColumn: ToolColumn<Row> = {
+    title: 'Признак',
+    width: 235,
+    ...col.sort('purpose'),
+    ...externalColumnFilter<Row>({
+      kind: 'values',
+      title: 'Признак',
+      single: true,
+      options: DELIVERY_PURPOSE_OPTIONS.map((o) => ({ value: o.key, label: o.label })),
+      value: purpose ? [purpose] : [],
+      onApply: (v) => setPurpose(v[0]),
+    }),
+    render: (_: unknown, r) => (r.kind === 'group' ? null : r.p.purpose ? <Tag>{purposeLabel(r.p.purpose)}</Tag> : '—'),
+  };
+  const plain: ToolColumn<Row>[] = [
     {
-      title: 'Позиция',
-      key: 'name',
-      render: (_: unknown, r: Row) =>
+      ...col.name,
+      fixed: 'left',
+      render: (_: unknown, r) =>
         r.kind === 'group' ? (
-          <Typography.Text strong>
-            {r.code} · {r.name} <Typography.Text type="secondary">({r.count})</Typography.Text>
-          </Typography.Text>
+          <span className="mc-wh-group-label">
+            <Button
+              type="text"
+              size="small"
+              aria-label={collapsed.has(r.rowKey) ? `Развернуть ${r.code}` : `Свернуть ${r.code}`}
+              icon={collapsed.has(r.rowKey) ? <CaretRightOutlined /> : <CaretDownOutlined />}
+            />
+            <b>
+              {r.code} · {r.name}
+            </b>
+            <Typography.Text type="secondary">
+              {countRu(r.count)} {plural(r.count, 'позиция', 'позиции', 'позиций')}
+            </Typography.Text>
+          </span>
         ) : (
-          // Рядом с отступом дерева (15 + 17 + 8 px у antd): без ограничения длинное
-          // название уходило целиком на следующую строку, оставляя первую пустой.
-          <div style={{ display: 'inline-block', verticalAlign: 'top', maxWidth: 'calc(100% - 44px)' }}>
-            <a onClick={() => setTrail({ holder, key: r.p.key, name: r.p.name })}>{r.p.name}</a>
-            {r.p.inventoryNumber ? <Typography.Text type="secondary"> · инв. {r.p.inventoryNumber}</Typography.Text> : null}
-            {siteId ? <Typography.Text type="secondary"> · {r.p.site.code}</Typography.Text> : null}
-            <PositionMarks p={r.p} onOpenTransfer={openTransfer} />
-          </div>
+          <PositionName
+            p={r.p}
+            onOpen={() => setTrail({ holder, key: r.p.key, name: r.p.name })}
+            onOpenTransfer={openTransfer}
+          />
         ),
     },
+    col.type,
+    col.unit,
+    ...(showPurpose ? [purposeColumn] : []),
+    ...col.quantities,
+  ];
+  // Строка объекта — одной ячейкой на всю ширину.
+  const columns = plain.map(
+    (c, i): ToolColumn<Row> => ({
+      ...c,
+      onCell: (r) => (r.kind === 'group' ? { colSpan: i === 0 ? plain.length : 0 } : {}),
+    }),
+  );
+  const toggleGroup = (key: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+
+  const siteList = info?.sites ?? [];
+  const setSite = (id: string | null) => update({ site: id, page: null });
+  const historySorter = (key: (typeof WAREHOUSE_HISTORY_SORTS)[number]) => ({
+    key,
+    sorter: true as const,
+    sortOrder:
+      historySort === key ? antdOrder(historyOrder) : !historySort && key === 'at' ? ('descend' as const) : null,
+  });
+  const historyColumns: ToolColumn<WarehouseEntry>[] = [
     {
-      title: <HeaderHint title="Тип" hint={TYPE_COLUMN_HINT} />,
-      key: 'type',
-      width: TYPE_COLUMN_WIDTH,
-      render: itemCell((p) => <MaterialTypes types={p.types} />),
+      title: 'Дата и время',
+      width: 165,
+      sortDirections: ['descend', 'ascend'],
+      ...historySorter('at'),
+      ...externalColumnFilter<WarehouseEntry>({
+        kind: 'dates',
+        title: 'Дата операции',
+        hint: 'То же, что период над таблицей',
+        from: period.mode === 'period' ? period.from! : null,
+        to: period.mode === 'period' || !isCurrent ? day! : null,
+        onApply: ({ from, to }) =>
+          update({
+            ...periodPatch(from ? { mode: 'period', from, to: to ?? mskToday() } : { mode: 'date', date: to ?? mskToday() }),
+            page: null,
+          }),
+      }),
+      render: (_: unknown, e) => formatDateTime(e.at),
     },
-    { title: 'Ед.', key: 'unit', width: 80, render: itemCell((p) => p.unit) },
-    ...(showPurpose
-      ? [{ title: 'Признак', key: 'purpose', width: 170, render: itemCell((p) => (p.purpose ? <Tag>{purposeLabel(p.purpose)}</Tag> : '—')) }]
-      : []),
-    ...(isPeriod
-      ? [
-          { title: 'На начало', key: 'opening', width: 95, align: 'right' as const, render: itemCell((p) => num(p.opening)) },
-          { title: 'Поступило', key: 'received', width: 95, align: 'right' as const, render: itemCell((p) => num(p.received)) },
-          { title: 'Получено', key: 'in', width: 95, align: 'right' as const, render: itemCell((p) => num(p.transferIn)) },
-          { title: 'Передано', key: 'out', width: 95, align: 'right' as const, render: itemCell((p) => num(p.transferOut)) },
-          {
-            title: 'Корр. загрузкой',
-            key: 'corr',
-            width: 110,
-            align: 'right' as const,
-            render: itemCell((p) => (Number(p.correction) ? num(p.correction) : '—')),
-          },
-        ]
-      : []),
     {
-      title: (
-        <HeaderHint
-          title={isPeriod ? 'На конец' : 'Числится'}
-          hint="Сколько числится на конец дня, в том числе груз в пути: до подтверждения приёмки он остаётся за отправителем."
-        />
-      ),
-      key: 'qty',
+      title: 'Объект',
       width: 130,
-      align: 'right' as const,
-      render: itemCell((p) => (
-        <Typography.Text strong type={Number(p.qty) < 0 ? 'danger' : undefined}>
-          {num(p.qty)}
-          {Number(p.qty) < 0 ? (
-            <Tooltip title="Передано больше, чем числится: позиция в заявке не совпала с остатком или остаток не загружен">
-              {' '}
-              ⚠
-            </Tooltip>
-          ) : null}
-          <StoredNote p={p} />
-        </Typography.Text>
-      )),
+      ...historySorter('site'),
+      ...externalColumnFilter<WarehouseEntry>({
+        kind: 'values',
+        title: 'Объект',
+        single: true,
+        options: siteList.map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` })),
+        value: siteId ? [siteId] : [],
+        onApply: (v) => setSite(v[0] ?? null),
+      }),
+      render: (_: unknown, e) => <span title={e.site.name}>{e.site.code}</span>,
     },
-    ...(isCurrent
-      ? [
-          {
-            title: <HeaderHint title="В заявках" hint="Уже в заявках на перемещение, ещё не отгружено." />,
-            key: 'reserved',
-            width: 120,
-            align: 'right' as const,
-            render: itemCell((p) => (Number(p.reserved) ? num(p.reserved) : '—')),
-          },
-          {
-            title: (
-              <HeaderHint title="Доступно" hint="Можно переместить сейчас: числится − в пути − в заявках − на хранении на Центральном складе." />
-            ),
-            key: 'available',
-            width: 120,
-            align: 'right' as const,
-            render: itemCell((p) => num(p.free.available)),
-          },
-        ]
-      : []),
+    {
+      title: 'Наименование',
+      ellipsis: false,
+      ...historySorter('name'),
+      ...externalColumnFilter<WarehouseEntry>({
+        kind: 'text',
+        title: 'Наименование',
+        placeholder: 'Часть названия…',
+        value: q,
+        onApply: (v) => update({ q: v, page: null }),
+      }),
+      render: (_: unknown, e) => (
+        <div>
+          <a onClick={() => setTrail({ holder, key: e.key, name: e.name })}>
+            <ClampText text={e.name} />
+          </a>
+          {e.purpose ? <div className="mc-wh-note">{purposeLabel(e.purpose)}</div> : null}
+        </div>
+      ),
+    },
+    {
+      title: 'Операция',
+      width: 340,
+      ellipsis: false,
+      ...historySorter('kind'),
+      ...externalColumnFilter<WarehouseEntry>({
+        kind: 'values',
+        title: 'Операция',
+        options: WarehouseEntryKindSchema.options.map((k) => ({ value: k, label: ENTRY_LABEL[k] })),
+        value: historyKinds,
+        onApply: (v) => update({ kind: toCsvIds(v), page: null }),
+      }),
+      render: (_: unknown, e) => <EntryDescription e={e} onOpenTransfer={openTransfer} onOpenDelivery={openDelivery} />,
+    },
+    {
+      title: 'Количество',
+      width: 160,
+      align: 'right',
+      sortDirections: ['descend', 'ascend'],
+      ...historySorter('qty'),
+      render: (_: unknown, e) => (
+        <Typography.Text type={e.kind === 'shipped' ? 'warning' : e.kind !== 'storage' && Number(e.qty) < 0 ? 'danger' : undefined}>
+          {entryQty(e)} {e.unit}
+        </Typography.Text>
+      ),
+    },
   ];
 
-  const history = useQuery({
-    queryKey: warehousesKeys.history(holder, { to: period.mode === 'date' ? period.date : period.to, from: period.mode === 'period' ? period.from : undefined, siteId, q, page }),
-    queryFn: () =>
-      (me ? warehousesApi.meHistory : (q: Parameters<typeof warehousesApi.meHistory>[0]) => warehousesApi.history(holder, q))({
-        to: period.mode === 'date' ? period.date : period.to,
-        from: period.mode === 'period' ? period.from : undefined,
-        siteId: siteId ? [siteId] : undefined,
-        q: q || undefined,
-        limit: PAGE,
-        offset: (page - 1) * PAGE,
-      }),
-    enabled: tab === 'history',
-    placeholderData: keepPreviousData,
-  });
+  const chips: ActiveFilterChip[] =
+    tab === 'materials'
+      ? positionChips(st, update)
+      : tab === 'history' && historyKinds.length
+        ? [
+            {
+              key: 'kind',
+              label: `Операция: ${historyKinds.map((k) => ENTRY_LABEL[k].toLowerCase()).join(', ')}`,
+              onClear: () => update({ kind: null, page: null }),
+            },
+          ]
+        : [];
+  const filtered = tab === 'materials' ? positionsFiltered(st) || !!purpose : !!q || historyKinds.length > 0;
+  const sorted = tab === 'materials' ? !!st.sort : !!historySort;
+  const reset = () =>
+    update(
+      tab === 'materials'
+        ? { ...POSITION_FILTERS_OFF, purpose: null }
+        : { q: null, kind: null, hsort: null, horder: null, page: null },
+    );
+  const emptyText = (nothing: string, loaded: boolean) =>
+    notBound
+      ? 'Нет привязки к МОЛ или подрядчику'
+      : !loaded
+        ? ' '
+        : !info?.started
+          ? 'Учёт ещё не начат'
+          : filtered
+            ? NOTHING_FOUND
+            : nothing;
 
-  return (
-    <StickyPageHeader
-      header={
-        <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
-          <Space wrap>
-            {me ? null : (
-              <Link to="/warehouses">
-                <ArrowLeftOutlined /> Склады
-              </Link>
-            )}
-            <Typography.Title level={3} style={{ margin: 0 }}>
-              {info?.holder.name ?? (notBound ? 'Мои материалы' : '…')}
-            </Typography.Title>
-            {info ? <HolderTags holder={info.holder} /> : null}
-          </Space>
-          <Space wrap>
-            {!me && info?.holder.kind !== 'contractor_op' ? (
-              <Button icon={<HistoryOutlined />} onClick={() => setUploadsOpen(true)}>
-                История загрузок
+  // Вернуться можно тремя путями — «К списку», вкладка, «Назад» браузера: список тот же.
+  const remembered = pageUrl('/warehouses');
+  const fallbackTab: WarehouseTab = info?.holder.kind === 'mol' || !info ? 'mol' : 'contractor';
+  const backUrl = remembered === '/warehouses' && fallbackTab !== 'mol' ? warehouseTabUrl(fallbackTab) : remembered;
+  const activeTab = readTab(new URLSearchParams(backUrl.split('?')[1] ?? '').get('tab'));
+  const openTab = (next: WarehouseTab) => navigate(next === activeTab ? backUrl : warehouseTabUrl(next));
+
+  const failed = info ? null : head.isError && !notBound;
+  const title = info?.holder.name ?? (notBound ? 'Мои материалы' : failed ? 'Материалы' : '…');
+
+  const nameRow = (
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 12px', marginTop: me ? 0 : 6 }}>
+      {me ? null : (
+        <Tooltip title="Тот же список: фильтры, сортировка и место в нём сохранились">
+          <Link to={backUrl} style={{ whiteSpace: 'nowrap' }}>
+            <ArrowLeftOutlined /> К списку
+          </Link>
+        </Tooltip>
+      )}
+      <Typography.Title level={4} style={{ margin: 0 }}>
+        {title}
+      </Typography.Title>
+      {info ? <HolderTags holder={info.holder} /> : null}
+      {info?.started ? (
+        <Tooltip
+          title={
+            info.anchor
+              ? `Остатки загружены на начало ${ruDay(info.anchor.asOfDate)}; дальше — приёмки и перемещения.`
+              : `Загрузок нет: остаток считается с начала учёта (${ruDay(info.startDate)}).`
+          }
+        >
+          <span className="mc-wh-note" style={{ cursor: 'help' }}>
+            {info.anchor ? `Остатки из 1С на ${ruDay(info.anchor.asOfDate)}` : 'Остатки из 1С не загружались'}
+          </span>
+        </Tooltip>
+      ) : null}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginInlineStart: 'auto' }}>
+        {me ? <HowCounted /> : null}
+        {!me && info && info.holder.kind !== 'contractor_op' ? (
+          <Button icon={<HistoryOutlined />} onClick={() => setUploadsOpen(true)}>
+            История загрузок
+          </Button>
+        ) : null}
+        {isAdmin && info?.started && info.holder.kind !== 'contractor_op' ? (
+          <Button icon={<UploadOutlined />} onClick={() => setUploadOpen(true)}>
+            Загрузить остатки
+          </Button>
+        ) : null}
+        {tab === 'materials' && canMove ? (
+          <>
+            {selected.size ? (
+              <Button type="link" style={{ paddingInline: 4 }} onClick={() => setSelected(new Map())}>
+                Снять отметки
               </Button>
             ) : null}
-            {isAdmin && info?.started && info.holder.kind !== 'contractor_op' ? (
-              <Button icon={<UploadOutlined />} onClick={() => setUploadOpen(true)}>
-                Загрузить остатки
+            <Tooltip title={moveBlocked}>
+              <Button type="primary" icon={<SwapOutlined />} disabled={!!moveBlocked} onClick={startMove}>
+                Переместить выбранное{selected.size ? ` (${selected.size})` : ''}
               </Button>
-            ) : null}
-          </Space>
-        </Space>
-      }
-    >
+            </Tooltip>
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+
+  const allCount = siteList.reduce((s, x) => s + x.positions, 0);
+  const sitePicker =
+    siteList.length > SITE_BUTTONS ? (
+      <Select
+        showSearch
+        aria-label="Объект"
+        style={{ width: 340 }}
+        optionFilterProp="label"
+        value={siteId ?? ''}
+        onChange={(v: string) => setSite(v || null)}
+        options={[
+          { value: '', label: `Все объекты (${siteList.length}) — ${countRu(allCount)}` },
+          ...siteList.map((s) => ({ value: s.id, label: `${s.code} · ${s.name} — ${countRu(s.positions)}` })),
+        ]}
+      />
+    ) : (
+      <Space size={[6, 6]} wrap>
+        <SiteButton active={!siteId} label="Все объекты" count={allCount} onClick={() => setSite(null)} />
+        {siteList.map((s) => (
+          <SiteButton
+            key={s.id}
+            active={siteId === s.id}
+            label={siteList.length > SITE_NAMES ? s.code : `${s.code} · ${s.name}`}
+            title={s.name}
+            count={s.positions}
+            onClick={() => setSite(siteId === s.id ? null : s.id)}
+          />
+        ))}
+        {/* По ссылке открыт объект, где остатка уже нет: выбор виден, и его можно снять. */}
+        {siteId && !siteList.some((s) => s.id === siteId) ? (
+          <SiteButton active label="Объект без остатка" count={0} onClick={() => setSite(null)} />
+        ) : null}
+      </Space>
+    );
+
+  const controls = (
+    <>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 24px', marginTop: 4 }}>
+        <Tabs
+          className="mc-wh-tabs"
+          activeKey={tab}
+          onChange={(k) => update({ tab: k === 'materials' ? null : k, page: null })}
+          items={[
+            { key: 'materials', label: 'Материалы' },
+            ...(me ? [{ key: 'transfers', label: 'Перемещения' }] : []),
+            { key: 'history', label: 'История' },
+          ]}
+        />
+        {tab === 'transfers' ? <MyTransfersBucket value={bucket} onChange={setBucket} /> : siteList.length > 1 || siteId ? sitePicker : null}
+      </div>
+      {tab === 'transfers' ? null : (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+          <PeriodControl value={period} minDate={info?.startDate} onChange={(v) => update({ ...periodPatch(v), page: null })} />
+          <DebouncedSearch placeholder="Наименование" value={q} onChange={(v) => update({ q: v || null, page: null })} style={{ width: 200 }} />
+          {tab === 'materials' ? (
+            <>
+              <Select<DeliveryPurpose>
+                allowClear
+                aria-label="Признак"
+                style={{ width: 170 }}
+                popupMatchSelectWidth={false}
+                placeholder="Признак: все"
+                value={purpose}
+                onChange={setPurpose}
+                options={DELIVERY_PURPOSE_OPTIONS.map((o) => ({ value: o.key, label: o.label }))}
+              />
+              <MaterialTypeSelect value={type} counts={data.data?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} width={200} />
+            </>
+          ) : null}
+          <ResetFiltersButton onReset={reset} disabled={!filtered && !sorted} />
+        </div>
+      )}
+      <ActiveFilterChips items={chips} />
       {notBound ? (
         <Alert
           type="warning"
           showIcon
-          style={{ marginBottom: 12 }}
-          message="Учётка не привязана к МОЛ или подрядчику — обратитесь к администратору."
+          style={{ marginTop: 8 }}
+          message="Учётная запись не привязана к МОЛ или подрядчику — обратитесь к администратору."
         />
       ) : null}
       {info && !info.started ? (
-        <Alert type="info" showIcon style={{ marginBottom: 12 }} message="Учёт ещё не начат — дату начала задаёт администратор в «Складах»." />
+        <Alert type="info" showIcon style={{ marginTop: 8 }} message="Учёт ещё не начат — дату начала задаёт администратор в «Складах»." />
       ) : null}
-      {info?.started ? (
-        <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-          {'anchor' in info && info.anchor
-            ? `Остатки загружены на начало ${ruDay(info.anchor.asOfDate)}; дальше — приёмки и перемещения.`
-            : `Загрузок нет: остаток считается с начала учёта (${ruDay(info.startDate)}).`}
-        </Typography.Text>
-      ) : null}
-      <Space wrap style={{ marginBottom: 12 }}>
-        <Card
-          size="small"
-          hoverable
-          onClick={() => update({ site: null, page: null })}
-          style={{ minWidth: 140, borderColor: !siteId ? '#1677ff' : undefined }}
-        >
-          <Typography.Text strong>Все объекты</Typography.Text>
-          <div>{(info?.sites ?? []).reduce((s, x) => s + x.positions, 0)} поз.</div>
-        </Card>
-        {(info?.sites ?? []).map((s) => (
-          <Card
-            key={s.id}
-            size="small"
-            hoverable
-            onClick={() => update({ site: siteId === s.id ? null : s.id, page: null })}
-            style={{ minWidth: 160, borderColor: siteId === s.id ? '#1677ff' : undefined }}
-          >
-            <Typography.Text strong>{s.code}</Typography.Text>{' '}
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {s.name}
-            </Typography.Text>
-            <div>{s.positions} поз.</div>
-          </Card>
-        ))}
-      </Space>
       {(info?.unmatched ?? []).length ? (
         <Alert
           type="warning"
           showIcon
-          style={{ marginBottom: 12 }}
+          style={{ marginTop: 8 }}
           message={
             <span>
               Строки приёмки не сопоставлены с заявкой — по ним остаток не перенесён:{' '}
@@ -393,202 +598,195 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
           }
         />
       ) : null}
-      <Tabs
-        activeKey={tab}
-        onChange={(k) => update({ tab: k === 'materials' ? null : k, page: null })}
-        items={[
-          { key: 'materials', label: 'Материалы' },
-          ...(me ? [{ key: 'transfers', label: 'Перемещения' }] : []),
-          { key: 'history', label: 'История' },
-        ]}
-      />
-      {tab === 'transfers' ? <MyTransfersTab onOpen={setCardId} /> : null}
-      <Space wrap style={{ marginBottom: 12, display: tab === 'transfers' ? 'none' : undefined }}>
-        <PeriodControl value={period} minDate={info?.startDate} onChange={(v) => update({ ...periodPatch(v), page: null })} />
-        <DebouncedSearch placeholder="Позиция" value={q} onChange={(v) => update({ q: v || null, page: null })} style={{ width: 240 }} />
-        {tab === 'materials' ? (
+    </>
+  );
+
+  return (
+    <div className="mc-wh">
+      <StickyPageHeader
+        header={
           <>
-            <Select
-              allowClear
-              style={{ width: 220 }}
-              placeholder="Признак: все"
-              value={purpose}
-              onChange={(v?: string) => update({ purpose: v ?? null, page: null })}
-              options={DELIVERY_PURPOSE_OPTIONS.map((o) => ({ value: o.key, label: o.label }))}
-            />
-            <MaterialTypeSelect value={type} counts={data.data?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} />
+            {me ? null : <WarehousesHeader active={activeTab} onTab={openTab} startDate={info?.startDate} />}
+            {nameRow}
+            {wide ? controls : null}
           </>
-        ) : null}
-        {tab === 'materials' && canMove ? (
-          <Tooltip title={moveBlocked}>
-            <Button type="primary" icon={<SwapOutlined />} disabled={!!moveBlocked} onClick={startMove}>
-              Переместить выбранное{selectedPositions.length ? ` (${selectedPositions.length})` : ''}
-            </Button>
-          </Tooltip>
-        ) : null}
-      </Space>
+        }
+      >
+        {wide ? null : (
+          <div style={{ marginBottom: 12 }}>
+            {me ? null : <WarehouseTabs active={activeTab} onTab={openTab} />}
+            {controls}
+          </div>
+        )}
+        {tab === 'transfers' ? (
+          <MyTransfersTab bucket={bucket} onOpen={setCardId} />
+        ) : list.isError && !notBound ? (
+          <LoadError what={tab === 'materials' ? 'материалы' : 'историю'} onRetry={() => void Promise.all([list.refetch(), head.refetch()])} />
+        ) : tab === 'materials' ? (
+          <ResponsiveTable<Row>
+            key="materials"
+            rowKey="rowKey"
+            items={rows}
+            loading={busy(data)}
+            columns={columns}
+            mobileTable
+            cardRender={() => null}
+            // Строк больше размера страницы: к позициям добавлены строки объектов.
+            externalPagination
+            pagination={{
+              current: page,
+              pageSize: PAGE,
+              total: data.data?.total ?? 0,
+              showTotal: (t) => `Позиций: ${countRu(t)}`,
+              onChange: setPage,
+            }}
+            onChange={(_p, _f, sorter, extra) => {
+              if (extra.action !== 'sort') return;
+              const { key, order } = sortOf(sorter);
+              update({ sort: key, order, page: null });
+            }}
+            scrollX={(canMove ? 40 : 0) + tableWidth(plain, 310)}
+            rowClassName={(r) => (r.kind === 'group' ? 'mc-wh-group' : '')}
+            onRowClick={(r) => (r.kind === 'group' ? toggleGroup(r.rowKey) : undefined)}
+            rowSelection={
+              canMove
+                ? {
+                    fixed: true,
+                    columnWidth: 40,
+                    selectedRowKeys: [...selected.keys()],
+                    preserveSelectedRowKeys: true,
+                    // «Выбрать всё» смешало бы объекты, а одна заявка — один объект «откуда».
+                    hideSelectAll: true,
+                    onChange: (keys) =>
+                      setSelected(
+                        new Map(
+                          keys.map(String).flatMap((k) => {
+                            const p = byKey.get(k) ?? selected.get(k);
+                            return p ? [[k, p] as const] : [];
+                          }),
+                        ),
+                      ),
+                    getCheckboxProps: (r) => ({
+                      disabled: r.kind === 'group' || Number(r.p.free.available ?? r.p.free.qty) <= 0,
+                      style: r.kind === 'group' ? { display: 'none' } : undefined,
+                    }),
+                  }
+                : undefined
+            }
+            emptyText={emptyText('Ничего не числится', !!data.data)}
+          />
+        ) : (
+          <ResponsiveTable<WarehouseEntry>
+            key="history"
+            loading={busy(history)}
+            rowKey={(e) => `${e.at}|${e.kind}|${e.site.id}|${e.key}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`}
+            items={history.data?.items ?? []}
+            columns={historyColumns}
+            mobileTable
+            cardRender={() => null}
+            scrollX={tableWidth(historyColumns, 320)}
+            emptyText={emptyText('Операций нет', !!history.data)}
+            pagination={{
+              current: page,
+              pageSize: PAGE,
+              total: history.data?.total ?? 0,
+              showSizeChanger: false,
+              showTotal: (t) => `Записей: ${countRu(t)}`,
+              onChange: setPage,
+            }}
+            onChange={(_p, _f, sorter, extra) => {
+              if (extra.action !== 'sort') return;
+              const { key, order } = sortOf(sorter);
+              update({ hsort: key, horder: order, page: null });
+            }}
+          />
+        )}
 
-      {tab === 'transfers' ? null : tab === 'materials' ? (
-        <Table<Row>
-          size="small"
-          rowKey="rowKey"
-          loading={data.isLoading}
-          dataSource={rows}
-          columns={columns}
-          // На узком экране таблица прокручивается, а не сжимает название в столбик.
-          scroll={{ x: isPeriod ? 1400 : 1115 }}
-          expandable={{
-            expandedRowKeys: rows.filter((r) => r.kind === 'group' && !collapsed.has(r.rowKey)).map((r) => r.rowKey),
-            onExpand: (open, r) =>
-              setCollapsed((prev) => {
-                const next = new Set(prev);
-                if (open) next.delete(r.rowKey);
-                else next.add(r.rowKey);
-                return next;
-              }),
-          }}
-          rowSelection={
-            canMove
-              ? {
-                  selectedRowKeys: selected,
-                  checkStrictly: true,
-                  // «Выбрать всё» смешало бы объекты, а одна заявка — один объект «откуда».
-                  hideSelectAll: true,
-                  onChange: (keys) => setSelected((keys as string[]).filter((k) => !k.startsWith('g:'))),
-                  getCheckboxProps: (r) => ({
-                    disabled: r.kind === 'group' || Number(r.p.free.available ?? r.p.free.qty) <= 0,
-                    style: r.kind === 'group' ? { display: 'none' } : undefined,
-                  }),
-                }
-              : undefined
-          }
-          locale={{ emptyText: notBound ? 'Нет привязки к МОЛ или подрядчику' : info?.started ? 'Ничего не числится' : 'Учёт ещё не начат' }}
-          pagination={{
-            current: page,
-            pageSize: PAGE,
-            total: data.data?.total ?? 0,
-            showSizeChanger: false,
-            showTotal: (t) => `Позиций: ${t}`,
-            hideOnSinglePage: true,
-          }}
-          onChange={(p) => update({ page: p.current && p.current > 1 ? String(p.current) : null })}
-        />
-      ) : (
-        <Table<WarehouseEntry>
-          size="small"
-          loading={history.isLoading}
-          rowKey={(e) => `${e.at}|${e.kind}|${e.site.id}|${e.key}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`}
-          dataSource={history.data?.items ?? []}
-          locale={{ emptyText: 'Движений нет' }}
-          pagination={{
-            current: page,
-            pageSize: PAGE,
-            total: history.data?.total ?? 0,
-            showSizeChanger: false,
-            hideOnSinglePage: true,
-          }}
-          onChange={(p) => update({ page: p.current && p.current > 1 ? String(p.current) : null })}
-          columns={[
-            { title: 'Когда', key: 'at', width: 120, render: (_, e) => formatDateTime(e.at) },
-            { title: 'Объект', key: 'site', width: 90, render: (_, e) => e.site.code },
-            {
-              title: 'Позиция',
-              key: 'name',
-              render: (_, e) => (
-                <a onClick={() => setTrail({ holder, key: e.key, name: e.name })}>
-                  {e.name}
-                  {e.purpose ? ` · ${purposeLabel(e.purpose)}` : ''}
-                </a>
-              ),
-            },
-            {
-              title: 'Что',
-              key: 'what',
-              width: 320,
-              render: (_, e) => <EntryDescription e={e} onOpenTransfer={openTransfer} onOpenDelivery={openDelivery} />,
-            },
-            {
-              title: 'Кол-во',
-              key: 'qty',
-              width: 110,
-              align: 'right',
-              render: (_, e) => (
-                <Typography.Text type={e.kind === 'shipped' ? 'warning' : e.kind !== 'storage' && Number(e.qty) < 0 ? 'danger' : undefined}>
-                  {entryQty(e)} {e.unit}
-                </Typography.Text>
-              ),
-            },
-          ]}
-        />
-      )}
-      <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 12 }}>
-        Вывоз с объекта и расход на работы остаток не уменьшают: МОЛ в них не указывается. Пока груз в пути, он числится
-        здесь; у получателя появляется после подтверждения приёмки.
-      </Typography.Text>
+        <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
+        {cardId ? (
+          <TransferCardModal
+            transferId={cardId}
+            onClose={() => setCardId(null)}
+            onEdit={(card) => {
+              setCardId(null);
+              setEditing(card);
+            }}
+            onRepeat={(next) => {
+              setCardId(null);
+              setForm(next);
+            }}
+          />
+        ) : null}
+        {editing ? (
+          <TransferFormModal
+            editing={editing}
+            member={me && isMember ? memberOptions.data : undefined}
+            onClose={() => setEditing(null)}
+            onSaved={() => {
+              setEditing(null);
+              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+              void qc.invalidateQueries({ queryKey: transfersKeys.all });
+            }}
+          />
+        ) : null}
+        {form ? (
+          <TransferFormModal
+            editing={null}
+            initial={form}
+            // Отмеченные позиции — этого держателя; копия закрытой заявки объект не фиксирует.
+            lockFrom={!form.to}
+            member={me && isMember ? memberOptions.data : undefined}
+            onClose={() => setForm(null)}
+            onSaved={(card: Transfer) => {
+              setForm(null);
+              setSelected(new Map());
+              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+              void qc.invalidateQueries({ queryKey: transfersKeys.all });
+              message.success(
+                <span>
+                  Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+                </span>,
+              );
+            }}
+          />
+        ) : null}
+        {uploadOpen && info ? (
+          <HolderUploadModal
+            holder={info.holder}
+            startDate={info.startDate!}
+            onClose={() => setUploadOpen(false)}
+            onSaved={() => {
+              setUploadOpen(false);
+              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+            }}
+          />
+        ) : null}
+        {uploadsOpen && info ? (
+          <UploadsDrawer holder={info.holder.holder} canCancel={isAdmin} onClose={() => setUploadsOpen(false)} />
+        ) : null}
+      </StickyPageHeader>
+    </div>
+  );
+}
 
-      <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
-      {cardId ? (
-        <TransferCardModal
-          transferId={cardId}
-          onClose={() => setCardId(null)}
-          onEdit={(card) => {
-            setCardId(null);
-            setEditing(card);
-          }}
-          onRepeat={(next) => {
-            setCardId(null);
-            setForm(next);
-          }}
-        />
-      ) : null}
-      {editing ? (
-        <TransferFormModal
-          editing={editing}
-          member={me && isMember ? memberOptions.data : undefined}
-          onClose={() => setEditing(null)}
-          onSaved={() => {
-            setEditing(null);
-            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-            void qc.invalidateQueries({ queryKey: transfersKeys.all });
-          }}
-        />
-      ) : null}
-      {form ? (
-        <TransferFormModal
-          editing={null}
-          initial={form}
-          // Отмеченные позиции — этого держателя; копия закрытой заявки объект не фиксирует.
-          lockFrom={!form.to}
-          member={me && isMember ? memberOptions.data : undefined}
-          onClose={() => setForm(null)}
-          onSaved={(card: Transfer) => {
-            setForm(null);
-            setSelected([]);
-            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-            void qc.invalidateQueries({ queryKey: transfersKeys.all });
-            message.success(
-              <span>
-                Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
-              </span>,
-            );
-          }}
-        />
-      ) : null}
-      {uploadOpen && info ? (
-        <HolderUploadModal
-          holder={info.holder}
-          startDate={info.startDate!}
-          onClose={() => setUploadOpen(false)}
-          onSaved={() => {
-            setUploadOpen(false);
-            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-          }}
-        />
-      ) : null}
-      {uploadsOpen && info ? (
-        <UploadsDrawer holder={info.holder.holder} canCancel={isAdmin} onClose={() => setUploadsOpen(false)} />
-      ) : null}
-    </StickyPageHeader>
+/** Объект держателя кнопкой: код, название и сколько позиций. */
+function SiteButton({
+  active,
+  label,
+  title,
+  count,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  title?: string;
+  count: number;
+  onClick: () => void;
+}) {
+  return (
+    <Button title={title} aria-pressed={active} type={active ? 'primary' : 'default'} ghost={active} onClick={onClick}>
+      {label} <b>{countRu(count)}</b>
+    </Button>
   );
 }
 
@@ -605,9 +803,11 @@ function UploadsDrawer({ holder, canCancel, onClose }: { holder: string; canCanc
     await qc.invalidateQueries({ queryKey: warehousesKeys.all });
   };
   return (
-    <Drawer open onClose={onClose} width={720} title="История загрузок">
+    <Drawer open onClose={onClose} width={860} title="История загрузок" rootClassName="mc-wh">
       {list.isLoading ? (
         <Spin />
+      ) : list.isError ? (
+        <LoadError what="историю загрузок" onRetry={() => void list.refetch()} />
       ) : (
         <Table
           size="small"
@@ -616,28 +816,30 @@ function UploadsDrawer({ holder, canCancel, onClose }: { holder: string; canCanc
           dataSource={list.data?.items ?? []}
           locale={{ emptyText: 'Загрузок не было' }}
           columns={[
-            { title: 'Остатки на', key: 'asOf', width: 110, render: (_, u) => ruDay(u.asOfDate) },
+            { title: 'На дату', key: 'asOf', width: 115, render: (_, u) => ruDay(u.asOfDate) },
             {
-              title: 'Что',
+              title: 'Состав загрузки',
               key: 'what',
               render: (_, u) => (
                 <div>
                   <div>
-                    {u.rowsCount ? `${u.rowsCount} строк` : 'пустая (обнуление)'}
+                    {u.rowsCount
+                      ? `${countRu(u.rowsCount)} ${plural(u.rowsCount, 'строка', 'строки', 'строк')}`
+                      : 'пустая (обнуление)'}
                     {u.fileName ? ` · ${u.fileName}` : ''}
                   </div>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {u.sites.map((s) => `${s.code}: ${s.rows}`).join(', ')}
+                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                    {u.sites.map((s) => `${s.code}: ${countRu(s.rows)}`).join(', ')}
                   </Typography.Text>
                 </div>
               ),
             },
             {
-              title: 'Кто, когда',
+              title: 'Кто и когда загрузил',
               key: 'who',
-              width: 170,
+              width: 195,
               render: (_, u) => (
-                <div style={{ fontSize: 12 }}>
+                <div style={{ fontSize: 13 }}>
                   {u.uploadedBy?.name ?? '—'}
                   <div>{formatDateTime(u.createdAt)}</div>
                 </div>

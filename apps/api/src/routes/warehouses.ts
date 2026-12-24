@@ -231,6 +231,8 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
         items: [],
         total: 0,
         typeCounts: NO_TYPE_COUNTS,
+        unitCounts: [],
+        siteTotals: [],
         unmatched: [],
       };
       if (!st.start) return empty;
@@ -238,6 +240,7 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       const [pos, unmatched] = await Promise.all([
         loadPositions(app.db, {
           ...f,
+          ...(req.query.holder?.length ? { holders: req.query.holder.map((h) => h.toLowerCase()) } : {}),
           from: b.mode === 'period' ? b.fromAt : undefined,
           current: b.current,
           holderKind: req.query.holderKind,
@@ -246,12 +249,16 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
           assetsOnly: req.query.assetsOnly,
           type: req.query.type,
           includeZero: req.query.includeZero,
+          units: req.query.unit,
+          only: req.query.only,
+          sort: req.query.sort,
+          order: req.query.order,
           limit: req.query.limit,
           offset: req.query.offset,
         }),
         loadUnmatched(app.db, f),
       ]);
-      return { ...empty, sites: pos.sites, items: pos.items, total: pos.total, typeCounts: pos.typeCounts, unmatched };
+      return { ...empty, ...pos, unmatched };
     },
   );
 
@@ -345,6 +352,8 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       items: [],
       total: 0,
       typeCounts: NO_TYPE_COUNTS,
+      unitCounts: [],
+      siteTotals: [],
       unmatched: [],
       anchor: null,
     };
@@ -365,13 +374,17 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
         assetsOnly: req.query.assetsOnly,
         type: req.query.type,
         includeZero: req.query.includeZero,
+        units: req.query.unit,
+        only: req.query.only,
+        sort: req.query.sort,
+        order: req.query.order,
         limit: req.query.limit,
         offset: req.query.offset,
       }),
       loadUnmatched(app.db, f),
       loadAnchor(h, st.start, b.end),
     ]);
-    return { ...base, sites: pos.sites, items: pos.items, total: pos.total, typeCounts: pos.typeCounts, unmatched, anchor };
+    return { ...base, ...pos, unmatched, anchor };
   }
 
   /** Действующая загрузка держателя на момент end. */
@@ -428,6 +441,9 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
       ...(await holderFilter(h)),
       from: from ? mskDayStart(from) : undefined,
       q: req.query.q,
+      kinds: req.query.kind,
+      sort: req.query.sort,
+      order: req.query.order,
       limit: req.query.limit,
       offset: req.query.offset,
     });

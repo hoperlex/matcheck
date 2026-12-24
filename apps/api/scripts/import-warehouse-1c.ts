@@ -16,9 +16,10 @@
  *   Откат: тот же файл и дата с --cancel (dry-run, затем --apply --confirm) — загрузки этого
  *   импорта отменяются, снова действуют прежние остатки.
  *
- * Запуск на бою (контейнер под uid 1000, каталог вывода ему доступен на запись):
+ * Запуск на бою:
+ * (--user — владелец каталога, matcheck: пользователю образа node он закрыт, без ключа — EACCES)
  *   docker compose -f infra/docker-compose.prod.yml run --rm --no-deps -T \
- *     -v /srv/matcheck/tmp:/data matcheck-api node_modules/.bin/tsx scripts/import-warehouse-1c.ts \
+ *     --user 992:986 -v /srv/matcheck/tmp:/data matcheck-api node_modules/.bin/tsx scripts/import-warehouse-1c.ts \
  *     --file /data/ostatki-1c-2026-12-22.xlsx --as-of 2026-12-22 --out-dir /data/wh1c-2026-12-22
  *
  * Локально:

@@ -1,13 +1,13 @@
 // «Путь материала»: где и когда позиция была — загрузка, приёмки, отгрузка в путь,
 // приёмка у получателя; где числится сейчас.
 
-import { Alert, Drawer, Empty, Space, Spin, Table, Tag, Typography } from 'antd';
+import { Drawer, Empty, Space, Spin, Table, Tag, Typography } from 'antd';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import type { WarehouseTrailResponse } from '@matcheck/contracts';
 import { ME_HOLDER, warehousesApi, warehousesKeys, qtyRu } from '../../services/warehouses';
 import { operationCardUrl } from '../../shared/listMemory';
-import { EntryDescription, entryQty, formatDateTime, purposeLabel } from './shared';
+import { EntryDescription, LoadError, entryQty, formatDateTime, purposeLabel } from './shared';
 
 type TrailEntry = WarehouseTrailResponse['entries'][number];
 
@@ -33,11 +33,11 @@ export function MaterialTrailDrawer({
   const openDelivery = (id: string) => navigate(operationCardUrl('delivery', id, 'warehouses'));
 
   return (
-    <Drawer open={!!target} onClose={onClose} width={860} title="Путь материала" destroyOnClose>
+    <Drawer open={!!target} onClose={onClose} width={960} title="Путь материала" destroyOnHidden rootClassName="mc-wh">
       {!target ? null : trail.isLoading ? (
         <Spin />
       ) : trail.isError ? (
-        <Alert type="error" showIcon message="Не удалось загрузить путь материала" />
+        <LoadError what="путь материала" onRetry={() => void trail.refetch()} />
       ) : data ? (
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
           <div>
@@ -67,24 +67,24 @@ export function MaterialTrailDrawer({
               rowKey={(e) => `${e.at}|${e.kind}|${e.holder.holder}|${e.site.id}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`}
               dataSource={data.entries}
               columns={[
-                { title: 'Когда', key: 'at', width: 120, render: (_, e) => formatDateTime(e.at) },
+                { title: 'Дата и время', key: 'at', width: 140, render: (_, e) => formatDateTime(e.at) },
                 {
-                  title: 'Что',
+                  title: 'Операция',
                   key: 'what',
                   render: (_, e) => (
                     <EntryDescription e={e} onOpenTransfer={openTransfer} onOpenDelivery={openDelivery} />
                   ),
                 },
                 {
-                  title: 'Кто · объект',
+                  title: 'За кем и где',
                   key: 'who',
                   width: 220,
                   render: (_, e) => `${e.holder.name} · ${e.site.code}`,
                 },
                 {
-                  title: 'Кол-во',
+                  title: 'Количество',
                   key: 'qty',
-                  width: 90,
+                  width: 115,
                   align: 'right',
                   render: (_, e) => (
                     <Typography.Text type={e.kind === 'shipped' ? 'warning' : undefined}>{entryQty(e)}</Typography.Text>
@@ -93,15 +93,15 @@ export function MaterialTrailDrawer({
                 {
                   title: 'Остаток',
                   key: 'after',
-                  width: 90,
+                  width: 105,
                   align: 'right',
                   render: (_, e) => (e.balanceAfter === null ? '—' : qtyRu(e.balanceAfter)),
                 },
               ]}
             />
           )}
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            Пока груз в пути, он числится на отправителе; у получателя появляется после подтверждения приёмки.
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+            Пока груз в пути, он числится за отправителем; у получателя появляется после подтверждения приёмки.
             Загрузка остатков заменяет остаток человека целиком.
           </Typography.Text>
         </Space>

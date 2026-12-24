@@ -1,6 +1,6 @@
 // Общие части экранов «Склады» и материалов держателя.
 
-import { DatePicker, Popover, Segmented, Select, Space, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Button, DatePicker, Popover, Segmented, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
 import type { ReactNode } from 'react';
@@ -21,6 +21,42 @@ import type {
 } from '@matcheck/contracts';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { mskToday, qtyRu, type DateOrPeriod } from '../../services/warehouses';
+
+/** «2142» → «2 142»: счётчики позиций. */
+export const countRu = (n: number): string => n.toLocaleString('ru-RU');
+
+/** Список не пришёл: это не «ничего не числится». */
+export function LoadError({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <Alert
+      type="error"
+      showIcon
+      message={`Не удалось загрузить: ${what}`}
+      action={
+        <Button size="small" onClick={onRetry}>
+          Повторить
+        </Button>
+      }
+    />
+  );
+}
+
+export const NOTHING_FOUND = 'По этим фильтрам ничего нет';
+
+/**
+ * Прежние строки, пока грузятся новые, — только если список тот же: под другой вкладкой или
+ * у другого человека они чужие.
+ */
+export const keepWhen =
+  (same: (prevKey: readonly unknown[]) => boolean) =>
+  <T,>(prev: T | undefined, prevQuery: { queryKey: readonly unknown[] } | undefined): T | undefined =>
+    prevQuery && same(prevQuery.queryKey) ? prev : undefined;
+
+/** Крутилка с задержкой: быстрый ответ не мигает. */
+export const busy = (q: { isLoading: boolean; isPlaceholderData: boolean }) => ({
+  spinning: q.isLoading || q.isPlaceholderData,
+  delay: 150,
+});
 
 export const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -135,7 +171,7 @@ export function MaterialTypes({ types }: { types: MaterialType[] }) {
 }
 
 /** «Строительное оборудование» в одну строку. */
-export const TYPE_COLUMN_WIDTH = 215;
+export const TYPE_COLUMN_WIDTH = 218;
 
 export const TYPE_COLUMN_HINT =
   'Тип из остатков 1С. «—» — тип неизвестен: материал пришёл по приёмке, перемещению или ручной загрузке.';
@@ -156,44 +192,53 @@ export const typeFilterPatch = (type: WarehouseTypeFilter | undefined) => ({
 const ASSET_TYPES = ['construction_equipment', 'office_equipment'] as const;
 const MATERIAL_ONLY_TYPES = ['construction_materials', 'office_materials', 'low_value', 'workwear'] as const;
 
-/** «Тип: все» — группы «ОС» и «Материалы» (по виду позиции) и типы в них, с числом позиций. */
+/**
+ * Значения «Типа»: группы «ОС» и «Материалы» (по виду позиции) и типы в них, с числом
+ * позиций. Одни и те же в поле над таблицей и в воронке столбца.
+ */
+export function typeOptions(counts: WarehousePositionsResponse['typeCounts'] | undefined) {
+  const option = (type: WarehouseTypeFilter, label: string) => {
+    const n = counts?.find((c) => c.type === type)?.positions;
+    return { value: type, label: n === undefined ? label : `${label} (${countRu(n)})` };
+  };
+  return [
+    {
+      label: 'ОС',
+      options: [option('asset', 'Все ОС'), ...ASSET_TYPES.map((t) => option(t, MATERIAL_TYPE_LABELS[t]))],
+    },
+    {
+      label: 'Материалы',
+      options: [
+        option('material', 'Все материалы'),
+        ...MATERIAL_ONLY_TYPES.map((t) => option(t, MATERIAL_TYPE_LABELS[t])),
+      ],
+    },
+    { label: 'Без типа', options: [option('none', 'Не указан')] },
+  ];
+}
+
 export function MaterialTypeSelect({
   value,
   counts,
   onChange,
+  width = 290,
 }: {
   value: WarehouseTypeFilter | undefined;
   counts: WarehousePositionsResponse['typeCounts'] | undefined;
   onChange: (v: WarehouseTypeFilter | undefined) => void;
+  width?: number;
 }) {
-  const option = (type: WarehouseTypeFilter, label: string) => {
-    const n = counts?.find((c) => c.type === type)?.positions;
-    return { value: type, label: n === undefined ? label : `${label} (${n.toLocaleString('ru-RU')})` };
-  };
   return (
     <Select<WarehouseTypeFilter>
       allowClear
       aria-label="Тип материала"
-      style={{ width: 290 }}
+      style={{ width }}
       popupMatchSelectWidth={false}
       listHeight={460}
       placeholder="Тип: все"
       value={value}
       onChange={(v?: WarehouseTypeFilter) => onChange(v)}
-      options={[
-        {
-          label: 'ОС',
-          options: [option('asset', 'Все ОС'), ...ASSET_TYPES.map((t) => option(t, MATERIAL_TYPE_LABELS[t]))],
-        },
-        {
-          label: 'Материалы',
-          options: [
-            option('material', 'Все материалы'),
-            ...MATERIAL_ONLY_TYPES.map((t) => option(t, MATERIAL_TYPE_LABELS[t])),
-          ],
-        },
-        { label: 'Без типа', options: [option('none', 'Не указан')] },
-      ]}
+      options={typeOptions(counts)}
     />
   );
 }
@@ -237,10 +282,10 @@ export function PositionMarks({
     </a>
   );
   return (
-    <div style={{ fontSize: 12 }}>
+    <div style={{ fontSize: 13 }}>
       {p.inTransit.map((t) => (
         <div key={t.transferId}>
-          <Typography.Text type="warning" style={{ fontSize: 12 }}>
+          <Typography.Text type="warning" style={{ fontSize: 13 }}>
             {t.arrived ? 'прибыло, ждёт подтверждения' : 'в пути'} {qtyRu(t.qty)}
           </Typography.Text>{' '}
           · {link(t.transferId, t.displayId)} → {t.counterSite.code}
@@ -248,7 +293,7 @@ export function PositionMarks({
       ))}
       {p.shortages.map((s) => (
         <div key={s.transferId}>
-          <Typography.Text type="danger" style={{ fontSize: 12 }}>
+          <Typography.Text type="danger" style={{ fontSize: 13 }}>
             недовезено {qtyRu(s.qty)}
           </Typography.Text>{' '}
           · {link(s.transferId, s.displayId)}
@@ -267,7 +312,7 @@ export function StoredNote({ p }: { p: Pick<WarehousePosition, 'stored'> }) {
   return (
     <Tooltip title="Подрядчик сдал на Центральный склад объекта; материал остаётся за ним">
       <div>
-        <Typography.Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+        <Typography.Text type="secondary" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>
           на хранении {qtyRu(p.stored.qty)}
         </Typography.Text>
       </div>
@@ -275,7 +320,7 @@ export function StoredNote({ p }: { p: Pick<WarehousePosition, 'stored'> }) {
   );
 }
 
-const ENTRY_LABEL: Record<WarehouseEntry['kind'], string> = {
+export const ENTRY_LABEL: Record<WarehouseEntry['kind'], string> = {
   upload: 'Загружено',
   receipt: 'Приёмка',
   transfer_in: 'Получено',
@@ -353,7 +398,7 @@ export function EntryDescription({
 
 export function entryQty(e: WarehouseEntry): string {
   if (e.kind === 'shipped') return qtyRu(e.qty);
-  // «Числится» не меняется — показываем, сколько сдано или забрано.
+  // Остаток не меняется — показываем, сколько сдано или забрано.
   if (e.kind === 'storage') return qtyRu(String(Math.abs(Number(e.storedQty ?? 0))));
   const n = Number(e.qty);
   return `${n > 0 ? '+' : ''}${qtyRu(e.qty)}`;
@@ -375,15 +420,19 @@ export function formatDateTime(iso: string): string {
   });
 }
 
-/** Заголовок колонки с подсказкой ⓘ. */
+/** Заголовок колонки с подсказкой ⓘ: значок не отрывается от последнего слова. */
 export function HeaderHint({ title, hint }: { title: string; hint: string }) {
+  const cut = title.lastIndexOf(' ') + 1;
   return (
-    <Space size={4}>
-      <span>{title}</span>
-      <Tooltip title={hint}>
-        <QuestionCircleOutlined style={{ color: 'rgba(0, 0, 0, 0.45)', cursor: 'help' }} />
-      </Tooltip>
-    </Space>
+    <span>
+      {title.slice(0, cut)}
+      <span style={{ whiteSpace: 'nowrap' }}>
+        {title.slice(cut)}
+        <Tooltip title={hint}>
+          <QuestionCircleOutlined style={{ marginInlineStart: 4, color: 'rgba(0, 0, 0, 0.45)', cursor: 'help' }} />
+        </Tooltip>
+      </span>
+    </span>
   );
 }
 
@@ -397,7 +446,7 @@ export function plural(n: number, one: string, few: string, many: string): strin
 }
 
 export const MOVE_KIND_LABEL: Record<WarehouseMoveKind, string> = {
-  upload: 'загрузка остатков',
+  upload: 'загрузка',
   receipt: 'приёмка',
   transfer_in: 'получено',
   transfer_out: 'передано',

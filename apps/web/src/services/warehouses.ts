@@ -3,9 +3,13 @@
 // объекты); начало учёта и загрузки — только admin.
 
 import type {
+  WarehouseEntryKind,
   WarehouseHistoryResponse,
+  WarehouseHistorySort,
   WarehouseHolderResponse,
   WarehouseHoldersResponse,
+  WarehouseOnly,
+  WarehousePositionSort,
   WarehousePositionsResponse,
   WarehouseSettings,
   WarehouseSiteResponse,
@@ -29,17 +33,39 @@ export type PositionsFilter = DateOrPeriod & {
   q?: string;
   purpose?: string;
   type?: WarehouseTypeFilter;
+  /** Единицы: уходят повтором параметра — в самой единице бывает запятая. */
+  unit?: string[];
+  /** Условия по количеству: знак остатка, есть в заявках, есть доступное, обороты. */
+  only?: WarehouseOnly[];
+  sort?: WarehousePositionSort;
+  order?: 'asc' | 'desc';
   includeZero?: boolean;
   limit?: number;
   offset?: number;
 };
+
+export type HistoryFilter = {
+  from?: string;
+  to?: string;
+  siteId?: string[];
+  q?: string;
+  kind?: WarehouseEntryKind[];
+  sort?: WarehouseHistorySort;
+  order?: 'asc' | 'desc';
+  limit?: number;
+  offset?: number;
+};
+
+/** Списки уходят через запятую; эти — повтором: запятая бывает внутри значения. */
+const REPEATED = new Set(['unit']);
 
 function qs(q: Record<string, unknown>): string {
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) {
     if (v === undefined || v === null || v === '' || v === false) continue;
     if (Array.isArray(v)) {
-      if (v.length) p.set(k, v.join(','));
+      if (REPEATED.has(k)) for (const x of v) p.append(k, String(x));
+      else if (v.length) p.set(k, v.join(','));
     } else {
       p.set(k, String(v));
     }
@@ -70,7 +96,7 @@ export const warehousesApi = {
   setStart: (startDate: string | null) => api.put<WarehouseSettings>('/warehouses/settings', { startDate }),
   holders: (q: { kind: 'mol' | 'contractor'; date?: string; siteId?: string[]; q?: string; limit?: number; offset?: number }) =>
     api.get<WarehouseHoldersResponse>(`/warehouses${qs(q)}`),
-  items: (q: PositionsFilter & { holderKind?: 'mol' | 'contractor' }) =>
+  items: (q: PositionsFilter & { holderKind?: 'mol' | 'contractor'; holder?: string[] }) =>
     api.get<WarehousePositionsResponse>(`/warehouses/items${qs(q)}`),
   /** «Объекты»: Центральный склад каждого объекта = материалы его МОЛ и подрядчиков. */
   sites: (q: { date?: string; q?: string }) => api.get<WarehouseSitesResponse>(`/warehouses/sites${qs(q)}`),
@@ -78,7 +104,7 @@ export const warehousesApi = {
     api.get<WarehouseSiteResponse>(`/warehouses/sites/${id}${qs(q)}`),
   holder: (holder: string, q: PositionsFilter) =>
     api.get<WarehouseHolderResponse>(`/warehouses/holders/${encodeURIComponent(holder)}${qs(q)}`),
-  history: (holder: string, q: { from?: string; to?: string; siteId?: string[]; q?: string; limit?: number; offset?: number }) =>
+  history: (holder: string, q: HistoryFilter) =>
     api.get<WarehouseHistoryResponse>(`/warehouses/holders/${encodeURIComponent(holder)}/history${qs(q)}`),
   trail: (holder: string, key: string) =>
     api.get<WarehouseTrailResponse>(`/warehouses/trail${qs({ holder, key })}`),
@@ -94,7 +120,7 @@ export const warehousesApi = {
   cancelUpload: (id: string) => api.post<WarehouseUpload>(`/warehouses/uploads/${id}/cancel`, {}),
   // «Мои материалы»: держатель — из привязки учётки (сервер), в адресе его нет.
   me: (q: PositionsFilter) => api.get<WarehouseHolderResponse>(`/warehouses/me${qs(q)}`),
-  meHistory: (q: { from?: string; to?: string; siteId?: string[]; q?: string; limit?: number; offset?: number }) =>
+  meHistory: (q: HistoryFilter) =>
     api.get<WarehouseHistoryResponse>(`/warehouses/me/history${qs(q)}`),
   meTrail: (key: string) => api.get<WarehouseTrailResponse>(`/warehouses/me/trail${qs({ key })}`),
   transferOptions: () => api.get<WarehouseTransferOptions>('/warehouses/me/transfer-options'),

@@ -13,7 +13,7 @@ import type { TableRef } from 'antd/es/table';
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useBreakpoint } from '../hooks/useBreakpoint';
 import { useStickyHeaderHeight } from './StickyPageHeader';
-import { useColumnTools, type ToolColumn } from './columnTools';
+import { useColumnTools, type ColumnToolsState, type ToolColumn } from './columnTools';
 
 type Column<T> = NonNullable<TableProps<T>['columns']>[number];
 
@@ -150,12 +150,14 @@ export function ResponsiveTable<T extends object>({
   autoColumnTools,
   leadingColumn,
   externalPagination,
+  mobileTable = false,
+  scrollToRow,
 }: {
   items: T[];
   columns: ToolColumn<T>[];
   rowKey: keyof T | ((row: T) => string);
   cardRender: (row: T) => ReactNode;
-  loading?: boolean;
+  loading?: TableProps<T>['loading'];
   emptyText?: string;
   onRowClick?: (row: T) => void;
   // Если true — слева добавляется автоинкрементная колонка «№»
@@ -217,7 +219,11 @@ export function ResponsiveTable<T extends object>({
    * пагинации (`pagination.total`) проп игнорируется: сортировать страницу
    * значило бы врать.
    */
-  autoColumnTools?: { total: number };
+  autoColumnTools?: {
+    total: number;
+    /** Сортировку и фильтры держит страница (адрес): приходят и меняются через `onChange`. */
+    state?: ColumnToolsState;
+  };
   /**
    * Узкая колонка ЛЕВЕЕ галочек выбора — например скобка группы строк, как
    * группировка в Excel. Идёт мимо оформления колонок: оно пересоздаёт объекты,
@@ -232,6 +238,13 @@ export function ResponsiveTable<T extends object>({
    * странице от 50 приёмок с тремя строками групп оставались бы три строки.
    */
   externalPagination?: boolean;
+  /**
+   * На узком экране — та же таблица без своего вертикального скролла, а не карточки: нужна
+   * там, где строки отмечают или раскрывают (в карточках ни того, ни другого нет).
+   */
+  mobileTable?: boolean;
+  /** Ключ строки, которую показать на экране, когда она загрузится: возврат в список. */
+  scrollToRow?: string | null;
 }) {
   const bp = useBreakpoint();
   const serverPaged =
@@ -242,6 +255,7 @@ export function ResponsiveTable<T extends object>({
     columns,
     items,
     enabled: toolsWanted && !listIncomplete,
+    state: autoColumnTools?.state,
   });
   // Сумма высот всех родительских StickyPageHeader. 0 — sticky-обёртки нет,
   // прилипания заголовка таблицы не нужно. > 0 — заголовок таблицы прилипает
@@ -261,6 +275,8 @@ export function ResponsiveTable<T extends object>({
       .join(' ');
     return {
       ...col,
+      // На узком экране закреплённая колонка заняла бы его почти целиком.
+      ...(bp === 'desktop' ? {} : { fixed: undefined }),
       className: [col.className, extraClass].filter(Boolean).join(' ') || undefined,
       render: col.ellipsis ? wrapRender<T>(col.render) : clampRender<T>(col.render),
     };
@@ -359,7 +375,21 @@ export function ResponsiveTable<T extends object>({
     return () => observer.disconnect();
   }, [measureHeader]);
 
-  if (bp === 'desktop') {
+  // Строка, на которой человек ушёл из списка: ставим её в середину таблицы. Двигаем только
+  // свой tbody — scrollIntoView сдвинул бы и страницу.
+  const scrolledTo = useRef<string | null>(null);
+  useEffect(() => {
+    if (bp !== 'desktop' || !scrollToRow || scrolledTo.current === scrollToRow) return;
+    const body = tableRef.current?.nativeElement?.querySelector<HTMLElement>('.ant-table-body');
+    const row = [...(body?.querySelectorAll<HTMLElement>('tr[data-row-key]') ?? [])].find(
+      (tr) => tr.dataset.rowKey === scrollToRow,
+    );
+    if (!body || !row) return;
+    scrolledTo.current = scrollToRow;
+    body.scrollTop = row.offsetTop - Math.max(0, (body.clientHeight - row.offsetHeight) / 2);
+  }, [bp, scrollToRow, items]);
+
+  if (bp === 'desktop' || mobileTable) {
     // Внутренний tbody-скролл: tbody вписывается в окно, пагинация всегда
     // видна внизу страницы. Высота = vh минус sticky-шапка страницы минус
     // шапка таблицы (измеренная, см. выше) минус ~80px: пагинация ~48 +
@@ -367,7 +397,11 @@ export function ResponsiveTable<T extends object>({
     // Content (который сам скролл-контейнер, см. DesktopLayout) и НЕ
     // переполняет его — внешнего скролла не остаётся.
     const tableScrollY =
-      scrollY === undefined ? `calc(100vh - ${stickyOffset + 80 + headerHeight}px)` : scrollY;
+      bp !== 'desktop'
+        ? false
+        : scrollY === undefined
+          ? `calc(100vh - ${stickyOffset + 80 + headerHeight}px)`
+          : scrollY;
     // Собираем scroll явно: при scrollY === false в объект нельзя класть
     // y: false — таблицы «Ролей» (шесть подряд на одной странице) получили бы
     // некорректную высоту вместо скролла страницей.
@@ -383,21 +417,21 @@ export function ResponsiveTable<T extends object>({
       // строка упирается в высоту контрола и отступы ячеек её не сжимают.
       // Обёртка живёт только в desktop-ветке: в карточном режиме ниже нужны
       // крупные тапабельные зоны. Явный size в конкретной ячейке побеждает.
-      <ConfigProvider componentSize="small">
+      <ConfigProvider componentSize={bp === 'desktop' ? 'small' : undefined}>
         <Table<T>
           ref={tableRef}
-          className="mc-rt"
+          className={bp === 'desktop' ? 'mc-rt' : undefined}
           // Ширины колонок держит fixed-раскладка. Раньше её включал общий
           // ellipsis колонок; без него таблицы без scroll.y (Роли, позиции
           // приёмки) перешли бы на auto, и колонки растянулись бы по тексту.
-          tableLayout="fixed"
+          tableLayout={bp === 'desktop' ? 'fixed' : undefined}
           dataSource={items}
           columns={tableColumns}
           rowKey={rowKey as TableProps<T>['rowKey']}
           loading={loading}
           size="small"
-          rowSelection={rowSelection}
-          expandable={expandable}
+          rowSelection={bp === 'desktop' || !rowSelection ? rowSelection : { ...rowSelection, fixed: undefined }}
+          expandable={bp === 'desktop' || !expandable ? expandable : { ...expandable, fixed: undefined }}
           showSorterTooltip={false}
           pagination={
             externalPagination || pagination === false

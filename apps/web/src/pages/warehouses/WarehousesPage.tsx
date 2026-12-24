@@ -1,11 +1,11 @@
 // «Склады»: у кого и что числится на дату (или за период). Вкладки: люди (МОЛ),
 // подрядчики, объекты (Центральный склад каждого), все позиции. Клик по держателю — его материалы; по позиции — путь.
 
-import { useMemo, useState } from 'react';
-import { Alert, Button, DatePicker, Modal, Select, Space, Tabs, Tag, Tooltip, Typography, message } from 'antd';
+import { useEffect, useMemo, useState } from 'react';
+import { Alert, Button, DatePicker, Modal, Select, Space, Tag, Tooltip, Typography, message } from 'antd';
 import dayjs from 'dayjs';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { MATERIAL_TYPE_LABELS } from '@matcheck/contracts';
 import type {
   CustomerCounterparty,
@@ -15,55 +15,67 @@ import type {
   WarehousePosition,
 } from '@matcheck/contracts';
 import { api } from '../../services/api';
-import {
-  mskToday,
-  qtyRu,
-  ruDay,
-  warehousesApi,
-  warehousesKeys,
-} from '../../services/warehouses';
+import { mskToday, qtyRu, warehousesApi, warehousesKeys } from '../../services/warehouses';
 import { useAuthStore } from '../../stores/auth';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { FilterSelect } from '../../shared/ui/FilterSelect';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
+import { ResetFiltersButton } from '../../shared/ui/ResetFiltersButton';
+import { ActiveFilterChips, type ActiveFilterChip } from '../../shared/ui/ActiveFilterChips';
+import { externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
+import type { ToolColumn } from '../../shared/ui/columnTools';
+import { warehouseTabUrl } from '../../shared/listMemory';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { ResponsiblePersonSelect } from '../../components/ResponsiblePersonSelect';
 import { roleLabel } from '../../shared/constants/roleLabels';
-import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
 import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { transfersKeys } from '../../services/transfers';
 import { TransferFormModal } from '../transfers/TransferFormModal';
 import type { TransferFormInitial } from '../transfers/transferForm';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
-import { WarehouseSitesTab } from './WarehouseSitesTab';
+import { SITE_FILTER_TITLE, WarehouseSitesTab } from './WarehouseSitesTab';
+import { WarehouseTabs, WarehousesHeader, readTab } from './WarehousesHeader';
+import {
+  clearToolsPatch,
+  forgetRow,
+  patchAddress,
+  readPositions,
+  readToolsState,
+  rememberRow,
+  rowToReturn,
+  sortOf,
+  toolsPatch,
+  type AddressPatch,
+} from './listAddress';
+import { POSITION_FILTERS_OFF, PositionName, positionChips, positionColumns, positionsFiltered, tableWidth } from './positionsTable';
 import {
   HeaderHint,
   HolderTags,
+  LoadError,
   MOVE_KIND_LABEL,
-  MaterialTypes,
   MaterialTypeSelect,
+  NOTHING_FOUND,
   PeriodControl,
-  PositionMarks,
-  StoredNote,
-  TYPE_COLUMN_HINT,
-  TYPE_COLUMN_WIDTH,
   TransitCell,
+  busy,
+  countRu,
+  keepWhen,
   mskDate,
   periodPatch,
   plural,
-  purposeLabel,
-  readPeriod,
-  readTypeFilter,
   typeFilterPatch,
 } from './shared';
 
-type Tab = 'mol' | 'contractor' | 'sites' | 'items';
-const TABS: Tab[] = ['mol', 'contractor', 'sites', 'items'];
+/** Позиции — страницами с сервера; людей и подрядчиков десятки, они приходят целиком. */
 const PAGE = 100;
+const HOLDERS_LIMIT = 500;
+/** Меток объектов в ячейке; остальные — в подсказке, иначе строка на пол-экрана. */
+const SITE_TAGS = 6;
 
 /**
- * «Учётка» держателя (Э5c): активные — роль одной учётки или их число, не включённые —
+ * «Учётная запись» держателя (Э5c): активные — роль одной записи или их число, не включённые —
  * отдельно серым. Нет поля (веб новее API) или учёток — null.
  */
 function accountsText(a: WarehouseHolderAccounts | undefined): { main: string | null; off: string | null } | null {
@@ -73,7 +85,7 @@ function accountsText(a: WarehouseHolderAccounts | undefined): { main: string | 
       ? null
       : a.active === 1 && a.role
         ? roleLabel(a.role)
-        : `${a.active} ${plural(a.active, 'учётка', 'учётки', 'учёток')}`;
+        : `${a.active} ${plural(a.active, 'запись', 'записи', 'записей')}`;
   const n = a.inactive;
   const off =
     n === 0
@@ -84,7 +96,7 @@ function accountsText(a: WarehouseHolderAccounts | undefined): { main: string | 
   return { main, off };
 }
 
-const ACCOUNT_OFF_HINT = 'Учётка есть, но не включена — включает администратор в «Пользователях».';
+const ACCOUNT_OFF_HINT = 'Учётная запись есть, но не включена — включает администратор в «Пользователях».';
 
 /** Не включённые — второй строкой: в узкой колонке строка через «·» обрезалась бы. */
 function AccountsCell({ accounts, inline = false }: { accounts: WarehouseHolderAccounts | undefined; inline?: boolean }) {
@@ -92,7 +104,7 @@ function AccountsCell({ accounts, inline = false }: { accounts: WarehouseHolderA
   if (!t) return <>—</>;
   const off = t.off ? (
     <Tooltip title={ACCOUNT_OFF_HINT}>
-      <Typography.Text type="secondary" style={inline || !t.main ? undefined : { fontSize: 12 }}>
+      <Typography.Text type="secondary" style={inline || !t.main ? undefined : { fontSize: 13 }}>
         {inline && t.main ? ' · ' : ''}
         {t.off}
       </Typography.Text>
@@ -114,32 +126,59 @@ function AccountsCell({ accounts, inline = false }: { accounts: WarehouseHolderA
   );
 }
 
-/**
- * Ширины колонок держателей. Таблица с фиксированной раскладкой: колонка без ширины
- * получает остаток, и на экране с меню ФИО сжималось бы первым. Поэтому у ФИО своя
- * ширина, а если экран меньше суммы ширин, таблица прокручивается (scrollX), как «Пользователи».
- */
-const HOLDER_COL = { name: 260, sites: 260, positions: 185, out: 190, in: 190, last: 250, accounts: 140 };
-const HOLDERS_MIN_WIDTH = Object.values(HOLDER_COL).reduce((a, b) => a + b, 0);
+/** Столбцы людей, у которых фильтр общий с полем над таблицей (в своих параметрах адреса). */
+const HOLDER_OWN_FILTERS = new Set(['name', 'sites']);
+const HOLDER_FILTER_TITLE: Record<string, string> = {
+  out: 'В пути: отправлено',
+  in: 'В пути: к получению',
+  last: 'Последняя операция',
+  accounts: 'Учётная запись',
+};
+const yesNo = (n: number) => (n ? 'Есть' : 'Нет');
+
+function SiteTags({ sites }: { sites: WarehouseHolderRow['sites'] }) {
+  if (!sites.length) return <>—</>;
+  const shown = sites.length > SITE_TAGS + 1 ? sites.slice(0, SITE_TAGS) : sites;
+  const rest = sites.slice(shown.length);
+  return (
+    <Space size={[4, 4]} wrap>
+      {shown.map((s) => (
+        <Tag key={s.id} title={s.name} style={{ marginInlineEnd: 0 }}>
+          {s.code} · {countRu(s.positions)}
+        </Tag>
+      ))}
+      {rest.length ? (
+        <Tooltip title={rest.map((s) => `${s.code} · ${countRu(s.positions)}`).join(', ')}>
+          <span className="mc-wh-note">ещё {rest.length}</span>
+        </Tooltip>
+      ) : null}
+    </Space>
+  );
+}
 
 export default function WarehousesPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const wide = useBreakpoint() === 'desktop';
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
   const [params, setParams] = useSearchParams();
-  const update = (patch: SearchParamsPatch) => setParams(patchSearchParams(params, patch), { replace: true });
-  const tab: Tab = TABS.find((t) => t === params.get('tab')) ?? 'mol';
-  const period = readPeriod(params);
+  const update = (patch: AddressPatch) => setParams(patchAddress(params, patch), { replace: true });
+  const tab = readTab(params.get('tab'));
+  const st = readPositions(params);
+  const { period, q } = st;
   const siteIds = parseCsvIds(params.get('site'));
-  const q = params.get('q') ?? '';
-  const type = readTypeFilter(params);
-  // «Все позиции»: чьи — МОЛ (СУ-10) или подрядчиков.
+  // «Все позиции»: чьи — МОЛ (СУ-10) или подрядчиков; и за кем именно.
   const holderKind = (['mol', 'contractor'] as const).find((k) => k === params.get('hkind'));
+  const holderRefs = parseCsvIds(params.get('holder'));
   const canCreate = usePermissions().can('operations.transfers', 'create');
   const page = Math.max(1, Number(params.get('page') ?? '1') || 1);
   const [trail, setTrail] = useState<{ holder: string; key: string; name: string } | null>(null);
   const [startOpen, setStartOpen] = useState(false);
   const [form, setForm] = useState<TransferFormInitial | null>(null);
+  const [holderMenu, setHolderMenu] = useState(false);
+  // Вернулись от человека — его строка снова на экране.
+  const [returned] = useState(() => rowToReturn(tab));
+  useEffect(() => forgetRow(), []);
 
   const settings = useQuery({ queryKey: warehousesKeys.settings, queryFn: warehousesApi.settings });
   const startDate = settings.data?.startDate ?? null;
@@ -155,41 +194,63 @@ export default function WarehousesPage() {
 
   // Держателям — только «на дату»: период для списка людей не нужен.
   const holderDate = period.mode === 'date' ? period.date! : period.to!;
+  const isContractorTab = tab === 'contractor';
+  const isHoldersTab = tab === 'mol' || isContractorTab;
   const holders = useQuery({
-    queryKey: warehousesKeys.holders({ tab, holderDate, siteIds, q, page }),
+    queryKey: warehousesKeys.holders({ tab, holderDate, siteIds, q }),
     queryFn: () =>
       warehousesApi.holders({
-        kind: tab === 'contractor' ? 'contractor' : 'mol',
+        kind: isContractorTab ? 'contractor' : 'mol',
         date: holderDate,
         siteId: siteIds,
         q: q || undefined,
-        limit: PAGE,
-        offset: (page - 1) * PAGE,
+        limit: HOLDERS_LIMIT,
       }),
-    enabled: (tab === 'mol' || tab === 'contractor') && !!startDate,
-    placeholderData: keepPreviousData,
+    enabled: isHoldersTab && !!startDate,
+    placeholderData: keepWhen((key) => (key[2] as { tab?: string }).tab === tab),
   });
   const items = useQuery({
-    queryKey: warehousesKeys.items({ period, siteIds, q, type, holderKind, page }),
+    queryKey: warehousesKeys.items({ period, siteIds, q, type: st.type, holderKind, holderRefs, unit: st.unit, only: st.only, sort: st.sort, order: st.order, page }),
     queryFn: () =>
       warehousesApi.items({
         ...(period.mode === 'date' ? { date: period.date } : { from: period.from, to: period.to }),
         siteId: siteIds,
         q: q || undefined,
-        type,
+        type: st.type,
         holderKind,
+        holder: holderRefs,
+        unit: st.unit,
+        only: st.only,
+        ...(st.sort ? { sort: st.sort, order: st.order } : {}),
         limit: PAGE,
         offset: (page - 1) * PAGE,
       }),
     enabled: tab === 'items' && !!startDate,
     placeholderData: keepPreviousData,
   });
+  // Имена для воронки «За кем числится» — когда окно открыли или фильтр уже стоит.
+  const holderNames = useQuery({
+    queryKey: warehousesKeys.holders({ names: true, holderDate }),
+    queryFn: async () => {
+      const [mols, cons] = await Promise.all(
+        (['mol', 'contractor'] as const).map((kind) => warehousesApi.holders({ kind, date: holderDate, limit: HOLDERS_LIMIT })),
+      );
+      return [...mols!.items, ...cons!.items];
+    },
+    enabled: tab === 'items' && !!startDate && (holderMenu || holderRefs.length > 0),
+    staleTime: 60_000,
+  });
+  // Запомненной страницы могло не стать: строк стало меньше.
+  const lost = tab === 'items' && page > 1 && !items.isPlaceholderData && items.data?.items.length === 0;
+  useEffect(() => {
+    if (lost) setParams((prev) => patchAddress(prev, { page: null }), { replace: true });
+  }, [lost, setParams]);
 
   const siteOptions = useMemo(
     () => (sites.data?.items ?? []).map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` })),
     [sites.data],
   );
-  const openHolder = (holder: string, siteId?: string) => {
+  const holderUrl = (holder: string, siteId?: string) => {
     const qs = new URLSearchParams();
     if (siteId) qs.set('site', siteId);
     if (period.mode === 'date' && period.date !== mskToday()) qs.set('date', period.date!);
@@ -197,7 +258,11 @@ export default function WarehousesPage() {
       qs.set('from', period.from!);
       qs.set('to', period.to!);
     }
-    navigate(`/warehouses/${holder}${qs.size ? `?${qs}` : ''}`);
+    return `/warehouses/${holder}${qs.size ? `?${qs}` : ''}`;
+  };
+  const openHolder = (holder: string, siteId?: string, row: string = holder) => {
+    rememberRow(tab, row);
+    navigate(holderUrl(holder, siteId));
   };
   const openTransfer = (id: string) => navigate(`/operations?type=transfer&transfer=${id}`);
 
@@ -207,101 +272,114 @@ export default function WarehousesPage() {
     setStartOpen(false);
   };
 
-  const isContractorTab = tab === 'contractor';
-  const holderColumns = [
+  const tools = readToolsState(params, tab === 'sites' ? 'site' : 'name');
+  const setSites = (ids: string[]) => update({ site: toCsvIds(ids), page: null });
+  const setQ = (v: string) => update({ q: v || null, page: null });
+  const siteFilter = <T,>() =>
+    externalColumnFilter<T>({
+      kind: 'values',
+      title: 'Объект',
+      options: siteOptions,
+      value: siteIds,
+      loading: sites.isLoading,
+      onApply: setSites,
+    });
+
+  const holderColumns: ToolColumn<WarehouseHolderRow>[] = [
     {
-      title: isContractorTab ? 'Подрядчик' : 'Ответственный (МОЛ)',
+      title: isContractorTab ? 'Подрядчик' : 'ФИО',
       key: 'name',
-      width: HOLDER_COL.name,
-      render: (_: unknown, r: WarehouseHolderRow) => (
-        <Space direction="vertical" size={0}>
-          <Typography.Text strong>{r.name}</Typography.Text>
+      width: 240,
+      fixed: 'left',
+      ellipsis: false,
+      tools: { text: (r) => r.name },
+      ...externalColumnFilter<WarehouseHolderRow>({
+        kind: 'text',
+        title: isContractorTab ? 'Подрядчик' : 'ФИО',
+        placeholder: isContractorTab ? 'Часть названия…' : 'Фамилия или имя…',
+        value: q,
+        onApply: setQ,
+      }),
+      render: (_: unknown, r) => (
+        <div>
+          <Link
+            to={holderUrl(r.holder)}
+            style={{ fontWeight: 600 }}
+            onClick={(e) => {
+              e.stopPropagation();
+              rememberRow(tab, r.holder);
+            }}
+          >
+            {r.name}
+          </Link>
           {r.flag ? <HolderTags holder={r} /> : null}
-        </Space>
+        </div>
       ),
     },
     {
       title: (
         <HeaderHint
-          title="Объекты"
-          hint={`Объекты, где за ${isContractorTab ? 'подрядчиком' : 'ответственным'} что-то числится, и сколько позиций на каждом.`}
+          title="Позиций по объектам"
+          hint={`Объекты, где за ${isContractorTab ? 'подрядчиком' : 'ответственным'} что-то числится, и сколько разных позиций на каждом.`}
         />
       ),
       key: 'sites',
-      width: HOLDER_COL.sites,
-      render: (_: unknown, r: WarehouseHolderRow) =>
-        r.sites.length ? (
-          <Space size={4} wrap>
-            {r.sites.map((s) => (
-              <Tag key={s.id} title={s.name}>
-                {s.code} · {s.positions}
-              </Tag>
-            ))}
-          </Space>
-        ) : (
-          '—'
-        ),
+      ellipsis: false,
+      tools: { text: (r) => r.sites.map((s) => s.code) },
+      ...siteFilter<WarehouseHolderRow>(),
+      render: (_: unknown, r) => <SiteTags sites={r.sites} />,
     },
     {
       title: (
         <HeaderHint
-          title="Позиций на учёте"
-          hint="Сколько разных позиций числится на выбранную дату — это не количество материала. Нажмите на число, чтобы открыть список материалов."
+          title="Всего позиций"
+          hint="Сколько разных позиций числится на выбранную дату — это не количество материала."
         />
       ),
       key: 'positions',
-      width: HOLDER_COL.positions,
-      align: 'right' as const,
-      render: (_: unknown, r: WarehouseHolderRow) =>
-        r.positions ? (
-          <a
-            onClick={(e) => {
-              e.stopPropagation();
-              openHolder(r.holder);
-            }}
-          >
-            {r.positions}
-          </a>
-        ) : (
-          0
+      width: 130,
+      align: 'right',
+      sortDirections: ['descend', 'ascend'],
+      tools: { text: (r) => String(r.positions), sortValue: (r) => r.positions, filter: false },
+      render: (_: unknown, r) => <Typography.Text strong>{countRu(r.positions)}</Typography.Text>,
+    },
+    ...(['out', 'in'] as const).map((dir): ToolColumn<WarehouseHolderRow> => {
+      const list = (r: WarehouseHolderRow) => (dir === 'out' ? r.inTransitOut : r.inTransitIn);
+      return {
+        title: (
+          <HeaderHint
+            title={HOLDER_FILTER_TITLE[dir]!}
+            hint={
+              dir === 'out'
+                ? 'Перемещения от него: груз отгружен, получатель ещё не подтвердил приёмку. Пока груз в пути, он числится за отправителем.'
+                : 'Перемещения к нему: груз отгружен, но ещё не принят. До подтверждения приёмки он числится за отправителем.'
+            }
+          />
         ),
-    },
-    {
-      title: (
-        <HeaderHint
-          title="Отправлено (в пути)"
-          hint="Перемещения от него: груз отгружен, получатель ещё не подтвердил приёмку. Пока груз в пути, он числится за отправителем."
-        />
-      ),
-      key: 'out',
-      width: HOLDER_COL.out,
-      render: (_: unknown, r: WarehouseHolderRow) => (
-        <TransitCell list={r.inTransitOut} direction="out" onOpenTransfer={openTransfer} />
-      ),
-    },
-    {
-      title: (
-        <HeaderHint
-          title="Ожидается (в пути)"
-          hint="Перемещения к нему: груз отгружен, но ещё не принят. До подтверждения приёмки он числится за отправителем."
-        />
-      ),
-      key: 'in',
-      width: HOLDER_COL.in,
-      render: (_: unknown, r: WarehouseHolderRow) => (
-        <TransitCell list={r.inTransitIn} direction="in" onOpenTransfer={openTransfer} />
-      ),
-    },
+        key: dir,
+        width: 165,
+        sortDirections: ['descend', 'ascend'],
+        tools: { label: HOLDER_FILTER_TITLE[dir], text: (r) => yesNo(list(r).length), sortValue: (r) => list(r).length },
+        render: (_: unknown, r) => <TransitCell list={list(r)} direction={dir} onOpenTransfer={openTransfer} />,
+      };
+    }),
     {
       title: (
         <HeaderHint
           title="Последняя операция"
-          hint="Дата и вид последней записи на выбранную дату: приёмка, получено или передано по перемещению, загрузка остатков."
+          hint="Дата и вид последней записи на выбранную дату: приёмка, получено или передано по перемещению, загрузка остатков из 1С."
         />
       ),
       key: 'last',
-      width: HOLDER_COL.last,
-      render: (_: unknown, r: WarehouseHolderRow) =>
+      width: 180,
+      ellipsis: false,
+      sortDirections: ['descend', 'ascend'],
+      tools: {
+        label: HOLDER_FILTER_TITLE.last,
+        text: (r) => (r.lastMovementKind ? MOVE_KIND_LABEL[r.lastMovementKind] : null),
+        sortValue: (r) => r.lastMovementAt,
+      },
+      render: (_: unknown, r) =>
         r.lastMovementAt ? (
           <span>
             {mskDate(r.lastMovementAt)}
@@ -316,111 +394,182 @@ export default function WarehousesPage() {
     {
       title: (
         <HeaderHint
-          title="Учётка"
-          hint={`Есть ли ${isContractorTab ? 'у сотрудников подрядчика учётки' : 'у ответственного своя учётка'} на портале: тогда ${isContractorTab ? 'они сами видят' : 'он сам видит'} «Мои материалы» и ${isContractorTab ? 'оформляют' : 'оформляет'} перемещения. Включает учётку администратор в «Пользователях».`}
+          title="Учётная запись"
+          hint={`Есть ли ${isContractorTab ? 'у сотрудников подрядчика учётные записи' : 'у ответственного своя учётная запись'} на портале: тогда ${isContractorTab ? 'они сами видят' : 'он сам видит'} «Мои материалы» и ${isContractorTab ? 'оформляют' : 'оформляет'} перемещения. Включает её администратор в «Пользователях».`}
         />
       ),
       key: 'accounts',
-      width: HOLDER_COL.accounts,
-      render: (_: unknown, r: WarehouseHolderRow) => <AccountsCell accounts={r.accounts} />,
+      width: 140,
+      ellipsis: false,
+      sortDirections: ['descend', 'ascend'],
+      tools: {
+        label: HOLDER_FILTER_TITLE.accounts,
+        text: (r) => (r.accounts?.active ? 'Включена' : r.accounts?.inactive ? 'Не включена' : 'Нет'),
+        sortValue: (r) => (r.accounts?.active ?? 0) * 1000 + (r.accounts?.inactive ?? 0),
+      },
+      render: (_: unknown, r) => <AccountsCell accounts={r.accounts} />,
     },
   ];
 
-  const isPeriod = period.mode === 'period';
-  const itemColumns = [
-    {
-      title: 'Ответственный',
-      key: 'holder',
-      width: 220,
-      render: (_: unknown, r: WarehousePosition) => (
-        <a
-          onClick={(e) => {
-            e.stopPropagation();
-            openHolder(r.holder.holder);
-          }}
-        >
-          {r.holder.name}
-        </a>
-      ),
-    },
-    { title: 'Объект', key: 'site', width: 110, render: (_: unknown, r: WarehousePosition) => <span title={r.site.name}>{r.site.code}</span> },
-    {
-      title: 'Позиция',
-      key: 'name',
-      render: (_: unknown, r: WarehousePosition) => (
-        <div>
-          <a onClick={() => setTrail({ holder: r.holder.holder, key: r.key, name: r.name })}>{r.name}</a>
-          {r.inventoryNumber ? <Typography.Text type="secondary"> · инв. {r.inventoryNumber}</Typography.Text> : null}
-          {r.purpose ? <Tag style={{ marginLeft: 6 }}>{purposeLabel(r.purpose)}</Tag> : null}
-          <PositionMarks p={r} onOpenTransfer={openTransfer} />
-        </div>
-      ),
-    },
-    {
-      title: <HeaderHint title="Тип" hint={TYPE_COLUMN_HINT} />,
-      key: 'type',
-      width: TYPE_COLUMN_WIDTH,
-      render: (_: unknown, r: WarehousePosition) => <MaterialTypes types={r.types} />,
-    },
-    { title: 'Ед.', key: 'unit', width: 80, render: (_: unknown, r: WarehousePosition) => r.unit },
-    ...(isPeriod
-      ? [
-          { title: 'На начало', key: 'opening', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.opening) },
-          { title: 'Поступило', key: 'received', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.received) },
-          { title: 'Получено', key: 'in', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.transferIn) },
-          { title: 'Передано', key: 'out', width: 100, align: 'right' as const, render: (_: unknown, r: WarehousePosition) => qtyRu(r.transferOut) },
-          {
-            title: 'Корр. загрузкой',
-            key: 'corr',
-            width: 110,
-            align: 'right' as const,
-            render: (_: unknown, r: WarehousePosition) => (Number(r.correction) ? qtyRu(r.correction) : '—'),
-          },
-        ]
-      : []),
-    {
-      title: isPeriod ? 'На конец' : 'Числится',
-      key: 'qty',
-      width: 110,
-      align: 'right' as const,
-      render: (_: unknown, r: WarehousePosition) => (
-        <Typography.Text strong type={Number(r.qty) < 0 ? 'danger' : undefined}>
-          {qtyRu(r.qty)}
-          <StoredNote p={r} />
-        </Typography.Text>
-      ),
-    },
-  ];
-
-  const holdersData = holders.data;
   const itemsData = items.data;
+  const col = positionColumns<WarehousePosition>({
+    st,
+    counts: itemsData,
+    update,
+    pick: (r) => r,
+    defaultSort: 'site',
+    today: false,
+  });
+  const itemRowKey = (r: WarehousePosition) => `${r.holder.holder}|${r.site.id}|${r.key}`;
+  const holderFilter = externalColumnFilter<WarehousePosition>({
+    kind: 'values',
+    title: 'За кем числится',
+    options: (holderNames.data ?? [])
+      .filter((h) => !holderKind || (h.kind === 'mol') === (holderKind === 'mol'))
+      .map((h) => ({ value: h.holder, label: h.name })),
+    value: holderRefs,
+    loading: holderNames.isFetching && !holderNames.data,
+    onApply: (v) => update({ holder: toCsvIds(v), page: null }),
+  });
+  const itemColumns: ToolColumn<WarehousePosition>[] = [
+    {
+      ...col.name,
+      fixed: 'left',
+      render: (_: unknown, r) => (
+        <PositionName
+          p={r}
+          purpose
+          onOpen={() => setTrail({ holder: r.holder.holder, key: r.key, name: r.name })}
+          onOpenTransfer={openTransfer}
+        />
+      ),
+    },
+    {
+      title: 'За кем числится',
+      width: 220,
+      ellipsis: false,
+      ...col.sort('holder'),
+      ...holderFilter,
+      filterDropdownProps: { ...holderFilter.filterDropdownProps, onOpenChange: setHolderMenu },
+      render: (_: unknown, r) => (
+        <Link to={holderUrl(r.holder.holder)} onClick={() => rememberRow(tab, itemRowKey(r))}>
+          {r.holder.name}
+        </Link>
+      ),
+    },
+    {
+      title: 'Объект',
+      width: 125,
+      ...col.sort('site'),
+      ...siteFilter<WarehousePosition>(),
+      render: (_: unknown, r) => <span title={r.site.name}>{r.site.code}</span>,
+    },
+    col.type,
+    col.unit,
+    ...col.quantities,
+  ];
+
   const unmatched = itemsData?.unmatched ?? [];
 
-  return (
-    <StickyPageHeader
-      header={
-        <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
-          <Typography.Title level={3} style={{ margin: 0 }}>
-            Склады
-          </Typography.Title>
-          {startDate ? (
-            <Space>
-              <Typography.Text type="secondary">Учёт ведётся с {ruDay(startDate)}</Typography.Text>
-              {isAdmin ? (
-                <Button size="small" type="link" onClick={() => setStartOpen(true)}>
-                  изменить
-                </Button>
-              ) : null}
-            </Space>
-          ) : null}
-        </Space>
-      }
-    >
+  // ── что сужает список ─────────────────────────────────────────────────────
+  const listFilters = Object.entries(tools.filters).filter(([, v]) => v.length);
+  const chips: ActiveFilterChip[] =
+    tab === 'items'
+      ? [
+          ...(holderRefs.length
+            ? [
+                {
+                  key: 'holder',
+                  label: `За кем числится: ${holderRefs.map((h) => holderNames.data?.find((n) => n.holder === h)?.name ?? '…').join(', ')}`,
+                  onClear: () => update({ holder: null, page: null }),
+                },
+              ]
+            : []),
+          ...positionChips(st, update),
+        ]
+      : listFilters.map(([key, values]) => ({
+          key,
+          label: `${HOLDER_FILTER_TITLE[key] ?? SITE_FILTER_TITLE[key] ?? key}: ${values.join(', ').toLowerCase()}`,
+          onClear: () => update({ [`f_${key}`]: null, page: null }),
+        }));
+  const filtered =
+    siteIds.length > 0 || !!q || chips.length > 0 || (tab === 'items' && (positionsFiltered(st) || !!holderKind));
+  const reset = () => update({ ...POSITION_FILTERS_OFF, ...clearToolsPatch(params), site: null, hkind: null, holder: null });
+  const emptyText = (nothing: string, loaded: boolean) =>
+    !settings.isSuccess || (startDate && !loaded) ? ' ' : !startDate ? 'Учёт ещё не начат' : filtered ? NOTHING_FOUND : nothing;
+
+  const controls = (
+    <>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: wide ? 6 : 0, marginBottom: wide ? 0 : 12 }}>
+        <PeriodControl
+          value={period}
+          allowPeriod={tab === 'items'}
+          minDate={startDate}
+          onChange={(v) => update({ ...periodPatch(v), page: null })}
+        />
+        <FilterSelect
+          mode="multiple"
+          width={200}
+          popupWidth={300}
+          placeholder="Все объекты"
+          value={siteIds}
+          onChange={setSites}
+          loading={sites.isLoading}
+          options={siteOptions}
+        />
+        <DebouncedSearch
+          placeholder={{ items: 'Наименование', contractor: 'Подрядчик', sites: 'Код или название', mol: 'ФИО' }[tab]}
+          value={q}
+          onChange={setQ}
+          style={{ width: 200 }}
+        />
+        {tab === 'items' ? (
+          <>
+            <Select
+              allowClear
+              aria-label="Чьи позиции"
+              style={{ width: 150 }}
+              placeholder="Чьи: все"
+              value={holderKind}
+              onChange={(v?: 'mol' | 'contractor') => update({ hkind: v ?? null, holder: null, page: null })}
+              options={[
+                { value: 'mol', label: 'МОЛ (СУ-10)' },
+                { value: 'contractor', label: 'Подрядчики' },
+              ]}
+            />
+            <MaterialTypeSelect value={st.type} counts={itemsData?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} width={200} />
+          </>
+        ) : null}
+        <ResetFiltersButton onReset={reset} disabled={!filtered && !params.get('sort')} />
+        {isHoldersTab ? (
+          <div style={{ width: 330, marginInlineStart: wide ? 'auto' : undefined }}>
+            {isContractorTab ? (
+              <Select
+                showSearch
+                style={{ width: '100%' }}
+                placeholder="Открыть подрядчика, которого нет в списке"
+                optionFilterProp="label"
+                value={null}
+                loading={contractors.isLoading}
+                onChange={(id: string) => id && openHolder(`contractor:${id}`)}
+                options={(contractors.data?.items ?? []).map((c) => ({ value: c.id, label: c.name }))}
+              />
+            ) : (
+              <ResponsiblePersonSelect
+                value={null}
+                onChange={(id) => id && openHolder(`mol:${id}`)}
+                placeholder="Открыть МОЛ, которого нет в списке"
+              />
+            )}
+          </div>
+        ) : null}
+      </div>
+      <ActiveFilterChips items={chips} />
       {settings.isSuccess && !startDate ? (
         <Alert
           type="info"
           showIcon
-          style={{ marginBottom: 12 }}
+          style={{ marginTop: 8, marginBottom: wide ? 0 : 12 }}
           message="Учёт ещё не начат"
           description={
             isAdmin
@@ -436,80 +585,11 @@ export default function WarehousesPage() {
           }
         />
       ) : null}
-      <Tabs
-        activeKey={tab}
-        onChange={(k) => update({ tab: k === 'mol' ? null : k, q: null, page: null })}
-        items={[
-          { key: 'mol', label: 'Ответственные (МОЛ)' },
-          { key: 'contractor', label: 'Подрядчики' },
-          { key: 'sites', label: 'Объекты' },
-          { key: 'items', label: 'Все позиции' },
-        ]}
-      />
-      <Space wrap style={{ marginBottom: 12 }}>
-        <PeriodControl
-          value={period}
-          allowPeriod={tab === 'items'}
-          minDate={startDate}
-          onChange={(v) => update({ ...periodPatch(v), page: null })}
-        />
-        <FilterSelect
-          mode="multiple"
-          width={240}
-          placeholder="Все объекты"
-          value={siteIds}
-          onChange={(ids) => update({ site: toCsvIds(ids), page: null })}
-          loading={sites.isLoading}
-          options={siteOptions}
-        />
-        <DebouncedSearch
-          placeholder={{ items: 'Позиция', contractor: 'Подрядчик', sites: 'Код или название', mol: 'ФИО' }[tab]}
-          value={q}
-          onChange={(v) => update({ q: v || null, page: null })}
-          style={{ width: 260 }}
-        />
-        {tab === 'mol' ? (
-          <div style={{ width: 280 }}>
-            <ResponsiblePersonSelect
-              value={null}
-              onChange={(id) => id && openHolder(`mol:${id}`)}
-              placeholder="Открыть материалы МОЛ…"
-            />
-          </div>
-        ) : tab === 'contractor' ? (
-          <Select
-            showSearch
-            style={{ width: 280 }}
-            placeholder="Открыть материалы подрядчика…"
-            optionFilterProp="label"
-            value={null}
-            loading={contractors.isLoading}
-            onChange={(id: string) => id && openHolder(`contractor:${id}`)}
-            options={(contractors.data?.items ?? []).map((c) => ({ value: c.id, label: c.name }))}
-          />
-        ) : tab === 'items' ? (
-          <>
-            <Select
-              allowClear
-              aria-label="Чьи позиции"
-              style={{ width: 210 }}
-              placeholder="Чьи: все"
-              value={holderKind}
-              onChange={(v?: 'mol' | 'contractor') => update({ hkind: v ?? null, page: null })}
-              options={[
-                { value: 'mol', label: 'МОЛ (СУ-10)' },
-                { value: 'contractor', label: 'Подрядчики' },
-              ]}
-            />
-            <MaterialTypeSelect value={type} counts={itemsData?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} />
-          </>
-        ) : null}
-      </Space>
-      {unmatched.length ? (
+      {tab === 'items' && unmatched.length ? (
         <Alert
           type="warning"
           showIcon
-          style={{ marginBottom: 12 }}
+          style={{ marginTop: 8, marginBottom: wide ? 0 : 12 }}
           message={
             <span>
               В приёмках перемещений есть строки, не сопоставленные с заявкой — по ним остатки не перенесены:{' '}
@@ -522,106 +602,170 @@ export default function WarehousesPage() {
           }
         />
       ) : null}
-      {tab === 'sites' ? (
-        <WarehouseSitesTab
-          date={holderDate}
-          q={q}
-          siteIds={siteIds}
-          started={!!startDate}
-          canMove={canCreate && holderDate === mskToday()}
-          onMove={(siteId, from) => setForm({ fromSiteId: siteId, from })}
-          onOpenMaterials={(siteId, holder) =>
-            holder ? openHolder(holder, siteId) : update({ tab: 'items', site: siteId, q: null, hkind: null, page: null })
-          }
-        />
-      ) : tab === 'items' ? (
-        <ResponsiveTable<WarehousePosition>
-          items={itemsData?.items ?? []}
-          loading={items.isLoading}
-          rowKey={(r) => `${r.holder.holder}|${r.site.id}|${r.key}`}
-          columns={itemColumns}
-          scrollX={isPeriod ? 1550 : 1035}
-          emptyText={startDate ? 'Нет позиций' : 'Учёт ещё не начат'}
-          pagination={{
-            current: page,
-            pageSize: PAGE,
-            total: itemsData?.total ?? 0,
-            showSizeChanger: false,
-            showTotal: (t) => `Позиций: ${t}`,
-          }}
-          onChange={(p) => update({ page: p.current && p.current > 1 ? String(p.current) : null })}
-          cardRender={(r) => (
-            <div>
-              <Typography.Text strong>{r.name}</Typography.Text> — {qtyRu(r.qty)} {r.unit}
-              <div>
-                {r.holder.name} · {r.site.code}
-              </div>
-              {r.types.length ? <div>{r.types.map((t) => MATERIAL_TYPE_LABELS[t]).join(', ')}</div> : null}
-            </div>
-          )}
-        />
-      ) : (
-        <ResponsiveTable<WarehouseHolderRow>
-          items={holdersData?.items ?? []}
-          loading={holders.isLoading}
-          rowKey="holder"
-          columns={holderColumns}
-          scrollX={HOLDERS_MIN_WIDTH}
-          onRowClick={(r) => openHolder(r.holder)}
-          emptyText={startDate ? 'Ни у кого ничего не числится' : 'Учёт ещё не начат'}
-          pagination={{
-            current: page,
-            pageSize: PAGE,
-            total: holdersData?.total ?? 0,
-            showSizeChanger: false,
-            showTotal: (t) => `Всего: ${t}`,
-          }}
-          onChange={(p) => update({ page: p.current && p.current > 1 ? String(p.current) : null })}
-          cardRender={(r) => (
-            <div>
-              <Typography.Text strong>{r.name}</Typography.Text>
-              <div>
-                {r.positions} {plural(r.positions, 'позиция', 'позиции', 'позиций')} на учёте ·{' '}
-                {r.sites.map((s) => s.code).join(', ') || '—'}
-              </div>
-              {r.inTransitOut.length ? <div>Отправлено (в пути): {r.inTransitOut.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
-              {r.inTransitIn.length ? <div>Ожидается (в пути): {r.inTransitIn.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
-              {accountsText(r.accounts) ? (
+    </>
+  );
+
+  // Объект и дата переходят на другую вкладку, остальное у каждой своё.
+  const openTab = (next: typeof tab) => {
+    if (next !== tab) navigate(warehouseTabUrl(next));
+  };
+  const setPage = (p: number) => update({ page: p > 1 ? String(p) : null });
+
+  return (
+    <div className="mc-wh">
+      <StickyPageHeader
+        header={
+          <>
+            <WarehousesHeader
+              active={tab}
+              onTab={openTab}
+              startDate={startDate}
+              startAction={
+                isAdmin && startDate ? (
+                  <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => setStartOpen(true)}>
+                    изменить
+                  </Button>
+                ) : null
+              }
+            />
+            {wide ? controls : null}
+          </>
+        }
+      >
+        {wide ? null : (
+          <>
+            <WarehouseTabs active={tab} onTab={openTab} />
+            <div style={{ height: 12 }} />
+            {controls}
+          </>
+        )}
+        {settings.isError ? (
+          <LoadError what="настройки учёта" onRetry={() => void settings.refetch()} />
+        ) : tab === 'sites' ? (
+          <WarehouseSitesTab
+            date={holderDate}
+            q={q}
+            siteIds={siteIds}
+            started={!!startDate}
+            emptyText={emptyText}
+            siteFilter={siteFilter()}
+            tools={tools}
+            onTools={(...args) => update(toolsPatch(new Set(['site']), ...args))}
+            open={params.get('open')}
+            onOpen={(open) => update({ open })}
+            returned={returned}
+            canMove={canCreate && holderDate === mskToday()}
+            onMove={(siteId, from) => setForm({ fromSiteId: siteId, from })}
+            onOpenMaterials={(siteId, holder) =>
+              holder
+                ? openHolder(holder, siteId, siteId)
+                : navigate(`/warehouses?${patchAddress(new URLSearchParams(), { tab: 'items', site: siteId, date: params.get('date') })}`)
+            }
+          />
+        ) : tab === 'items' ? (
+          items.isError ? (
+            <LoadError what="позиции" onRetry={() => void items.refetch()} />
+          ) : (
+            <ResponsiveTable<WarehousePosition>
+              items={itemsData?.items ?? []}
+              loading={busy(items)}
+              rowKey={itemRowKey}
+              columns={itemColumns}
+              scrollX={tableWidth(itemColumns, 300)}
+              scrollToRow={returned}
+              rowClassName={(r) => (itemRowKey(r) === returned ? 'mc-wh-returned' : '')}
+              emptyText={emptyText('Нет позиций', !!itemsData)}
+              pagination={{
+                current: page,
+                pageSize: PAGE,
+                total: itemsData?.total ?? 0,
+                showSizeChanger: false,
+                showTotal: (t) => `Позиций: ${countRu(t)}`,
+                onChange: setPage,
+              }}
+              onChange={(_p, _f, sorter, extra) => {
+                if (extra.action !== 'sort') return;
+                const { key, order } = sortOf(sorter);
+                update({ sort: key, order, page: null });
+              }}
+              cardRender={(r) => (
                 <div>
-                  Учётка: <AccountsCell accounts={r.accounts} inline />
+                  <Typography.Text strong>{r.name}</Typography.Text> — {qtyRu(r.qty)} {r.unit}
+                  <div>
+                    {r.holder.name} · {r.site.code}
+                  </div>
+                  {r.types.length ? <div>{r.types.map((t) => MATERIAL_TYPE_LABELS[t]).join(', ')}</div> : null}
                 </div>
-              ) : null}
-            </div>
-          )}
-        />
-      )}
-      <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 12 }}>
-        Числится = остаток на начало (ноль или загрузка) + приёмки на человека или подрядчика + получено − передано
-        перемещениями. Вывоз с объекта и расход на работы остаток не уменьшают. Пока груз в пути, он числится на
-        отправителе.
-      </Typography.Text>
-      <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
-      {form ? (
-        <TransferFormModal
-          editing={null}
-          initial={form}
-          onClose={() => setForm(null)}
-          onSaved={(card) => {
-            setForm(null);
-            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-            void qc.invalidateQueries({ queryKey: transfersKeys.all });
-            message.success(
-              <span>
-                Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
-              </span>,
-            );
-          }}
-        />
-      ) : null}
-      {startOpen ? (
-        <StartDateModal current={startDate} onCancel={() => setStartOpen(false)} onOk={(d) => setStart(d)} />
-      ) : null}
-    </StickyPageHeader>
+              )}
+            />
+          )
+        ) : holders.isError ? (
+          <LoadError what={isContractorTab ? 'подрядчиков' : 'ответственных'} onRetry={() => void holders.refetch()} />
+        ) : (
+          <ResponsiveTable<WarehouseHolderRow>
+            // У каждой вкладки своя таблица: прокрутка подрядчиков не начинается с места МОЛ.
+            key={tab}
+            items={holders.data?.items ?? []}
+            loading={busy(holders)}
+            rowKey="holder"
+            columns={holderColumns}
+            autoColumnTools={{ total: holders.data?.total ?? 0, state: tools }}
+            scrollX={tableWidth(holderColumns, 210)}
+            scrollToRow={returned}
+            rowClassName={(r) => (r.holder === returned ? 'mc-wh-returned' : '')}
+            onRowClick={(r) => openHolder(r.holder)}
+            emptyText={emptyText('Ни у кого ничего не числится', !!holders.data)}
+            pagination={{
+              current: page,
+              pageSize: PAGE,
+              showSizeChanger: false,
+              showTotal: (t) => `${isContractorTab ? 'Подрядчиков' : 'Ответственных'}: ${countRu(t)}`,
+              onChange: setPage,
+            }}
+            onChange={(...args) => {
+              if (args[3].action !== 'paginate') update(toolsPatch(HOLDER_OWN_FILTERS, ...args));
+            }}
+            cardRender={(r) => (
+              <div>
+                <Typography.Text strong>{r.name}</Typography.Text>
+                <div>
+                  {r.positions} {plural(r.positions, 'позиция', 'позиции', 'позиций')} на учёте ·{' '}
+                  {r.sites.map((s) => s.code).join(', ') || '—'}
+                </div>
+                {r.inTransitOut.length ? <div>В пути, отправлено: {r.inTransitOut.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
+                {r.inTransitIn.length ? <div>В пути, к получению: {r.inTransitIn.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
+                {accountsText(r.accounts) ? (
+                  <div>
+                    Учётная запись: <AccountsCell accounts={r.accounts} inline />
+                  </div>
+                ) : null}
+              </div>
+            )}
+          />
+        )}
+        <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
+        {form ? (
+          <TransferFormModal
+            editing={null}
+            initial={form}
+            onClose={() => setForm(null)}
+            onSaved={(card) => {
+              setForm(null);
+              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+              void qc.invalidateQueries({ queryKey: transfersKeys.all });
+              message.success(
+                <span>
+                  Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+                </span>,
+              );
+            }}
+          />
+        ) : null}
+        {startOpen ? (
+          <StartDateModal current={startDate} onCancel={() => setStartOpen(false)} onOk={(d) => setStart(d)} />
+        ) : null}
+      </StickyPageHeader>
+    </div>
   );
 }
 

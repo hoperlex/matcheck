@@ -21,14 +21,25 @@ import type {
   DeliveryPurpose,
   MaterialType,
   WarehouseEntry,
+  WarehouseEntryKind,
+  WarehouseHistorySort,
   WarehouseHolder,
   WarehouseHolderAccounts,
   WarehouseHolderRow,
+  WarehouseOnly,
   WarehousePosition,
+  WarehousePositionSort,
   WarehouseTransit,
   WarehouseTypeFilter,
 } from '@matcheck/contracts';
-import { MATERIAL_TYPES, WAREHOUSE_TYPE_FILTERS } from '@matcheck/contracts';
+import {
+  DELIVERY_PURPOSE_LABELS,
+  MATERIAL_TYPE_LABELS,
+  MATERIAL_TYPES,
+  WAREHOUSE_TYPE_FILTERS,
+  WarehouseEntryKindSchema,
+} from '@matcheck/contracts';
+import { expenseNameSql } from '../expenses/line-expense-sql.js';
 import { movementsLateral, recipientSql, senderSql } from '../transfers/movements.js';
 import type { DbOrTx } from '../transfers/service.js';
 import { holderRef, parseHolder, positionKeyOf, positionKeySql, type HolderRef } from './key.js';
@@ -121,6 +132,14 @@ function entryFilter(f: LedgerFilter, alias = 'e'): SQL {
 const TRANSFER_KEY = sql`COALESCE(ti.source_key, ${positionKeyOf('ti')})`;
 
 /**
+ * Строка приёмки — услуга доставки, перевозки, погрузки или разгрузки: материалом не
+ * является и ни за кем не числится (решение владельца 23.12.2026). Отсекается здесь, в
+ * приходе книги, — тогда список, подбор для заявки, история и проверка остатка считают
+ * одинаково. В самой приёмке и УПД строка остаётся.
+ */
+const IS_SERVICE = expenseNameSql(sql`di.name_raw`, ['delivery', 'loading']);
+
+/**
  * CTE книги: uploads_h (заголовки загрузок — для опорных точек) и entries (записи).
  * Возвращает фрагмент «uploads_h AS (…), entries AS (…)» без WITH.
  */
@@ -157,6 +176,7 @@ export function ledgerCtes(f: LedgerFilter): SQL {
          AND d.arrived_at >= ${ts(f.start)} AND d.arrived_at < ${ts(f.end)}
          AND ${receiptHolderFilter(f)}
          AND COALESCE(di.qty_actual, di.qty_planned) IS NOT NULL
+         AND ${IS_SERVICE} IS NOT TRUE
     ),
     con_map AS (
       -- Операционный подрядчик → справочник по нормализованному ИНН. Совпадение должно
@@ -296,7 +316,9 @@ export function storedCtes(boundary: Date): SQL {
       ) x
      GROUP BY holder, site_id, key, at
   ),
-  stored_bal AS (
+  -- MATERIALIZED: при единственной ссылке (режим периода) PostgreSQL раскрыл бы расчёт в
+  -- подзапрос и повторял его на каждую строку страницы (8 мс на строку).
+  stored_bal AS MATERIALIZED (
     SELECT holder, site_id, key,
            LEAST(sum(moved), min(loaded + since) FILTER (WHERE is_load)) AS stored
       FROM (SELECT e.*, sum(e.moved) OVER (PARTITION BY e.holder, e.site_id, e.key ORDER BY e.at DESC) AS since
@@ -372,9 +394,16 @@ export type PositionsParams = LedgerFilter & {
   assetsOnly?: boolean;
   type?: WarehouseTypeFilter;
   includeZero?: boolean;
+  units?: string[];
+  /** Условия по количеству. Неприменимые к режиму (нет такого столбца) не действуют. */
+  only?: WarehouseOnly[];
+  sort?: WarehousePositionSort;
+  order?: SortOrder;
   limit: number;
   offset: number;
 };
+
+export type SortOrder = 'asc' | 'desc';
 
 type PositionRow = {
   holder: string;
@@ -400,7 +429,6 @@ type PositionRow = {
   reserved: string | null;
   reserved_stored: string | null;
   stored: string | null;
-  total: number;
 };
 
 type WarehouseTransitRaw = Omit<WarehouseTransit, 'counterSite' | 'qty'> & {
@@ -511,10 +539,127 @@ export type TypeCount = { type: WarehouseTypeFilter; positions: number };
 /** Нулевые счётчики «Типа» — учёт не начат. */
 export const NO_TYPE_COUNTS: TypeCount[] = WAREHOUSE_TYPE_FILTERS.map((type) => ({ type, positions: 0 }));
 
+export type UnitCount = { unit: string; positions: number };
+export type SiteTotal = { siteId: string; positions: number };
+
+// ─── Сортировка и условия по количеству ─────────────────────────────────────
+//
+// Пометки (в заявках, занято) и имена держателей для сортировки нужны у ВСЕХ строк, а не
+// у страницы. Соединять их с позициями по ключу нельзя (вложенные циклы), подзапрос на
+// каждую строку — тоже. Поэтому они собраны в один объект jsonb «ключ → значение»: поиск
+// по нему почти бесплатный и от плана запроса не зависит.
+
+const POSITION_ID = sql`(k.holder || '|' || k.site_id || '|' || k.key)`;
+const RESERVED = sql`COALESCE(((SELECT m FROM reserved_map) ->> ${POSITION_ID})::numeric, 0)`;
+/** «Доступно к перемещению» — то же, что free.available в toPosition. */
+const AVAILABLE = sql`(k.qty - COALESCE(((SELECT m FROM busy_map) ->> ${POSITION_ID})::numeric, 0))`;
+/** Поправка при загрузке — то же, что correction в toPosition. */
+const CORRECTION = sql`(k.qty - k.opening - k.received - k.transfer_in + k.transfer_out)`;
+
+const RESERVED_MAP = sql`reserved_map AS (
+    SELECT jsonb_object_agg(holder || '|' || site_id || '|' || key, qty) AS m FROM reserved
+  )`;
+/** Занято из «числится»: на хранении, в пути и в заявках (часть с хранения — один раз). */
+const BUSY_MAP = sql`busy_map AS (
+    SELECT jsonb_object_agg(id, busy) AS m
+      FROM (SELECT holder || '|' || site_id || '|' || key AS id, sum(q) AS busy
+              FROM (SELECT holder, site_id, key, stored AS q FROM stored_bal
+                    UNION ALL
+                    SELECT holder, site_id, key, CASE WHEN stored THEN 0 ELSE qty END FROM transit
+                    UNION ALL
+                    SELECT holder, site_id, key, qty - stored FROM reserved) x
+             GROUP BY 1) y
+  )`;
+const HOLDER_NAMES = sql`holder_names AS (
+    SELECT jsonb_object_agg(h.holder, lower(COALESCE(rp.full_name, cc.name, c.name))) AS m
+      FROM (SELECT DISTINCT holder, split_part(holder, ':', 1) AS kind, split_part(holder, ':', 2)::uuid AS id
+              FROM pos) h
+      LEFT JOIN responsible_persons rp ON h.kind = 'mol' AND rp.id = h.id
+      LEFT JOIN customer_counterparties cc ON h.kind = 'contractor' AND cc.id = h.id
+      LEFT JOIN counterparties c ON h.kind = 'contractor_op' AND c.id = h.id
+  )`;
+
+/** Место значения в списке, упорядоченном по подписям на экране; пустые — NULL (внизу). */
+function labelRank<T extends string>(labels: Record<T, string>, codes: readonly T[], cond: (code: T) => SQL): SQL {
+  const byLabel = [...codes].sort((a, b) => labels[a].localeCompare(labels[b], 'ru'));
+  // Позиция с двумя типами стоит по первому показанному — в порядке codes.
+  return sql`CASE ${sql.join(
+    codes.map((c) => sql`WHEN ${cond(c)} THEN ${sql.raw(String(byLabel.indexOf(c)))}`),
+    sql` `,
+  )} END`;
+}
+
+/** Выражение столбца; undefined — в этом режиме такого столбца нет. */
+function sortExpr(sort: WarehousePositionSort, p: PositionsParams): SQL | undefined {
+  const period = p.from !== undefined;
+  switch (sort) {
+    case 'name':
+      return sql`lower(k.name)`;
+    case 'type':
+      return labelRank(MATERIAL_TYPE_LABELS, MATERIAL_TYPES, typeCond);
+    case 'unit':
+      return sql`NULLIF(lower(k.unit), '')`;
+    case 'purpose':
+      return labelRank(
+        DELIVERY_PURPOSE_LABELS,
+        Object.keys(DELIVERY_PURPOSE_LABELS) as DeliveryPurpose[],
+        (c) => sql`k.purpose = ${c}`,
+      );
+    case 'holder':
+      return sql`(SELECT m FROM holder_names) ->> k.holder`;
+    case 'site':
+      return sql`s.code`;
+    case 'qty':
+      return sql`k.qty`;
+    // Ноль на экране — прочерк, поэтому внизу.
+    case 'reserved':
+      return p.current ? sql`NULLIF(${RESERVED}, 0)` : undefined;
+    case 'available':
+      return p.current ? AVAILABLE : undefined;
+    case 'opening':
+      return period ? sql`k.opening` : undefined;
+    case 'received':
+      return period ? sql`k.received` : undefined;
+    case 'transferIn':
+      return period ? sql`k.transfer_in` : undefined;
+    case 'transferOut':
+      return period ? sql`k.transfer_out` : undefined;
+    case 'correction':
+      return period ? sql`NULLIF(${CORRECTION}, 0)` : undefined;
+  }
+}
+
+/** Условия по количеству: знак остатка — «или», остальные — «и». */
+function onlyConds(only: readonly WarehouseOnly[], p: PositionsParams): SQL[] {
+  const has = (o: WarehouseOnly) => only.includes(o);
+  const out: SQL[] = [];
+  if (has('positive') && has('negative')) out.push(sql`k.qty <> 0`);
+  else if (has('positive')) out.push(sql`k.qty > 0`);
+  else if (has('negative')) out.push(sql`k.qty < 0`);
+  if (p.current) {
+    if (has('reserved')) out.push(sql`${RESERVED} > 0`);
+    if (has('available')) out.push(sql`${AVAILABLE} > 0`);
+  }
+  if (p.from !== undefined) {
+    if (has('received')) out.push(sql`k.received <> 0`);
+    if (has('transferIn')) out.push(sql`k.transfer_in <> 0`);
+    if (has('transferOut')) out.push(sql`k.transfer_out <> 0`);
+    if (has('correction')) out.push(sql`${CORRECTION} <> 0`);
+  }
+  return out;
+}
+
 export async function loadPositions(
   ex: Exec,
   p: PositionsParams,
-): Promise<{ items: WarehousePosition[]; total: number; sites: SitePositions[]; typeCounts: TypeCount[] }> {
+): Promise<{
+  items: WarehousePosition[];
+  total: number;
+  sites: SitePositions[];
+  typeCounts: TypeCount[];
+  unitCounts: UnitCount[];
+  siteTotals: SiteTotal[];
+}> {
   const period = p.from !== undefined;
   // Запись входит в остаток на момент B: строка действующей загрузки или движение после неё.
   const inBalance = (anchor: string, boundary: Date) => {
@@ -565,7 +710,9 @@ export async function loadPositions(
   ctes.push(storedCtes(p.end));
   ctes.push(transitCte(p));
   ctes.push(shortageCte(p));
-  if (p.current) ctes.push(reservedCte(p));
+  // Неиспользованные CTE PostgreSQL не вычисляет — карты добавляются всегда.
+  if (p.current) ctes.push(reservedCte(p), RESERVED_MAP, BUSY_MAP);
+  ctes.push(HOLDER_NAMES);
 
   const where: SQL[] = [period ? sql`(k.in_end OR k.in_from OR k.moved)` : sql`k.in_end`];
   if (p.holderKind === 'mol') where.push(sql`k.holder LIKE 'mol:%'`);
@@ -584,10 +731,27 @@ export async function loadPositions(
     );
   }
 
-  // Фильтр «Тип» — отдельно: счётчики по типам считаются при остальных фильтрах.
-  const whereList = [...where];
-  if (p.assetsOnly) whereList.push(typeCond('asset'));
-  if (p.type) whereList.push(typeCond(p.type));
+  if (p.only?.length) where.push(...onlyConds(p.only, p));
+
+  // Фильтры «Тип» и «Единица» — отдельно: счётчики каждого считаются при остальных фильтрах.
+  const typeConds: SQL[] = [];
+  if (p.assetsOnly) typeConds.push(typeCond('asset'));
+  if (p.type) typeConds.push(typeCond(p.type));
+  const unitConds: SQL[] = p.units?.length ? [sql`k.unit = ANY(${textArr(p.units)})`] : [];
+  const all = (conds: SQL[]) => (conds.length ? sql.join(conds, sql` AND `) : sql`true`);
+
+  // Прежний порядок целиком — он же хвост любой сортировки: без него равные строки
+  // повторялись бы или пропадали между страницами. У одного держателя список сгруппирован
+  // по объектам, поэтому объект всегда первый.
+  const by = p.sort ? sortExpr(p.sort, p) : undefined;
+  const orderBy = sql.join(
+    [
+      ...(by && p.holder ? [sql`s.code`] : []),
+      ...(by ? [sql`${by} ${sql.raw(p.order === 'desc' ? 'DESC' : 'ASC')} NULLS LAST`] : []),
+      sql`s.code, lower(k.name), k.key, k.holder, k.site_id`,
+    ],
+    sql`, `,
+  );
 
   const q = sql`
     WITH ${sql.join(ctes, sql`, `)}
@@ -623,21 +787,32 @@ export async function loadPositions(
                ? sql`(SELECT sum(x.stored) FROM reserved x
                        WHERE x.holder = k.holder AND x.site_id = k.site_id AND x.key = k.key)::text`
                : sql`NULL::text`
-           } AS reserved_stored,
-           count(*) OVER () AS total
+           } AS reserved_stored
       FROM pos k JOIN sites s ON s.id = k.site_id
-     WHERE ${sql.join(whereList, sql` AND `)}
-     ORDER BY s.code, lower(k.name), k.key, k.holder
+     WHERE ${all([...where, ...typeConds, ...unitConds])}
+     ORDER BY ${orderBy}
      LIMIT ${p.limit} OFFSET ${p.offset}`;
 
+  // Счётчики «Типа» и «Единицы» (каждый — без своего фильтра) и строк списка по объектам.
   const countsQ = sql`
-    WITH ${sql.join(ctes, sql`, `)}
+    WITH ${sql.join(ctes, sql`, `)},
+    base AS (
+      SELECT k.site_id, k.unit, (${all(typeConds)}) AS type_ok, (${all(unitConds)}) AS unit_ok, ${sql.join(
+        WAREHOUSE_TYPE_FILTERS.map((t) => sql`COALESCE(${typeCond(t)}, false) AS ${sql.raw(t)}`),
+        sql`, `,
+      )}
+        FROM pos k
+       WHERE ${all(where)}
+    )
     SELECT ${sql.join(
-      WAREHOUSE_TYPE_FILTERS.map((t) => sql`count(*) FILTER (WHERE ${typeCond(t)})::int AS ${sql.raw(t)}`),
+      WAREHOUSE_TYPE_FILTERS.map((t) => sql`count(*) FILTER (WHERE unit_ok AND ${sql.raw(t)})::int AS ${sql.raw(t)}`),
       sql`, `,
-    )}
-      FROM pos k
-     WHERE ${sql.join(where, sql` AND `)}`;
+    )},
+           (SELECT json_agg(x) FROM (SELECT unit, count(*)::int AS positions FROM base
+                                      WHERE type_ok GROUP BY unit) x) AS units,
+           (SELECT json_agg(x) FROM (SELECT site_id AS "siteId", count(*)::int AS positions FROM base
+                                      WHERE type_ok AND unit_ok GROUP BY site_id) x) AS sites
+      FROM base`;
 
   const sitesQ = sql`
     WITH ${ledgerCtes(p)}, ${anchorsCte('anchors_end', p.end)},
@@ -652,13 +827,17 @@ export async function loadPositions(
   const [list, siteRows, [counts]] = await Promise.all([
     rows<PositionRow>(ex, q),
     rows<SitePositions>(ex, sitesQ),
-    rows<Record<WarehouseTypeFilter, number>>(ex, countsQ),
+    rows<Record<WarehouseTypeFilter, number> & { units: UnitCount[] | null; sites: SiteTotal[] | null }>(ex, countsQ),
   ]);
+  const siteTotals = counts?.sites ?? [];
   const names = await loadHolderNames(ex, [...new Set(list.map((r) => r.holder))]);
   const items = list.map((r) => toPosition(r, names, period, p.current));
   return {
     items,
-    total: Number(list[0]?.total ?? 0),
+    // Не из строк страницы: за последней страницей их нет, а позиции есть.
+    total: siteTotals.reduce((sum, x) => sum + x.positions, 0),
+    siteTotals,
+    unitCounts: (counts?.units ?? []).sort((a, b) => a.unit.localeCompare(b.unit, 'ru')),
     sites: siteRows.map((s) => ({ ...s, positions: Number(s.positions) })),
     typeCounts: WAREHOUSE_TYPE_FILTERS.map((type) => ({ type, positions: Number(counts?.[type] ?? 0) })),
   };
@@ -1177,9 +1356,10 @@ function shippedCte(f: LedgerFilter): SQL {
   )`;
 }
 
-function entriesUnionSql(f: LedgerFilter, opts: { from?: Date; q?: string }): SQL {
+function entriesUnionSql(f: LedgerFilter, opts: { from?: Date; q?: string; kinds?: WarehouseEntryKind[] }): SQL {
   const conds: SQL[] = [sql`true`];
   if (opts.from) conds.push(sql`u.at >= ${ts(opts.from)}`);
+  if (opts.kinds?.length) conds.push(sql`u.kind = ANY(${textArr(opts.kinds)})`);
   if (opts.q) conds.push(sql`u.name ILIKE ${'%' + opts.q.replace(/[\\%_]/g, (c) => '\\' + c) + '%'}`);
   return sql`
     WITH ${ledgerCtes(f)}, ${shippedCte(f)},
@@ -1243,12 +1423,34 @@ async function toEntries(ex: Exec, list: EntryRow[]): Promise<WarehouseEntry[]> 
   }));
 }
 
+const HISTORY_SORTS: Record<WarehouseHistorySort, SQL> = {
+  at: sql`u.at`,
+  site: sql`s.code`,
+  name: sql`lower(u.name)`,
+  // Порядок операций — как в списке фильтра.
+  kind: sql`array_position(${textArr(WarehouseEntryKindSchema.options)}, u.kind)`,
+  // Как на экране: у сдачи на хранение и возврата — сколько сдали или забрали.
+  qty: sql`(CASE WHEN u.kind = 'storage' THEN u.stored ELSE u.qty END)`,
+};
+
 export async function loadHistory(
   ex: Exec,
-  f: LedgerFilter & { from?: Date; q?: string; limit: number; offset: number },
+  f: LedgerFilter & {
+    from?: Date;
+    q?: string;
+    kinds?: WarehouseEntryKind[];
+    sort?: WarehouseHistorySort;
+    order?: SortOrder;
+    limit: number;
+    offset: number;
+  },
 ): Promise<{ items: WarehouseEntry[]; total: number }> {
-  const q = sql`${entriesUnionSql(f, { from: f.from, q: f.q })}
-     ORDER BY u.at DESC, u.kind, u.name
+  const by = f.sort
+    ? sql`${HISTORY_SORTS[f.sort]} ${sql.raw(f.order === 'desc' ? 'DESC' : 'ASC')} NULLS LAST, `
+    : sql``;
+  const q = sql`${entriesUnionSql(f, { from: f.from, q: f.q, kinds: f.kinds })}
+     ORDER BY ${by}u.at DESC, u.kind, u.name, u.key, u.site_id, u.qty, u.stored,
+              u.delivery_id, u.transfer_id, u.shipment_id
      LIMIT ${f.limit} OFFSET ${f.offset}`;
   const list = await rows<EntryRow>(ex, q);
   return { items: await toEntries(ex, list), total: Number(list[0]?.total ?? 0) };

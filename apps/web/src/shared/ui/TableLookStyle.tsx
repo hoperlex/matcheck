@@ -29,6 +29,57 @@ const ACCENT = '#1677ff';
 const DANGER = '#ff4d4f';
 const ZEBRA = 'rgba(9, 9, 11, 0.025)';
 
+/**
+ * «Склады» (`mc-wh` — на странице и её боковых окнах): таблицы читают подолгу и сверяют
+ * числа, поэтому подписи крупнее, обычными буквами и тёмные, между столбцами есть воздух.
+ * Только от 1024 px: на узком экране вид прежний.
+ */
+const WH = `.mc-wh ${T}`;
+const WAREHOUSES = `
+@media (min-width: 1024px) {
+  ${WH} .ant-table-thead > tr > th.ant-table-cell {
+    font-size: 14px;
+    text-transform: none;
+    letter-spacing: normal;
+    color: ${TEXT};
+  }
+  ${WH} .ant-table-thead > tr > th.ant-table-cell,
+  ${WH} .ant-table-tbody > tr.ant-table-row > td { padding-inline: 12px; }
+  ${WH} .ant-table-thead > tr > th.ant-table-selection-column,
+  ${WH} .ant-table-tbody > tr.ant-table-row > td.ant-table-selection-column { padding-inline: 8px; }
+  ${WH} .ant-table-column-sorter,
+  ${WH} .ant-table-thead .ant-table-filter-trigger { opacity: 0.55; }
+  ${WH} .ant-table-tbody { font-size: 14px; font-variant-numeric: tabular-nums; }
+  .mc-wh .ant-tag { font-size: 13px; }
+  ${WH} .ant-table-tbody .ant-tag { font-size: 13px; font-weight: 500; line-height: 20px; }
+}
+/* Строка объекта остаётся на виду, пока прокручиваются его позиции. */
+${WH} .ant-table-tbody > tr.mc-wh-group > td {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #eef3fb;
+}
+.mc-wh-group-label { position: sticky; left: 12px; display: inline-flex; align-items: center; gap: 8px; }
+/* Строка, из которой человек вернулся, — подсвечена, пока её не заметят. */
+${WH} .ant-table-tbody > tr.mc-wh-returned > td { animation: mc-wh-returned 3s ease-out; }
+@keyframes mc-wh-returned { from { background-color: #bae0ff; } }
+/* Прилипшая шапка страницы опускается на отступ Content и накрывала бы рамку таблицы. */
+@media (min-width: 1024px) {
+  .mc-wh .ant-table-wrapper.mc-rt { margin-top: 12px; }
+  .mc-wh .ant-table-wrapper.mc-rt .ant-table-wrapper { margin-top: 0; }
+  /* Место под этот отступ — из полей строки со страницами: у неё их 16 + 16. */
+  .mc-wh .ant-table-wrapper .ant-table-pagination.ant-pagination { margin: 10px 0 6px !important; }
+}
+/* Вкладки раздела — в одной строке с заголовком, без отступа и линии под ними. */
+.mc-wh .mc-wh-tabs > .ant-tabs-nav { margin: 0; }
+.mc-wh .mc-wh-tabs > .ant-tabs-nav::before { border-bottom: 0; }
+.mc-wh .mc-wh-tabs .ant-tabs-tab { padding: 6px 0; }
+/* «3 109 · 15 МОЛ»: числа столбца стоят друг под другом. */
+.mc-wh-count { display: inline-block; min-width: 46px; text-align: right; font-weight: 600; }
+.mc-wh-note { font-size: 13px; color: ${TEXT_MUTED}; }
+`;
+
 const CSS = `
 /* ── рамка ───────────────────────────────────────────────────────────── */
 .ant-table-wrapper .ant-table-container {
@@ -309,5 +360,5 @@ ${T} td.mc-col-actions .ant-btn.ant-btn-icon-only.ant-btn-dangerous:not(:disable
 `;
 
 export function TableLookStyle() {
-  return <style>{CSS}</style>;
+  return <style>{CSS + WAREHOUSES}</style>;
 }

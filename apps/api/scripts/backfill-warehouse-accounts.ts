@@ -13,8 +13,9 @@
  *   3. повторный dry-run должен показать 0 строк.
  *
  * Запуск на бою:
+ * (--user — владелец каталога, matcheck: пользователю образа node он закрыт, без ключа — EACCES)
  *   docker compose -f infra/docker-compose.prod.yml run --rm --no-deps -T \
- *     -v /srv/matcheck/tmp:/data matcheck-api node_modules/.bin/tsx scripts/backfill-warehouse-accounts.ts \
+ *     --user 992:986 -v /srv/matcheck/tmp:/data matcheck-api node_modules/.bin/tsx scripts/backfill-warehouse-accounts.ts \
  *     --file /data/ostatki-1c-2026-12-22.xlsx --as-of 2026-12-22
  *
  * Флаги: --lock-timeout-ms <мс> — сколько ждать блокировок (по умолчанию 10000).

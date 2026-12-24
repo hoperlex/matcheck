@@ -56,6 +56,16 @@ const collator = new Intl.Collator('ru', { sensitivity: 'base', numeric: true })
 
 type Filters = Record<string, FilterValue | null>;
 
+/**
+ * Сортировка и фильтры, которые держит страница (например, в адресе): тогда они переживают
+ * уход из раздела и возврат. Без него состояние живёт в самой таблице.
+ */
+export type ColumnToolsState = {
+  sort: { key: string; order: 'ascend' | 'descend' } | null;
+  /** Ключ колонки → выбранные значения окна фильтра. */
+  filters: Readonly<Record<string, readonly string[]>>;
+};
+
 function dataIndexOf<T>(col: Column<T>): string | readonly (string | number)[] | undefined {
   const di = (col as { dataIndex?: unknown }).dataIndex;
   if (typeof di === 'string' || typeof di === 'number') return String(di);
@@ -300,6 +310,7 @@ export function buildColumnTools<T extends object>(
   columns: readonly ToolColumn<T>[],
   items: readonly T[],
   filters: Filters,
+  state?: ColumnToolsState,
 ): Column<T>[] {
   const prepared = columns.map((col, i) => prepare(col, i, items));
 
@@ -312,6 +323,11 @@ export function buildColumnTools<T extends object>(
     if (p.sort) {
       next.sorter = (a: T, b: T, order?: SortOrder) =>
         compareCells(p.sortKeyOf(a), p.sortKeyOf(b), order);
+      if (state) next.sortOrder = state.sort?.key === p.key ? state.sort.order : null;
+    }
+    if (state && p.filter) {
+      const value = state.filters[p.key];
+      next.filteredValue = value?.length ? [...value] : null;
     }
     const title =
       (col.tools || undefined)?.label ?? (typeof col.title === 'string' ? col.title : p.key);
@@ -344,15 +360,21 @@ export function useColumnTools<T extends object>({
   columns,
   items,
   enabled,
+  state,
 }: {
   columns: readonly ToolColumn<T>[];
   items: readonly T[];
   enabled: boolean;
+  /** Сортировку и фильтры держит страница; без него — сама таблица. */
+  state?: ColumnToolsState;
 }): { columns: Column<T>[]; onChange: NonNullable<TableProps<T>['onChange']> } {
   const [filters, setFilters] = useState<Filters>({});
   const built = useMemo(
-    () => (enabled ? buildColumnTools(columns, items, filters) : columns.map(stripTools)),
-    [enabled, columns, items, filters],
+    () =>
+      enabled
+        ? buildColumnTools(columns, items, (state?.filters as Filters | undefined) ?? filters, state)
+        : columns.map(stripTools),
+    [enabled, columns, items, filters, state],
   );
   const onChange = useCallback<NonNullable<TableProps<T>['onChange']>>((_p, f) => {
     setFilters(f as Filters);

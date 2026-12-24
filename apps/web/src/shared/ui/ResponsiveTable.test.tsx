@@ -264,6 +264,18 @@ describe('ResponsiveTable: сортировка и фильтр в колонк�
     expect(container.textContent).not.toContain('Показаны первые');
   });
 
+  it('состояние снаружи: порядок и фильтр — из state, щелчок меняет только через onChange', () => {
+    const onChange = vi.fn();
+    const state = { sort: { key: 'name', order: 'descend' as const }, filters: { city: ['Москва'] } };
+    const { container } = cityTable({ autoColumnTools: { total: 3, state }, onChange });
+    expect(shownNames(container)).toEqual(['Гамма', 'Бета']);
+    expect(th(container, 'Название').getAttribute('aria-sort')).toBe('descending');
+    fireEvent.click(th(container, 'Город'));
+    expect(onChange.mock.calls[0]![2]).toMatchObject({ columnKey: 'city', order: 'ascend' });
+    // Страница состояние не поменяла — таблица прежняя.
+    expect(shownNames(container)).toEqual(['Гамма', 'Бета']);
+  });
+
   it('без autoColumnTools — как раньше', () => {
     const { container } = cityTable({ autoColumnTools: undefined });
     expect(container.querySelector('.ant-table-filter-trigger')).toBeNull();
@@ -329,5 +341,29 @@ describe('ResponsiveTable: строки сверх страницы и коло�
     expect(cells[0]!.textContent).toBe('скобка');
     expect(cells[1]!.querySelector('input[type="checkbox"]')).not.toBeNull();
     expect(cells[2]!.textContent).toContain('Приёмка 51');
+  });
+});
+
+describe('ResponsiveTable: узкий экран', () => {
+  const width = window.innerWidth;
+  afterEach(() => {
+    window.innerWidth = width;
+  });
+
+  it('карточки; с mobileTable — таблица с галочками, без закреплённых колонок', () => {
+    window.innerWidth = 800;
+    const cards = cityTable();
+    expect(cards.container.querySelector('table')).toBeNull();
+    cleanup();
+    const { container } = cityTable({
+      mobileTable: true,
+      rowSelection: { selectedRowKeys: [], onChange: () => undefined, fixed: true },
+      columns: [{ title: 'Название', dataIndex: 'name', fixed: 'left', width: 300 }],
+      scrollX: 900,
+    });
+    expect(container.querySelectorAll('tbody input[type=checkbox]').length).toBeGreaterThan(0);
+    expect(container.querySelector('.ant-table-cell-fix-left')).toBeNull();
+    // Своей вертикальной прокрутки нет — листает страница.
+    expect(container.querySelector('.ant-table-body')).toBeNull();
   });
 });

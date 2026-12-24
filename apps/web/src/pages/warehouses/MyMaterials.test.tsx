@@ -53,6 +53,8 @@ const meResponse = (): WarehouseHolderResponse => ({
   ],
   total: 1,
   typeCounts: [{ type: 'low_value', positions: 1 }],
+  unitCounts: [{ unit: 'шт', positions: 1 }],
+  siteTotals: [{ siteId: SA.id, positions: 1 }],
   unmatched: [],
   anchor: null,
 });
@@ -146,6 +148,9 @@ describe('«Мои материалы» под «Пользователем»', 
     expect(screen.queryByText('Загрузить остатки')).toBeNull();
     expect(screen.queryByText('История загрузок')).toBeNull();
     expect(screen.queryByText('Склады')).toBeNull();
+    // Ни вкладок раздела, ни возврата в список: раздел «Склады» ему закрыт.
+    expect(screen.queryByText('К списку')).toBeNull();
+    expect(screen.queryByRole('tab', { name: 'Подрядчики' })).toBeNull();
     const foreign = gets.filter(
       (p) => !p.startsWith('/warehouses/me') && !p.startsWith('/transfers'),
     );
@@ -158,7 +163,7 @@ describe('«Мои материалы» под «Пользователем»', 
     await waitFor(() => expect(screen.getByText(/Переместить выбранное/)).toBeTruthy());
     fireEvent.click(screen.getByRole('tab', { name: 'Перемещения' }));
     await waitFor(() => expect(gets.some((p) => p.startsWith('/transfers?'))).toBe(true));
-    expect(screen.getByText('Текущих заявок нет')).toBeTruthy();
+    expect(await screen.findByText('Текущих заявок нет')).toBeTruthy();
   });
 });
 
@@ -166,7 +171,7 @@ describe('«Мои материалы» без привязки', () => {
   it('заголовок «Мои материалы», подсказка, таблица без «Учёт ещё не начат»', async () => {
     flags.notBound = true;
     renderMe();
-    expect(await screen.findByText(/Учётка не привязана к МОЛ или подрядчику/)).toBeTruthy();
+    expect(await screen.findByText(/Учётная запись не привязана к МОЛ или подрядчику/)).toBeTruthy();
     expect(screen.getByText('Мои материалы')).toBeTruthy();
     expect(screen.queryByText('…')).toBeNull();
     expect(screen.getByText('Нет привязки к МОЛ или подрядчику')).toBeTruthy();
