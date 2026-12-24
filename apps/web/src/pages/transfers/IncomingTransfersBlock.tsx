@@ -50,7 +50,9 @@ export function IncomingTransfersBlock() {
   return (
     <Card
       size="small"
-      style={{ marginBottom: 12, borderColor: '#87e8de' }}
+      // Сверху 20: липкая шапка раздела заходит на 12px ниже своего места в потоке
+      // (отступ Content) и с меньшим отступом накрывает край карточки.
+      style={{ marginTop: 20, marginBottom: 12, borderColor: '#87e8de' }}
       title={
         <Space>
           <SwapOutlined />

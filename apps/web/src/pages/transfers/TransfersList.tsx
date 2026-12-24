@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Alert, Checkbox, Input, Select, Space, Table, Tag } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Alert, Checkbox, Input, Select, Space, Tag } from 'antd';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   WAREHOUSE_TYPE_FILTERS,
@@ -14,6 +13,10 @@ import { api } from '../../services/api';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
+import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
+import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
+import type { ToolColumn } from '../../shared/ui/columnTools';
+import { tableWidth } from '../warehouses/positionsTable';
 import { MaterialTypeSelect } from '../warehouses/shared';
 import { CENTRAL, CENTRAL_LABEL, TransferRoute } from './sides';
 import { eventText, flagLabels, stateLabel, transferNo } from './transferLabels';
@@ -109,14 +112,14 @@ export function TransfersList({
   );
   const filtered = !!(siteId || holder || item || type || via || q);
 
-  const columns: ColumnsType<TransferListItem> = [
+  const columns: ToolColumn<TransferListItem>[] = [
     {
       title: '№',
       dataIndex: 'displayId',
       width: 90,
       render: (v: number) => <b>{transferNo(v)}</b>,
     },
-    { title: 'От кого → кому', key: 'route', render: (_, r) => <TransferRoute t={r} /> },
+    { title: 'От кого → кому', key: 'route', ellipsis: false, render: (_, r) => <TransferRoute t={r} /> },
     {
       title: 'Позиций',
       key: 'items',
@@ -127,6 +130,8 @@ export function TransfersList({
     {
       title: 'Статус',
       key: 'state',
+      width: 260,
+      ellipsis: false,
       render: (_, r) => {
         const s = stateLabel(r.state, r.sameSite);
         return (
@@ -144,6 +149,8 @@ export function TransfersList({
     {
       title: 'Последнее действие',
       key: 'last',
+      width: 320,
+      ellipsis: false,
       render: (_, r) =>
         r.lastEvent ? (
           <span>
@@ -159,86 +166,100 @@ export function TransfersList({
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
-        <Space wrap style={{ flex: '1 1 320px', minWidth: 0 }}>
-          <Select
-            allowClear
-            showSearch
-            placeholder="Все объекты"
-            style={{ width: 260 }}
-            value={siteId}
-            onChange={(v) => set({ tsite: v ?? null })}
-            optionFilterProp="label"
-            loading={sites.isLoading}
-            options={(sites.data?.items ?? []).map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` }))}
-          />
-          <Select
-            style={{ width: 170 }}
-            value={direction}
-            disabled={!siteId}
-            onChange={(v) => set({ tdir: v === 'any' ? null : v })}
-            options={[
-              { value: 'any', label: 'Все направления' },
-              { value: 'incoming', label: 'Входящие' },
-              { value: 'outgoing', label: 'Исходящие' },
-            ]}
-          />
-          <Select
-            allowClear
-            showSearch
-            aria-label="Кто"
-            placeholder="Кто: МОЛ, подрядчик, склад"
-            style={{ width: 280 }}
-            popupMatchSelectWidth={380}
-            value={holder}
-            onChange={(v) => set({ tholder: v ?? null })}
-            optionFilterProp="label"
-            loading={mols.isLoading || contractors.isLoading}
-            options={holderOptions}
-          />
-          <DebouncedSearch
-            placeholder="Материал"
-            value={item ?? ''}
-            onChange={(v) => set({ titem: v.trim() || null })}
-            style={{ width: 200 }}
-          />
-          <MaterialTypeSelect value={type} counts={undefined} onChange={(v) => set({ tkind: v ?? null })} />
-          <Checkbox checked={via} onChange={(e) => set({ tvia: e.target.checked ? '1' : null })}>
-            Через склад
-          </Checkbox>
-          <Input.Search
-            allowClear
-            placeholder="Номер, объект, кто"
-            style={{ width: 200 }}
-            defaultValue={q}
-            onSearch={(v) => set({ tq: v.trim() || null })}
-          />
-        </Space>
-        <div style={{ flex: 'none' }}>{filtersExtra}</div>
-      </div>
-      {list.isError ? (
-        <Alert type="error" showIcon message={(list.error as Error).message} style={{ marginBottom: 12 }} />
-      ) : null}
-      <Table<TransferListItem>
-        rowKey="id"
-        size="middle"
-        loading={list.isFetching && !list.data}
-        dataSource={list.data?.items ?? []}
-        columns={columns}
-        onRow={(r) => ({ onClick: () => onOpen(r.id), style: { cursor: 'pointer' } })}
-        locale={{
-          emptyText: filtered
-            ? 'По этим условиям ничего не нашлось'
-            : bucket === 'active' ? 'Перемещений в работе нет' : 'Завершённых перемещений нет',
-        }}
-        pagination={{
-          current: page,
-          pageSize: PAGE_SIZE,
-          total: list.data?.total ?? 0,
-          showSizeChanger: false,
-          onChange: (p) => set({ tpage: p > 1 ? String(p) : null }),
-        }}
-      />
+      {/* Фильтры — в своём липком блоке, как в «Приёмке» и «Отгрузке»: просто под шапкой
+          раздела она накрывала бы их верхний край, а при прокрутке они уезжали бы. */}
+      <StickyPageHeader
+        header={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+            <Space wrap style={{ flex: '1 1 320px', minWidth: 0 }}>
+              <Select
+                allowClear
+                showSearch
+                placeholder="Все объекты"
+                style={{ width: 220 }}
+                value={siteId}
+                onChange={(v) => set({ tsite: v ?? null })}
+                optionFilterProp="label"
+                loading={sites.isLoading}
+                options={(sites.data?.items ?? []).map((s) => ({ value: s.id, label: `${s.code} · ${s.name}` }))}
+              />
+              <Select
+                style={{ width: 170 }}
+                value={direction}
+                disabled={!siteId}
+                onChange={(v) => set({ tdir: v === 'any' ? null : v })}
+                options={[
+                  { value: 'any', label: 'Все направления' },
+                  { value: 'incoming', label: 'Входящие' },
+                  { value: 'outgoing', label: 'Исходящие' },
+                ]}
+              />
+              <Select
+                allowClear
+                showSearch
+                aria-label="Кто"
+                placeholder="Кто: МОЛ, подрядчик, склад"
+                style={{ width: 240 }}
+                popupMatchSelectWidth={380}
+                value={holder}
+                onChange={(v) => set({ tholder: v ?? null })}
+                optionFilterProp="label"
+                loading={mols.isLoading || contractors.isLoading}
+                options={holderOptions}
+              />
+              <DebouncedSearch
+                placeholder="Материал"
+                value={item ?? ''}
+                onChange={(v) => set({ titem: v.trim() || null })}
+                style={{ width: 170 }}
+              />
+              <MaterialTypeSelect
+                value={type}
+                counts={undefined}
+                width={210}
+                onChange={(v) => set({ tkind: v ?? null })}
+              />
+              <Checkbox checked={via} onChange={(e) => set({ tvia: e.target.checked ? '1' : null })}>
+                Через склад
+              </Checkbox>
+              <Input.Search
+                allowClear
+                placeholder="Номер, объект, кто"
+                style={{ width: 210 }}
+                defaultValue={q}
+                onSearch={(v) => set({ tq: v.trim() || null })}
+              />
+            </Space>
+            <div style={{ flex: 'none' }}>{filtersExtra}</div>
+          </div>
+        }
+      >
+        {list.isError ? (
+          <Alert type="error" showIcon message={(list.error as Error).message} style={{ marginBottom: 12 }} />
+        ) : null}
+        <ResponsiveTable<TransferListItem>
+          rowKey="id"
+          loading={list.isFetching && !list.data}
+          items={list.data?.items ?? []}
+          columns={columns}
+          scrollX={tableWidth(columns, 280)}
+          mobileTable
+          cardRender={() => null}
+          onRowClick={(r) => onOpen(r.id)}
+          emptyText={
+            filtered
+              ? 'По этим условиям ничего не нашлось'
+              : bucket === 'active' ? 'Перемещений в работе нет' : 'Завершённых перемещений нет'
+          }
+          pagination={{
+            current: page,
+            pageSize: PAGE_SIZE,
+            total: list.data?.total ?? 0,
+            showSizeChanger: false,
+            onChange: (p) => set({ tpage: p > 1 ? String(p) : null }),
+          }}
+        />
+      </StickyPageHeader>
     </div>
   );
 }
