@@ -88,6 +88,13 @@ const CellText = ({ children }: { children: ReactNode }) => <div style={{ paddin
 /** Поля строки — на одной линии: подсказка под названием их не сдвигает. */
 const topCell = () => ({ style: { verticalAlign: 'top' as const } });
 
+/** Списки объектов: сжимаются, но стоят в одной строке — второй ничего не сдвигает. */
+const SITE_SELECT = { flex: '1 1 220px', maxWidth: 320, minWidth: 0 } as const;
+
+/** Место под первую строку занято заранее: с ней ничего ниже не сдвигается. */
+const ONE_LINE_TABLE = 92;
+const ONE_LINE_CHANGES = 140;
+
 /** Ряд формы: подпись слева, поле справа. */
 function Field({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
@@ -657,7 +664,11 @@ export function TransferFormModal({
   return (
     <Modal
       open
-      width={1200}
+      // Размер постоянный: окно по центру, и высота «по содержимому» двигала бы все поля
+      // при каждом выборе. Прокручивается только тело (mc-modal-fill, ModalLookStyle).
+      width={1400}
+      rootClassName="mc-modal-fill"
+      styles={{ body: { scrollbarGutter: 'stable' } }}
       title={
         updating
           ? `Правка заявки П-${updating.displayId}`
@@ -669,31 +680,36 @@ export function TransferFormModal({
       maskClosable={false}
       destroyOnClose
       footer={
-        <Space>
-          {waiting ? (
-            <Typography.Text type={invalidRows > 0 && !problem ? 'danger' : 'secondary'}>{waiting}</Typography.Text>
+        <>
+          {/* У кнопок, а не сверху: видно при любой прокрутке, и поля не сдвигаются. */}
+          {error ? (
+            <Alert type="error" showIcon message={error} style={{ marginBottom: 12, textAlign: 'left' }} />
           ) : null}
-          <Button onClick={onClose}>Отмена</Button>
-          <Button type="primary" loading={busy} disabled={!!waiting} onClick={() => void save()}>
-            {updating
-              ? updating.approvedAt
-                ? 'Сохранить и отправить на повторное согласование'
-                : 'Сохранить'
-              : 'Отправить на согласование'}
-          </Button>
-        </Space>
+          <Space>
+            {waiting ? (
+              <Typography.Text type={invalidRows > 0 && !problem ? 'danger' : 'secondary'}>{waiting}</Typography.Text>
+            ) : null}
+            <Button onClick={onClose}>Отмена</Button>
+            <Button type="primary" loading={busy} disabled={!!waiting} onClick={() => void save()}>
+              {updating
+                ? updating.approvedAt
+                  ? 'Сохранить и отправить на повторное согласование'
+                  : 'Сохранить'
+                : 'Отправить на согласование'}
+            </Button>
+          </Space>
+        </>
       }
     >
       {confirmHolder}
-      {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
 
       <Field label="Объект">
-        <Space wrap size={[16, 8]}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 16px' }}>
           <Select
             aria-label="Объект"
             showSearch
             placeholder="Выберите объект"
-            style={{ width: 320, maxWidth: '100%' }}
+            style={SITE_SELECT}
             value={sides.fromSiteId}
             onChange={changeFromSite}
             options={fromSiteOptions}
@@ -718,12 +734,15 @@ export function TransferFormModal({
             <Radio value="same">на этом же объекте, по документам</Radio>
             <Radio value="other">на другой объект</Radio>
           </Radio.Group>
-          {sides.sameSite ? null : (
+          {sides.sameSite ? (
+            // Место второго списка: без него первый менял бы ширину.
+            <div style={SITE_SELECT} />
+          ) : (
             <Select
               aria-label="На какой объект"
               showSearch
               placeholder="На какой объект"
-              style={{ width: 320, maxWidth: '100%' }}
+              style={SITE_SELECT}
               value={sides.toSiteId}
               onChange={(v: string) =>
                 setSides((p) => ({ ...p, toSiteId: v, to: isContractorRef(p.to) ? null : p.to, viaSiteId: null }))
@@ -734,7 +753,7 @@ export function TransferFormModal({
               disabled={sitesLocked}
             />
           )}
-        </Space>
+        </div>
         {sitesLocked ? (
           <div>
             <Typography.Text type="secondary">Объекты у созданной заявки не меняются. </Typography.Text>
@@ -781,27 +800,27 @@ export function TransferFormModal({
             setSides((p) => ({ ...p, to: ref, ...(ref === CENTRAL ? { viaCentral: false, viaSiteId: null } : {}) }))
           }
         />
-        {ask.viaAllowed ? (
-          <div style={{ marginTop: 8 }}>
-            <Checkbox
-              checked={sides.viaCentral}
-              onChange={(e) => setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null }))}
+        <div style={{ marginTop: 8 }}>
+          <Checkbox
+            checked={sides.viaCentral}
+            // Видна сразу, чтобы не появляться под рукой; ставится, когда выбраны обе стороны.
+            disabled={!ask.viaAllowed}
+            onChange={(e) => setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null }))}
+          >
+            Через Центральный склад
+          </Checkbox>
+          {ask.viaAllowed && sides.viaCentral && !sides.sameSite ? (
+            <Radio.Group
+              aria-label="Склад объекта"
+              style={{ marginLeft: 16 }}
+              value={viaSiteOf(sides)}
+              onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string }))}
             >
-              Через Центральный склад
-            </Checkbox>
-            {sides.viaCentral && !sides.sameSite ? (
-              <Radio.Group
-                aria-label="Склад объекта"
-                style={{ marginLeft: 16 }}
-                value={viaSiteOf(sides)}
-                onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string }))}
-              >
-                <Radio value={sides.fromSiteId}>склад {codeOf(sides.fromSiteId)}</Radio>
-                <Radio value={sides.toSiteId}>склад {codeOf(sides.toSiteId)}</Radio>
-              </Radio.Group>
-            ) : null}
-          </div>
-        ) : null}
+              <Radio value={sides.fromSiteId}>склад {codeOf(sides.fromSiteId)}</Radio>
+              <Radio value={sides.toSiteId}>склад {codeOf(sides.toSiteId)}</Radio>
+            </Radio.Group>
+          ) : null}
+        </div>
       </Field>
 
       {ask.askCustody ? (
@@ -867,7 +886,10 @@ export function TransferFormModal({
         size="small"
         pagination={items.length > 100 ? { pageSize: 100, showSizeChanger: false } : false}
         dataSource={items}
-        scroll={{ x: central ? 1080 : 900, y: items.length > 8 ? 420 : undefined }}
+        // Без scroll.y: прокрутка одна — у окна. Ширина столбцов не зависит от введённого.
+        scroll={{ x: central ? 1080 : 900 }}
+        tableLayout="fixed"
+        style={{ minHeight: ONE_LINE_TABLE }}
         rowClassName={(i) =>
           rowErrors.get(i.key)?.length || blocks(checkOf(i)?.line) ? 'matcheck-transfer-row-error' : ''
         }
@@ -880,7 +902,7 @@ export function TransferFormModal({
       />
       <style>{`.matcheck-transfer-row-error > td { background: #fff1f0 !important; }`}</style>
 
-      <div style={{ margin: '16px 0' }}>
+      <div style={{ margin: '16px 0', minHeight: ONE_LINE_CHANGES }}>
         <Typography.Title level={5} style={{ marginTop: 0 }}>
           Что изменится
         </Typography.Title>

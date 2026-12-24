@@ -8,6 +8,7 @@ import { Alert, Modal, Pagination, Select, Space, Table, Tag, Tooltip, Typograph
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import type { WarehousePosition, WarehouseTypeFilter } from '@matcheck/contracts';
 import { qtyRu, warehousesApi, warehousesKeys } from '../../services/warehouses';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes, MaterialTypeSelect, TYPE_COLUMN_WIDTH } from '../warehouses/shared';
@@ -17,6 +18,12 @@ import type { DraftItem } from './transferForm';
 export type StockPart = 'free' | 'stored';
 
 const PAGE = 50;
+
+/**
+ * Таблица занимает всё окно: 268px — поля окна, заголовок, поиск, шапка таблицы, страницы и
+ * кнопки. Прокручиваются только строки, шапка на месте.
+ */
+const TABLE_HEIGHT = 'calc(100dvh - 268px)';
 
 /** Одна и та же позиция дважды не добавляется: держатель, ключ и часть. */
 export const stockKey = (holder: SideRef, key: string, part: StockPart): string => `${holder}|${key}|${part}`;
@@ -104,6 +111,7 @@ export function StockPickerModal({
   const [holderKind, setHolderKind] = useState<'mol' | 'contractor' | undefined>();
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Map<string, Row>>(new Map());
+  const narrow = useBreakpoint() === 'mobile';
   const filter = { siteId: [siteId], q: q || undefined, type, limit: PAGE, offset: (page - 1) * PAGE };
   const stock = useQuery({
     queryKey: warehousesKeys.items({ picker: me ? 'me' : from, holderKind, ...filter }),
@@ -121,7 +129,9 @@ export function StockPickerModal({
   return (
     <Modal
       open
-      width={1180}
+      // Размер постоянный, как у самой формы: загрузка и поиск окно не двигают.
+      width={1400}
+      rootClassName="mc-modal-fill"
       title={title}
       okText={selected.size ? `Добавить (${selected.size})` : 'Добавить'}
       okButtonProps={{ disabled: selected.size === 0 }}
@@ -175,7 +185,8 @@ export function StockPickerModal({
             rowKey="key"
             loading={stock.isFetching}
             dataSource={rows}
-            scroll={{ y: 420, x: central ? 1080 : 860 }}
+            // На узком экране поиск занимает несколько строк — там прокручивается окно целиком.
+            scroll={{ y: narrow ? undefined : TABLE_HEIGHT, x: central ? 1080 : 860 }}
             locale={{ emptyText: q || type || holderKind ? 'Ничего не нашлось' : 'На этом объекте ничего не числится' }}
             // Страницы листает сервер, а строк бывает больше позиций (хранение — отдельной
             // строкой): встроенная постраничность таблицы обрезала бы лишние.

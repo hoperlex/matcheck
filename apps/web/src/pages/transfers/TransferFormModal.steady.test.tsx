@@ -6,6 +6,8 @@
  *   • фоновая сверка остатков на вид не влияет; обрыв связи при ней — тоже, отказ сервера
  *     показывается;
  *   • у другого отправителя остаток другой: прежние «Доступно» и подсказка не переносятся.
+ * Окно не скачет при выборе полей (замечание владельца 24.12.2026): размер постоянный, галочка
+ * «Через Центральный склад» на месте сразу, ошибка отправки — у кнопок.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -19,6 +21,7 @@ const server = vi.hoisted(() => ({
   auto: null as null | ((body: unknown) => unknown),
   waiting: [] as unknown[],
   sideListFails: false,
+  createFails: false,
 }));
 const waiting = server.waiting as Reply[];
 
@@ -46,6 +49,7 @@ vi.mock('../../services/api', () => {
         return { items: path.startsWith('/sites') ? [FX.siteA] : [], total: 0 };
       },
       post: (path: string, body: unknown) => {
+        if (server.createFails && path === '/transfers') return Promise.reject(new ApiError(422, 'validation', 'Отказ сервера'));
         if (!path.endsWith('/preview')) return Promise.resolve({});
         if (server.auto) return Promise.resolve().then(() => server.auto!(body));
         return new Promise((res, rej) => server.waiting.push({ res, rej, body }));
@@ -125,6 +129,7 @@ const pause = (ms: number) => act(() => new Promise((r) => setTimeout(r, ms)));
 beforeEach(() => {
   server.auto = reply;
   server.sideListFails = false;
+  server.createFails = false;
   waiting.length = 0;
 });
 afterEach(() => cleanup());
@@ -220,6 +225,40 @@ describe('«Что изменится» стоит на месте', () => {
     fireEvent.click(await screen.findByText(FX.molB.name, { selector: '.ant-select-item-option *' }));
     await waitFor(() => expect(available()).toBe('—'));
     expect(screen.queryByText('Нашли в остатках')).toBeNull();
+  });
+});
+
+describe('окно не скачет', () => {
+  const viaCentral = () => screen.getByRole('checkbox', { name: 'Через Центральный склад' }) as HTMLInputElement;
+
+  it('галочка видна до выбора сторон, но не ставится; с обеими сторонами — ставится', async () => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <TransferFormModal
+          editing={null}
+          initial={{ fromSiteId: FX.siteA.id, from: `mol:${FX.molA.id}` }}
+          onClose={() => undefined}
+          onSaved={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+    expect(viaCentral().disabled).toBe(true);
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Кому' }));
+    fireEvent.click(await screen.findByText(FX.molB.name, { selector: '.ant-select-item-option *' }));
+    await waitFor(() => expect(viaCentral().disabled).toBe(false));
+    fireEvent.click(viaCentral());
+    expect(viaCentral().checked).toBe(true);
+  });
+
+  it('размер окна не зависит от содержимого, ошибка отправки — у кнопок', async () => {
+    server.createFails = true;
+    renderForm();
+    expect(document.querySelector('.ant-modal-root')!.classList.contains('mc-modal-fill')).toBe(true);
+    await waitFor(() => expect(send().disabled).toBe(false));
+    fireEvent.click(send());
+    const alert = await screen.findByText('Отказ сервера');
+    expect(alert.closest('.ant-modal-footer')).toBeTruthy();
   });
 });
 
