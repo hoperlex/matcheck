@@ -226,6 +226,14 @@ describe('Операции → Перемещения', () => {
     expect([sent.get('holder'), sent.get('type'), sent.get('viaCentral')]).toEqual([`mol:${FX.molA.id}`, 'low_value', 'true']);
   });
 
+  it('«Кто» — МОЛ и подрядчики: прежний фильтр «Центральный склад» из ссылки не действует', async () => {
+    renderPage('?type=transfer&tab=expected&tholder=central&tvia=1');
+    const q = () => calls.gets.filter((g) => g.startsWith('/transfers?')).map((g) => new URLSearchParams(g.split('?')[1]));
+    await waitFor(() => expect(q().some((x) => x.get('viaCentral') === 'true')).toBe(true));
+    expect(q().every((x) => x.get('central') === null && x.get('holder') === null)).toBe(true);
+    expect(screen.getByText('Кто: МОЛ, подрядчик')).toBeTruthy();
+  });
+
   it('переход на «Перемещения» и обратно не стирает память вкладки «Приёмка»', async () => {
     renderPage('?type=delivery&tab=accepted&status=filled&page=3');
     fireEvent.click(screen.getByText('Перемещения'));

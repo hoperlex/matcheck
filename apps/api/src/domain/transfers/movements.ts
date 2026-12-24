@@ -13,8 +13,8 @@
 //     подрядчика часть указана в строке (from_storage).
 //   • Получатель: МОЛ или подрядчик («свободно»); склад — подрядчик-владелец, часть «на
 //     хранении» (central_custody = 'owner'), иначе принимающий МОЛ.
-//   • «Через склад» — два движения через МОЛ склада; материал подрядчика, который
-//     остаётся за ним до выдачи, — одно, с отметкой.
+//   • «Через склад» — пометка в документе, движение одно. Два движения через МОЛ склада —
+//     только у заявок, где он записан (via_mol_id, до 24.12.2026).
 //   • Держатель и объект не меняются — движение вида storage: «числится» то же.
 
 import { sql, type SQL } from 'drizzle-orm';
@@ -69,9 +69,9 @@ export function recipientSql(t = 't', ti = 'ti'): { holder: SQL; stored: SQL } {
   };
 }
 
-/** Строка проходит через МОЛ склада двумя движениями. */
+/** Строка проходит через МОЛ склада двумя движениями: он записан в заявке. */
 function viaMolSql(t: string, ti: string): SQL {
-  return sql`(${sql.raw(`${t}.via_central`)}
+  return sql`(${sql.raw(`${t}.via_central`)} AND ${sql.raw(`${t}.via_mol_id`)} IS NOT NULL
     AND NOT (${sql.raw(`${t}.central_custody`)} IS NOT DISTINCT FROM 'owner'
              AND ${senderSql(t, ti).holder} LIKE 'contractor:%'))`;
 }

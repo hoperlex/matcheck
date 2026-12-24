@@ -18,7 +18,7 @@ import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import type { ToolColumn } from '../../shared/ui/columnTools';
 import { tableWidth } from '../warehouses/positionsTable';
 import { MaterialTypeSelect } from '../warehouses/shared';
-import { CENTRAL, CENTRAL_LABEL, TransferRoute } from './sides';
+import { TransferRoute } from './sides';
 import { eventText, flagLabels, stateLabel, transferNo } from './transferLabels';
 
 const PAGE_SIZE = 50;
@@ -45,7 +45,7 @@ export function TransfersList({
     rawDir === 'incoming' || rawDir === 'outgoing' ? rawDir : 'any';
   const rawHolder = params.get('tholder');
   const holder =
-    rawHolder === CENTRAL || /^(mol|contractor):[0-9a-f-]{36}$/i.test(rawHolder ?? '') ? rawHolder! : undefined;
+    /^(mol|contractor):[0-9a-f-]{36}$/i.test(rawHolder ?? '') ? rawHolder! : undefined;
   const item = params.get('titem') ?? undefined;
   const type = WAREHOUSE_TYPE_FILTERS.find((t) => t === params.get('tkind'));
   const via = params.get('tvia') === '1';
@@ -67,8 +67,7 @@ export function TransfersList({
       bucket,
       siteId,
       direction: siteId ? direction : ('any' as const),
-      holder: holder && holder !== CENTRAL ? holder : undefined,
-      central: holder === CENTRAL ? true : undefined,
+      holder,
       item,
       type,
       viaCentral: via ? true : undefined,
@@ -98,7 +97,6 @@ export function TransfersList({
   });
   const holderOptions = useMemo(
     () => [
-      { label: 'Склад объекта', options: [{ value: CENTRAL, label: CENTRAL_LABEL }] },
       {
         label: 'МОЛ',
         options: (mols.data?.items ?? []).map((m) => ({ value: `mol:${m.id}`, label: m.fullName })),
@@ -198,7 +196,7 @@ export function TransfersList({
                 allowClear
                 showSearch
                 aria-label="Кто"
-                placeholder="Кто: МОЛ, подрядчик, склад"
+                placeholder="Кто: МОЛ, подрядчик"
                 style={{ width: 240 }}
                 popupMatchSelectWidth={380}
                 value={holder}

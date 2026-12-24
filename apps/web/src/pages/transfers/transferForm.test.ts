@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { TransferPreviewResponse } from '@matcheck/contracts';
-import { CENTRAL } from './sides';
+import { CENTRAL, CENTRAL_LABEL } from './sides';
 import { groupChanges } from './ChangesPreview';
 import { FX, cardItem, centralSide, conSide, molSide, transferCard } from './transferCard.fixture';
 import {
@@ -113,9 +113,18 @@ describe('какие вопросы задаются', () => {
     });
   });
 
-  it('МОЛ на склад или через склад: принимает МОЛ, про подрядчика не спрашивают', () => {
+  it('МОЛ на склад: принимает МОЛ, про подрядчика не спрашивают', () => {
     expect(ask({ from: MOL, to: CENTRAL })).toMatchObject({ custody: false, mol: true });
-    expect(ask({ from: MOL, to: FORTEX, viaCentral: true })).toMatchObject({ via: true, custody: false, mol: true });
+  });
+
+  it('«через склад» — пометка: ни МОЛ склада, ни хранения не спрашивают, отправить можно сразу', () => {
+    for (const from of [MOL, KS]) {
+      for (const where of [{}, { sameSite: false, toSiteId: B }]) {
+        const s = { from, to: FORTEX, viaCentral: true, ...where };
+        expect(ask(s)).toEqual({ via: true, custody: false, mol: false, required: false });
+        expect(sidesProblem(sides(s), [line()])).toBeNull();
+      }
+    }
   });
 
   it('со склада: вопросы — по держателям строк', () => {
@@ -156,14 +165,13 @@ describe('тело заявки', () => {
       to: { kind: 'contractor', siteId: A, contractorId: FX.fx.id },
       viaCentral: false,
       viaSiteId: null,
-      viaMolId: null,
       centralCustody: null,
       comment: null,
     });
     expect(body.items[0]).not.toHaveProperty('holder');
   });
 
-  it('через склад: объект склада — отправителя по умолчанию, МОЛ склада — в viaMolId', () => {
+  it('через склад: объект склада — отправителя по умолчанию; МОЛ склада и хранение не уходят', () => {
     const s = sides({
       from: KS,
       to: FORTEX,
@@ -173,20 +181,16 @@ describe('тело заявки', () => {
       custody: 'su10',
       warehouseMolId: FX.molA.id,
     });
-    expect(transferBody(s, [line()], '')).toMatchObject({
-      viaCentral: true,
-      viaSiteId: A,
-      viaMolId: FX.molA.id,
-      centralCustody: 'su10',
-    });
+    const body = transferBody(s, [line()], '');
+    expect(body).toMatchObject({ viaCentral: true, viaSiteId: A, centralCustody: null });
+    expect(body.viaMolId ?? null).toBeNull();
     expect(transferBody({ ...s, viaSiteId: B }, [line()], '').viaSiteId).toBe(B);
-    expect(transferBody({ ...s, custody: 'owner' }, [line()], '').viaMolId).toBeNull();
   });
 
   it('на склад: МОЛ склада — в стороне получателя', () => {
     const body = transferBody(sides({ from: MOL, to: CENTRAL, warehouseMolId: FX.molB.id }), [line()], '');
     expect(body.to).toEqual({ kind: 'central', siteId: A, molId: FX.molB.id });
-    expect(body.viaMolId).toBeNull();
+    expect(body.viaMolId ?? null).toBeNull();
   });
 
   it('со склада: держатель и часть строки, ключ позиции и признак', () => {
@@ -237,10 +241,11 @@ describe('новая заявка по образцу', () => {
     );
     expect(init).toMatchObject({ from: CENTRAL, to: CENTRAL, custody: 'su10', warehouseMolId: FX.molB.id });
     expect(init.items![0]).toMatchObject({ holder: KS, fromStorage: true, sourceKey: 'p', id: undefined });
-    expect(init.names).toMatchObject({ [KS]: FX.ks.name, [MOL2]: FX.molB.name });
+    // Склада в списках формы нет: у прежней заявки его подпись берётся из неё самой.
+    expect(init.names).toMatchObject({ [KS]: FX.ks.name, [MOL2]: FX.molB.name, [CENTRAL]: CENTRAL_LABEL });
   });
 
-  it('через склад — МОЛ склада из viaMol; на одном объекте второй объект пуст', () => {
+  it('через склад — переносится только пометка; на одном объекте второй объект пуст', () => {
     const init = copyInitial(
       transferCard({
         from: conSide(FX.siteA, FX.ks),
@@ -251,7 +256,7 @@ describe('новая заявка по образцу', () => {
         centralCustody: 'su10',
       }),
     );
-    expect(init).toMatchObject({ sameSite: true, toSiteId: undefined, viaCentral: true, warehouseMolId: FX.molA.id });
+    expect(init).toMatchObject({ sameSite: true, toSiteId: undefined, viaCentral: true, custody: null, warehouseMolId: null });
     expect(copyInitial(transferCard({ to: molSide(FX.siteA, FX.molB) })).sameSite).toBe(true);
   });
 });

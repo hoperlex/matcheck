@@ -230,7 +230,15 @@ describe('накладная на перемещение', () => {
     expect(text(card({ ...base, state: 'approved', events: [], shipment: null }))).toContain('Госномер | ____');
   });
 
-  it('через склад, передаётся СУ-10: подписывает и МОЛ склада', () => {
+  it('через склад — пометка: строка «Через», подписывают только отдавший и получивший', () => {
+    const t = card({ from: con(KS), viaCentral: true, viaSite: D56, movements: [step(1, H.con(KS), H.con(FX))] });
+    expect(signs(t)).toEqual(['Отпустил: ООО "КС"', 'Получил: ООО «ФОРТЭКС»']);
+    expect(text(t)).toContain('Через | Центральный склад Д56');
+    expect(text(t)).not.toContain('МОЛ склада');
+    expect(text(t)).not.toContain('На складе');
+  });
+
+  it('прежняя заявка через склад, передаётся СУ-10: подписывает и МОЛ склада', () => {
     const t = card({
       from: con(KS),
       viaCentral: true,
@@ -248,7 +256,7 @@ describe('накладная на перемещение', () => {
     expect(text(t)).toContain('Материал подрядчика (ООО "КС") передаётся СУ-10, на МОЛ Кенгашев У.А.');
   });
 
-  it('через склад, остаётся за подрядчиком: МОЛ не расписывается', () => {
+  it('прежняя заявка через склад, остаётся за подрядчиком: МОЛ не расписывается', () => {
     const t = card({ from: con(KS), viaCentral: true, viaSite: D56, centralCustody: 'owner', movements: [step(1, H.con(KS), H.con(FX))] });
     expect(signs(t)).toEqual(['Отпустил: ООО "КС"', 'Получил: ООО «ФОРТЭКС»']);
     expect(text(t)).toContain('Материал остаётся за: ООО "КС"');

@@ -5,7 +5,8 @@
  *     по объекту не меняется;
  *   - хранение подрядчика: сдал, забрал, выдали с хранения другому; при нулевом остатке;
  *     загрузка остатков ограничивает хранение;
- *   - «через склад» с передачей СУ-10 и с «остаётся за подрядчиком», склад любого объекта;
+ *   - «через склад» — пометка: одно движение у любых сторон, на месте и рейсом, повтор каждой
+ *     команды ничего не добавляет; прежняя заявка с МОЛ склада — два движения;
  *   - один итоговый получатель, одинаковый держатель, обязательные поля;
  *   - остаток: сумма строк одной позиции, известная с нулём, ручная строка, признак, ОС;
  *     частичное подтверждение, больше заявленного, параллельные заявки;
@@ -15,6 +16,8 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type * as Events from '../../src/routes/events.js';
+import { randomUUID } from 'node:crypto';
+import type { Transfer } from '@matcheck/contracts';
 import { sidesBench, type Line, type SidesBench } from '../helpers/transfer-sides.js';
 
 vi.mock('../../src/routes/events.js', async (importOriginal) => ({
@@ -218,53 +221,96 @@ suite('перемещение: стороны, хранение, остаток 
     expect(await b.qty(b.con(fx), item)).toBe('12');
   });
 
-  it('«через склад»: СУ-10 — два движения без двойного счёта, «остаётся» — одно; склад любого объекта', async () => {
-    const { ks, fx, mol2, siteA, siteB } = b.ids;
-    const [su, own, farA, farB] = [name('Через СУ'), name('Через владельца'), name('Рейс А'), name('Рейс Б')];
-    await b.upload(b.con(ks), [su, own, farA, farB].map((x) => ({ name: x, qty: '12' })));
-    const via = (item: string, custody: 'owner' | 'su10', to: string, viaSiteId: string) => ({
+  it('«через склад» — пометка: одно движение, МОЛ склада и хранение не нужны и не пишутся', async () => {
+    const { ks, fx, mol1, mol2, mol3, siteA, siteB } = b.ids;
+    const pairs = [
+      { from: b.side.mol(mol1), sender: b.mol(mol1), to: (s: string) => b.side.mol(mol2, s), recipient: b.mol(mol2) },
+      { from: b.side.con(ks), sender: b.con(ks), to: (s: string) => b.side.mol(mol2, s), recipient: b.mol(mol2) },
+      { from: b.side.con(ks), sender: b.con(ks), to: (s: string) => b.side.con(fx, s), recipient: b.con(fx) },
+    ];
+    const plan = pairs.flatMap((p) =>
+      [
+        { toSite: siteA, viaSite: siteA },
+        { toSite: siteB, viaSite: siteA },
+        { toSite: siteB, viaSite: siteB },
+      ].map((w) => ({ ...p, ...w, item: name('Пометка') })),
+    );
+    for (const sender of [b.mol(mol1), b.con(ks)]) {
+      await b.upload(sender, plan.filter((c) => c.sender === sender).map((c) => ({ name: c.item, qty: '12' })));
+    }
+    for (const c of plan) {
+      const body = {
+        from: c.from,
+        to: c.to(c.toSite),
+        viaCentral: true,
+        viaSiteId: c.viaSite,
+        // Вкладка прежней сборки присылает МОЛ склада и хранение — на учёт они не влияют.
+        viaMolId: mol3,
+        centralCustody: 'su10',
+        items: [{ nameRaw: c.item, qty: '5' }],
+      };
+      const label = `${c.sender.split(':')[0]} → ${c.recipient.split(':')[0]}, ${c.toSite === siteA ? 'на месте' : 'рейс'}`;
+      const seen = await b.preview(body);
+      expect(seen.body.changes.map((x) => x.holder?.id), label).toEqual([c.sender, c.recipient].map((h) => h.split(':')[1]));
+      const id = randomUUID();
+      b.as(b.ids.mgrA);
+      const first = await b.create(body, id);
+      expect(first.res.statusCode, first.res.body).toBe(200);
+      const t = first.res.json() as unknown as Transfer;
+      expect(t, label).toMatchObject({ viaCentral: true, viaMol: null, centralCustody: null });
+      expect(t.viaSite?.id).toBe(c.viaSite);
+      // Повтор создания — та же заявка, а не вторая и не отказ.
+      const again = await b.create(body, id);
+      expect(again.res.statusCode, again.res.body).toBe(200);
+      expect((again.res.json() as unknown as Transfer).displayId).toBe(t.displayId);
+      // Согласование — без МОЛ склада; присланный прежней вкладкой не записывается.
+      const ok = await b.approve(t.id, { viaMolId: mol3 });
+      expect(ok.statusCode, ok.body).toBe(200);
+      expect(await b.qty(c.sender, c.item), label).toBe('12');
+      const done = await b.receive(t.id);
+      expect(done.statusCode, done.body).toBe(200);
+      const card = await b.card(t.id);
+      expect(card.movements.map((m) => [m.seq, m.from.holder?.id, m.to.holder?.id]), label).toEqual([
+        [1, c.sender.split(':')[1], c.recipient.split(':')[1]],
+      ]);
+      expect(card).toMatchObject({ viaCentral: true, viaMol: null, centralCustody: null });
+      expect([await b.qty(c.sender, c.item), await b.qty(c.recipient, c.item, c.toSite)], label).toEqual(['7', '5']);
+      for (const site of [siteA, siteB]) expect(await b.position(b.mol(mol3), c.item, site), label).toBeNull();
+      // Повтор согласования и приёмки ничего не добавляет.
+      await b.approve(t.id);
+      await b.receive(t.id);
+      expect([await b.qty(c.sender, c.item), await b.qty(c.recipient, c.item, c.toSite)], label).toEqual(['7', '5']);
+    }
+    await fail(
+      { from: b.side.con(ks), to: b.side.con(fx, siteB), viaCentral: true, viaSiteId: null, items: [{ nameRaw: name('Нет склада'), qty: '1' }] },
+      400,
+      'via_site_required',
+    );
+    await fail(
+      { from: b.side.mol(mol1), to: b.side.mol(mol1), viaCentral: true, viaSiteId: siteA, items: [{ nameRaw: name('Сам себе'), qty: '1' }] },
+      400,
+      'same_holder',
+    );
+  });
+
+  it('заявка, где МОЛ склада уже записан (до 24.12.2026), — по-прежнему два движения', async () => {
+    const { ks, fx, mol2, siteA } = b.ids;
+    const item = name('Прежняя через склад');
+    await b.upload(b.con(ks), [{ name: item, qty: '12' }]);
+    const t = await b.pass({
       from: b.side.con(ks),
-      to: b.side.con(fx, to),
+      to: b.side.con(fx),
       viaCentral: true,
-      viaSiteId,
-      viaMolId: mol2,
-      centralCustody: custody,
+      viaSiteId: siteA,
       items: [{ nameRaw: item, qty: '12' }],
     });
-    const t = await b.pass(via(su, 'su10', siteA, siteA));
-    expect(t.movements.map((m) => [m.seq, m.from.holder?.id, m.to.holder?.id])).toEqual([
+    await b.sql`UPDATE transfers SET via_mol_id = ${mol2}, central_custody = 'su10' WHERE id = ${t.id}`;
+    const card = await b.card(t.id);
+    expect(card.movements.map((m) => [m.seq, m.from.holder?.id, m.to.holder?.id])).toEqual([
       [1, ks, mol2],
       [2, mol2, fx],
     ]);
-    expect([await b.qty(b.con(ks), su), await b.qty(b.mol(mol2), su), await b.qty(b.con(fx), su)]).toEqual(['0', '0', '12']);
-
-    const kept = await b.pass(via(own, 'owner', siteA, siteA));
-    expect(kept.movements).toHaveLength(1);
-    // Материал остаётся за подрядчиком — МОЛ склада не нужен и не записывается.
-    expect(kept.viaMol).toBeNull();
-    expect(await b.qty(b.con(fx), own)).toBe('12');
-
-    for (const [item, viaSite] of [
-      [farA, siteA],
-      [farB, siteB],
-    ] as const) {
-      const far = await b.created(via(item, 'su10', siteB, viaSite));
-      expect((await b.approve(far.id)).statusCode).toBe(200);
-      const ship = await b.req('POST', `/api/v1/transfers/${far.id}/ship`, {
-        shipmentId: crypto.randomUUID(),
-        items: far.items.map((i) => ({ transferItemId: i.id, qty: i.qty })),
-      });
-      expect(ship.statusCode, ship.body).toBe(200);
-      // До приёмки весь груз в пути на исходном отправителе, МОЛ склада не затронут.
-      expect(await b.position(b.con(ks), item)).toMatchObject({ qty: '12', available: '0' });
-      expect(await b.position(b.mol(mol2), item, viaSite)).toBeNull();
-      const done = await b.receive(far.id);
-      expect(done.statusCode, done.body).toBe(200);
-      expect(await b.qty(b.con(ks), item)).toBe('0');
-      expect(await b.qty(b.mol(mol2), item, viaSite)).toBe('0');
-      expect(await b.qty(b.con(fx), item, siteB)).toBe('12');
-    }
-    await fail(via(name('Нет склада'), 'su10', siteB, null as never), 400, 'via_site_required');
+    expect([await b.qty(b.con(ks), item), await b.qty(b.mol(mol2), item), await b.qty(b.con(fx), item)]).toEqual(['0', '0', '12']);
   });
 
   it('обязательные поля и запреты сторон', async () => {

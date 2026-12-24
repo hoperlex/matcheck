@@ -151,13 +151,17 @@ export type ResolvedSides = {
   lines: SideLine[];
   movements: MovementRow[];
   /** Материал переходит на МОЛ склада, а он не указан. */
-  molMissing: 'to' | 'via' | null;
+  molMissing: boolean;
 };
 
 /**
  * Приводит стороны и строки к применимому виду и проверяет их:
  *  - держатель строки — только у отправителя «склад» и обязателен там;
- *  - хранение спрашивается, когда материал подрядчика идёт на склад или через него;
+ *  - хранение спрашивается, когда материал подрядчика идёт на склад;
+ *  - «через склад» — только пометка в документе (решение владельца 24.12.2026): МОЛ
+ *    склада и хранение при ней не нужны и не записываются, даже если их прислала вкладка
+ *    прежней сборки. Обнуляется здесь, а не при разборе тела: хеш создания считается по
+ *    исходному запросу, и повтор, отправленный до обновления сервера, узнаётся;
  *  - МОЛ склада нужен, когда хоть одна строка переходит на МОЛ; на одном объекте его
  *    может указать согласующий (molMissing), между объектами он обязателен сразу — рейс
  *    могут принять до согласования;
@@ -227,10 +231,10 @@ export async function resolveSides(
     lines = input.lines.map(() => ({ holderMolId: null, holderContractorId: null, fromStorage: false }));
   }
 
-  const throughCentral = s.toKind === 'central' || s.viaCentral;
+  const toCentral = s.toKind === 'central';
   const fromMol = s.fromKind === 'mol' || lines.some((l) => l.holderMolId !== null);
   const fromContractor = s.fromKind === 'contractor' || lines.some((l) => l.holderContractorId !== null);
-  if (throughCentral && fromContractor) {
+  if (toCentral && fromContractor) {
     if (!s.centralCustody) {
       throw new TransferError(
         400,
@@ -242,32 +246,21 @@ export async function resolveSides(
   } else {
     s.centralCustody = null;
   }
-  const ontoMol = throughCentral && (fromMol || s.centralCustody === 'su10');
-  if (!ontoMol) {
-    if (s.toKind === 'central') s.toMolId = null;
-    s.viaMolId = null;
-  }
-  const molMissing: ResolvedSides['molMissing'] = !ontoMol
-    ? null
-    : s.toKind === 'central'
-      ? s.toMolId
-        ? null
-        : 'to'
-      : s.viaMolId
-        ? null
-        : 'via';
+  s.viaMolId = null;
+  const ontoMol = toCentral && (fromMol || s.centralCustody === 'su10');
+  if (toCentral && !ontoMol) s.toMolId = null;
+  const molMissing = ontoMol && !s.toMolId;
   if (molMissing && !sameSite) {
     throw new TransferError(
       400,
       'warehouse_mol_required',
       'Укажите МОЛ, который принимает материал на Центральный склад: рейс могут принять до согласования',
-      { field: molMissing === 'to' ? 'to' : 'viaMolId' },
+      { field: 'to' },
     );
   }
 
   if (s.fromMolId) await assertMol(db, s.fromMolId, 'Откуда');
   if (s.toMolId) await assertMol(db, s.toMolId, s.toKind === 'central' ? 'МОЛ склада' : 'Куда');
-  if (s.viaMolId) await assertMol(db, s.viaMolId, 'МОЛ склада');
   if (s.fromContractorId) await assertContractor(db, s.fromContractorId, 'Откуда');
   if (s.toContractorId && s.toContractorId !== s.fromContractorId) {
     await assertContractor(db, s.toContractorId, 'Куда');
@@ -302,11 +295,9 @@ export async function resolveSides(
     throw new TransferError(
       400,
       'same_holder',
-      s.viaCentral
-        ? 'МОЛ склада уже отправитель или получатель на этом объекте — выберите другого или снимите «Через Центральный склад»'
-        : s.fromKind === 'central'
-          ? `Материал уже числится за получателем. Строки: ${nos.join(', ')}`
-          : 'Отправитель и получатель — один и тот же держатель на одном объекте',
+      s.fromKind === 'central'
+        ? `Материал уже числится за получателем. Строки: ${nos.join(', ')}`
+        : 'Отправитель и получатель — один и тот же держатель на одном объекте',
       { lines: nos },
     );
   }

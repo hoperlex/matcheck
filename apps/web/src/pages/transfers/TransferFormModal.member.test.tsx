@@ -3,8 +3,9 @@
  * Форма перемещения в режиме «Пользователя» (склады Э5): данные должны быть в порядке.
  *   • закрытые ему справочники (/sites, /responsible-persons, /units) не запрашиваются —
  *     списки берутся из вариантов формы;
- *   • тело заявки: отправитель — он сам (МОЛ или подрядчик); подрядчик на склад отвечает,
- *     за кем числится материал;
+ *   • тело заявки: отправитель — он сам (МОЛ или подрядчик);
+ *   • в «Кому» нет Центрального склада, галочка «через склад» вопросов не добавляет;
+ *     прежняя заявка со складом открывается со своими сторонами и вопросами;
  *   • повтор отправки после сбоя идёт с тем же id заявки (сервер вернёт ту же заявку,
  *     а не создаст вторую).
  */
@@ -124,13 +125,34 @@ describe('форма «Пользователя»', () => {
     expect(calls.get.filter((p) => /^\/(sites|responsible-persons|units)\b/.test(p))).toEqual([]);
   });
 
-  it('подрядчик сдаёт на склад: без ответа «за кем числится» отправить нельзя', async () => {
+  it('«Кому» — только люди и подрядчики; «через склад» ничего не спрашивает и уходит пометкой', async () => {
+    const { send, onSaved } = renderForm(
+      { ...ccOptions, recipients: [{ id: TO_MOL, name: 'Студзинский' }] },
+      { fromSiteId: SITE_A.id, from: `contractor:${CC}`, to: `mol:${TO_MOL}`, items: [line] },
+    );
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Кому' }));
+    const options = () => [...document.querySelectorAll('.ant-select-item-option')].map((o) => o.textContent);
+    await waitFor(() => expect(options().length).toBeGreaterThan(0));
+    expect(options()).toEqual(['ООО «СУ - 90»', 'Студзинский']);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Через Центральный склад' }));
+    expect(screen.queryByRole('combobox', { name: 'МОЛ склада' })).toBeNull();
+    expect(screen.queryByRole('radiogroup', { name: 'За кем числится на складе' })).toBeNull();
+    fireEvent.click(send());
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    const body = calls.post[0]!.body as Record<string, unknown>;
+    expect(body).toMatchObject({ viaCentral: true, viaSiteId: SITE_A.id, centralCustody: null });
+    expect(body.viaMolId ?? null).toBeNull();
+  });
+
+  it('прежняя заявка «на склад» открывается: склад подписан, вопрос «за кем числится» остался', async () => {
     const { send, onSaved } = renderForm(ccOptions, {
       fromSiteId: SITE_A.id,
       from: `contractor:${CC}`,
       to: 'central',
+      names: { central: 'Центральный склад' },
       items: [line],
     });
+    expect(screen.getByText('Центральный склад', { selector: '.ant-select-selection-item' })).toBeTruthy();
     expect(screen.queryByRole('combobox', { name: 'МОЛ склада' })).toBeNull();
     expect(send().disabled).toBe(true);
     expect(screen.getByText('Выберите, за кем числится материал подрядчика на складе')).toBeTruthy();

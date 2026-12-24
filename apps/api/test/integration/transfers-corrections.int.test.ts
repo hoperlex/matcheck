@@ -425,7 +425,7 @@ suite('перемещение: исправление, отмена, завис�
       const form = await b.preview(body);
       expect(form.res.statusCode, form.res.body).toBe(200);
       expect(form.body.lines).toMatchObject([{ status: 'ok', available: '12' }]);
-      // У МОЛ склада пришло и ушло — его в «Что изменится» нет.
+      // «Через склад» — пометка: третьего держателя в «Что изменится» нет.
       const seen = form.body.changes.map((c) => [c.holder?.id, c.site.id, c.qty.before, c.qty.after, c.qty.delta]);
       expect(seen).toEqual([
         [ks, siteA, '12', '3', '-9'],

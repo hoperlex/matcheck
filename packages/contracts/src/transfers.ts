@@ -136,6 +136,7 @@ const TransferBodyShape = {
   viaCentral: z.boolean().optional(),
   /** Склад какого объекта: отправителя или получателя. */
   viaSiteId: z.string().uuid().nullable().optional(),
+  /** Не используется: «через склад» — пометка. Присылает портал прежней сборки. */
   viaMolId: z.string().uuid().nullable().optional(),
   centralCustody: TransferCustodySchema.nullable().optional(),
   ownerKind: TransferOwnerKindSchema.default('mol'),
@@ -185,7 +186,7 @@ export type TransferUpdate = z.infer<typeof TransferUpdateSchema>;
 export const TransferApproveSchema = z.object({
   /** Согласующий может уточнить МОЛ-получателя (видно в истории). */
   toMolId: z.string().uuid().nullable().optional(),
-  /** «Через склад»: МОЛ склада, если автор оставил его согласующему. */
+  /** Не используется, принимается от портала прежней сборки. */
   viaMolId: z.string().uuid().nullable().optional(),
   centralCustody: TransferCustodySchema.nullable().optional(),
   /** Версия открытой карточки: на одном объекте обязательна. */
@@ -568,6 +569,7 @@ export type TransferPreview = z.infer<typeof TransferPreviewSchema>;
  */
 export const TransferCardPreviewSchema = z.object({
   toMolId: z.string().uuid().nullable().optional(),
+  /** Не используется, принимается от портала прежней сборки. */
   viaMolId: z.string().uuid().nullable().optional(),
   centralCustody: TransferCustodySchema.nullable().optional(),
   items: z.array(TransferFactLineSchema).max(500).optional(),

@@ -153,8 +153,8 @@ suite('перемещение: видимость, фильтры, объект�
     // Держатель строки склада, хотя отправитель — «Центральный склад».
     expect(await listIds(`holder=mol:${mol1}&item=${q(cable)}`)).toEqual([mixed.id]);
     expect(await listIds(`holder=contractor:${fx}&item=${b.RUN}`)).toEqual(expect.arrayContaining([mixed.id, via.id]));
-    // МОЛ склада «через склад».
-    expect(await listIds(`holder=mol:${mol2}&item=${q(casing)}`)).toEqual([via.id]);
+    // «Через склад» — пометка: присланный МОЛ склада участником не становится.
+    expect(await listIds(`holder=mol:${mol2}&item=${q(casing)}`)).toEqual([]);
     expect(await listIds(`viaCentral=true&siteId=${siteA}`)).toEqual([via.id]);
     expect(await listIds(`central=true&siteId=${siteA}&item=${q(cable)}`)).toEqual([mixed.id]);
     // Материал и тип — у одной и той же строки: кабель — материал, ОС — дрель.

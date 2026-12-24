@@ -4,13 +4,14 @@ import { plural } from '../warehouses/shared';
 import type { SideRef } from './sides';
 import type { SideGroup, SideOption } from './useSideOptions';
 
-/** Один список сторон с поиском: Центральный склад · МОЛ · Подрядчики. */
+/** Один список сторон с поиском: МОЛ · Подрядчики. */
 export function SideSelect({
   value,
   groups,
   onChange,
   placeholder,
   loading,
+  failed,
   disabled,
   allowClear = false,
   exclude,
@@ -23,6 +24,8 @@ export function SideSelect({
   onChange: (ref: SideRef | null) => void;
   placeholder: string;
   loading?: boolean;
+  /** Список не загрузился: пустой он не потому, что выбирать некого. */
+  failed?: boolean;
   disabled?: boolean;
   allowClear?: boolean;
   /** Недоступный вариант: отправитель в «Кому». */
@@ -46,7 +49,9 @@ export function SideSelect({
       loading={loading}
       disabled={disabled}
       optionFilterProp="label"
-      notFoundContent={loading ? 'Загружаем…' : 'Ничего не найдено'}
+      notFoundContent={
+        loading ? 'Загружаем…' : failed ? 'Список не загрузился — закройте форму и откройте снова' : 'Ничего не найдено'
+      }
       options={
         groups.map((g) => ({
           label: g.label,

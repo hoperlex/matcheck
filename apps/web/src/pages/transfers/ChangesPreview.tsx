@@ -2,7 +2,9 @@
 // проводит передачу; здесь только показ. Общий блок формы, согласования и подтверждения.
 
 import { Alert, Spin, Table, Typography } from 'antd';
+import type { UseQueryResult } from '@tanstack/react-query';
 import type { TransferPreviewResponse } from '@matcheck/contracts';
+import { ApiError } from '../../services/api';
 import { qtyRu } from '../../services/warehouses';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { holderTitle } from './sides';
@@ -19,6 +21,16 @@ export function groupChanges(changes: Change[]): Group[] {
     else out.push({ key: String(out.length), name: c.name, unit: c.unit, purpose: c.purpose, list: [c] });
   }
   return out;
+}
+
+/**
+ * Ошибка расчёта, которую надо показать. Обрыв связи при фоновой сверке — не ошибка:
+ * готовый расчёт остаётся на месте; отказ сервера (4xx) показывается всегда.
+ */
+export function previewFailure(q: Pick<UseQueryResult<TransferPreviewResponse>, 'data' | 'error'>): unknown {
+  if (!q.error) return null;
+  const refused = q.error instanceof ApiError && q.error.status >= 400 && q.error.status < 500;
+  return !q.data || refused ? q.error : null;
 }
 
 const signed = (v: string) => (Number(v) > 0 ? `+${qtyRu(v)}` : qtyRu(v).replace('-', '−'));
@@ -58,27 +70,34 @@ function ChangeLine({ c, withSite }: { c: Change; withSite: boolean }) {
   );
 }
 
+/**
+ * Блок не мерцает: прежний расчёт стоит на месте, пока не пришёл новый, и бледнеет, только
+ * если новый считается дольше 300 мс. Фоновая сверка остатков на вид не влияет.
+ */
 export function ChangesPreview({
   data,
-  loading,
+  stale,
   error,
   siteCode,
   hint,
 }: {
   data: TransferPreviewResponse | undefined;
-  loading: boolean;
+  /** Расчёт прежний: новый ещё считается. */
+  stale: boolean;
   error: string | null;
   /** Код объекта — для подписи перехода на одном объекте. */
   siteCode: string | undefined;
-  /** Почему показывать ещё нечего. */
-  hint?: string | null;
+  /** Что написать, пока показывать нечего; без него — крутилка. */
+  hint?: string;
 }) {
   if (error) return <Alert type="error" showIcon message={error} />;
-  if (hint) return <Typography.Text type="secondary">{hint}</Typography.Text>;
-  if (!data) return loading ? <Spin size="small" /> : null;
+  if (!data) return hint ? <Typography.Text type="secondary">{hint}</Typography.Text> : <Spin size="small" />;
   const groups = groupChanges(data.changes);
   return (
-    <div data-testid="transfer-changes" style={{ opacity: loading ? 0.6 : 1 }}>
+    <div
+      data-testid="transfer-changes"
+      style={{ opacity: stale ? 0.6 : 1, transition: `opacity 0.15s ${stale ? '0.3s' : '0s'}` }}
+    >
       <Table<Group>
         size="small"
         rowKey="key"

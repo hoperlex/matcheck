@@ -104,19 +104,19 @@ suite('накладная на перемещение (реальный PostgreS
     expect(JSON.parse(closed.body)).toMatchObject({ error: 'transfer_closed' });
   });
 
-  it('отклонённая заявка — 409; через склад с СУ-10 подписывает МОЛ склада', async () => {
-    const { ks, fx, mol2, siteA } = b.ids;
+  it('отклонённая заявка — 409; через склад — строка «Через», лишних подписей нет', async () => {
+    const { ks, fx, siteA } = b.ids;
     const body = {
       from: b.side.con(ks),
       to: b.side.con(fx),
       viaCentral: true,
       viaSiteId: siteA,
-      viaMolId: mol2,
-      centralCustody: 'su10',
       items: [{ nameRaw: b.P('Кожух'), qty: '3' }],
     };
     const text = await textOf(await print((await b.pass(body)).id));
-    expect(text).toContain(`Принял и выдал со склада: ${b.P('Кенгашев')}`);
+    expect(text).toMatch(/Через\s*\|?\s*Центральный склад/);
+    expect(text).not.toContain('Принял и выдал со склада');
+    expect(text).not.toContain('МОЛ склада');
     expect(text).toContain(`Отпустил: ${b.P('ООО КС')}`);
     const t = await b.created(body);
     b.as(b.ids.mgrB);

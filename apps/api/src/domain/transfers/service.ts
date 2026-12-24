@@ -999,7 +999,6 @@ export async function approveTransfer(
       }
       next.toMolId = input.toMolId;
     }
-    if (input.viaMolId && was.viaCentral) next.viaMolId = input.viaMolId;
     if (input.centralCustody && was.centralCustody && input.centralCustody !== was.centralCustody) {
       if (present) {
         throw new TransferError(
@@ -1024,7 +1023,7 @@ export async function approveTransfer(
           400,
           'warehouse_mol_required',
           'Укажите МОЛ, который принимает материал на Центральный склад',
-          { field: resolved.molMissing === 'to' ? 'toMolId' : 'viaMolId' },
+          { field: 'toMolId' },
         );
       }
       body.sides = resolved.sides;

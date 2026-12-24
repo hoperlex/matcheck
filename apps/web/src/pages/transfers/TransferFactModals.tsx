@@ -5,12 +5,12 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Input, InputNumber, Modal, Space, Table, Tag, Typography, message } from 'antd';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Transfer, TransferCardPreview, TransferItem, TransferLinkCandidate } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
 import { qtyRu } from '../../services/warehouses';
-import { ChangesPreview } from './ChangesPreview';
+import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
 import { TransferRoute, holderTitle } from './sides';
 import { likelyTripShipments, qtyDiff } from './transferLabels';
@@ -53,7 +53,9 @@ function CardChanges({ transfer, body }: { transfer: Transfer; body: TransferCar
     queryFn: () => transfersApi.cardPreview(transfer.id, JSON.parse(sent) as TransferCardPreview),
     retry: false,
     staleTime: 0,
+    placeholderData: keepPreviousData,
   });
+  const failure = previewFailure(q);
   const short = (q.data?.lines ?? []).filter((l) => l.status === 'not_enough');
   return (
     <div style={{ marginTop: 16 }}>
@@ -77,8 +79,8 @@ function CardChanges({ transfer, body }: { transfer: Transfer; body: TransferCar
       ) : null}
       <ChangesPreview
         data={q.data}
-        loading={q.isFetching || sent !== key}
-        error={q.isError ? errorText(q.error) : null}
+        stale={q.isPlaceholderData}
+        error={failure ? errorText(failure) : null}
         siteCode={transfer.from.site.code}
       />
     </div>
@@ -104,13 +106,10 @@ export function ApproveModal({
   const commandError = useCommandError(t.id);
   // Держатель не известен только у МОЛ склада, которого не выбрали.
   const needMol = t.movements.some((m) => m.to.holder === null || m.from.holder === null);
-  const site = t.viaCentral ? (t.viaSite ?? t.from.site) : t.to.site;
+  const site = t.to.site;
   const options = useSideOptions(needMol ? site.id : undefined);
-  const exclude = [
-    t.from.mol && t.from.site.id === site.id ? `mol:${t.from.mol.id}` : null,
-    t.viaCentral && t.to.mol && t.to.site.id === site.id ? `mol:${t.to.mol.id}` : null,
-  ];
-  const choice = molId ? (t.viaCentral ? { viaMolId: molId } : { toMolId: molId }) : {};
+  const exclude = [t.from.mol && t.from.site.id === site.id ? `mol:${t.from.mol.id}` : null];
+  const choice = molId ? { toMolId: molId } : {};
 
   const submit = async () => {
     setBusy(true);
@@ -156,6 +155,7 @@ export function ApproveModal({
             value={molId ? `mol:${molId}` : null}
             groups={molGroups(options.groups, exclude)}
             loading={options.loading}
+            failed={options.failed}
             onChange={(ref) => setMolId(ref ? ref.slice(4) : null)}
           />
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>

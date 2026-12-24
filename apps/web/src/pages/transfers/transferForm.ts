@@ -13,7 +13,7 @@ import type {
   TransferSideInput,
 } from '@matcheck/contracts';
 import { qtyRu } from '../../services/warehouses';
-import { CENTRAL, holderRef, idOfRef, isContractorRef, isMolRef, sideRef, type SideRef } from './sides';
+import { CENTRAL, CENTRAL_LABEL, holderRef, idOfRef, isContractorRef, isMolRef, sideRef, type SideRef } from './sides';
 
 export type DraftItem = {
   key: string;
@@ -116,9 +116,9 @@ export function isBlankDraft(i: DraftItem): boolean {
 }
 
 export type SideQuestions = {
-  /** Одна из сторон — склад: галочка «через склад» не нужна. */
+  /** Галочка «через склад» — пометка в документе, вопросов не добавляет. */
   viaAllowed: boolean;
-  /** Материал подрядчика идёт на склад или через него: остаётся за ним или передаётся СУ-10. */
+  /** Материал подрядчика идёт на склад: остаётся за ним или передаётся СУ-10. */
   askCustody: boolean;
   /** Материал переходит на МОЛ склада. */
   askMol: boolean;
@@ -128,20 +128,23 @@ export type SideQuestions = {
   warehouseSiteId?: string;
 };
 
-/** Какие вопросы задать: те же условия, что проверяет сервер (sides.ts resolveSides). */
+/**
+ * Какие вопросы задать: те же условия, что проверяет сервер (sides.ts resolveSides).
+ * Склад стороной в форме не выбирают (24.12.2026) — вопросы про него остались для заявок,
+ * созданных раньше.
+ */
 export function sideQuestions(s: FormSides, items: DraftItem[]): SideQuestions {
   const viaAllowed = s.from !== CENTRAL && s.to !== CENTRAL && !!s.from && !!s.to;
-  const via = viaAllowed && s.viaCentral;
-  const through = s.to === CENTRAL || via;
+  const toCentral = s.to === CENTRAL;
   const held = s.from === CENTRAL ? items.map((i) => i.holder) : [s.from];
-  const askCustody = through && held.some(isContractorRef);
-  const askMol = through && (held.some(isMolRef) || (askCustody && s.custody === 'su10'));
+  const askCustody = toCentral && held.some(isContractorRef);
+  const askMol = toCentral && (held.some(isMolRef) || (askCustody && s.custody === 'su10'));
   return {
     viaAllowed,
     askCustody,
     askMol,
     molRequired: askMol && !s.sameSite,
-    warehouseSiteId: s.to === CENTRAL ? toSiteOf(s) : via ? viaSiteOf(s) : undefined,
+    warehouseSiteId: toCentral ? toSiteOf(s) : undefined,
   };
 }
 
@@ -207,7 +210,6 @@ export function transferBody(
     to: sideInput(s.to!, toSiteOf(s)!, mol),
     viaCentral: via,
     viaSiteId: via ? viaSiteOf(s)! : null,
-    viaMolId: via ? mol : null,
     centralCustody: q.askCustody ? s.custody : null,
     comment: comment.trim() || null,
     items: items.map((i) => toInput(i, s.from === CENTRAL)),
@@ -241,9 +243,12 @@ export function sidesFromCard(card: Transfer): FormSides & Required<Pick<Transfe
   const names: Record<SideRef, string> = {};
   for (const side of [card.from, card.to]) {
     const ref = sideRef(side);
-    if (ref && ref !== CENTRAL) names[ref] = (side.kind === 'mol' ? side.mol : side.contractor)!.name;
+    // Склада в списках нет — у прежней заявки он виден в группе «Из заявки».
+    if (ref === CENTRAL) names[ref] = CENTRAL_LABEL;
+    else if (ref) names[ref] = (side.kind === 'mol' ? side.mol : side.contractor)!.name;
   }
-  const mol = card.viaCentral ? card.viaMol : card.to.kind === 'central' ? card.to.mol : null;
+  const toCentral = card.to.kind === 'central';
+  const mol = toCentral ? card.to.mol : null;
   if (mol) names[`mol:${mol.id}`] = mol.name;
   for (const i of card.items) if (i.holder) names[holderRef(i.holder)] = i.holder.name;
   return {
@@ -254,7 +259,7 @@ export function sidesFromCard(card: Transfer): FormSides & Required<Pick<Transfe
     to: sideRef(card.to),
     viaCentral: card.viaCentral,
     viaSiteId: card.viaSite?.id ?? null,
-    custody: card.centralCustody,
+    custody: toCentral ? card.centralCustody : null,
     warehouseMolId: mol?.id ?? null,
     names,
     sites: [card.from.site, card.to.site],

@@ -610,11 +610,17 @@ describe('вкладка «Объекты»', () => {
     const dialog = (await screen.findByText('Новое перемещение')).closest<HTMLElement>('.ant-modal')!;
     await waitFor(() => expect(within(dialog).getByText('ООО "КС"')).toBeTruthy());
     expect(within(dialog).getByText('Выберите, кому')).toBeTruthy();
-    cleanup();
+  });
+
+  it('перемещают от человека: кнопки «со склада» нет, в «Кому» склада нет', async () => {
     await openSite();
-    fireEvent.click(screen.getByRole('button', { name: /Переместить со склада/ }));
-    const d2 = (await screen.findByText('Новое перемещение')).closest<HTMLElement>('.ant-modal')!;
-    expect(within(d2).getByText('Центральный склад')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Переместить со склада/ })).toBeNull();
+    fireEvent.click(within(screen.getByText('ООО "КС"').closest('tr')!).getByRole('button', { name: /Переместить/ }));
+    const dialog = (await screen.findByText('Новое перемещение')).closest<HTMLElement>('.ant-modal')!;
+    fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: 'Кому' }));
+    const options = () => [...document.querySelectorAll('.ant-select-item-option')].map((o) => o.textContent);
+    await waitFor(() => expect(options().length).toBeGreaterThan(0));
+    expect(options().join('|')).not.toContain('Центральный склад');
   });
 });
 

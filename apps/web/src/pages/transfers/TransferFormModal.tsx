@@ -1,14 +1,14 @@
 // «Новое перемещение» и правка заявки — одна форма на все варианты, сверху вниз: объект →
-// от кого → кому → материалы → «Что изменится». Стороны — Центральный склад, МОЛ или
-// подрядчик, в том числе на одном объекте (переход по документам, без вывоза). Лишние
-// вопросы не показываются: за кем числится материал подрядчика на складе и МОЛ склада
-// спрашиваются, только когда материал идёт на склад или через него.
+// от кого → кому → материалы → «Что изменится». Стороны — МОЛ или подрядчик, в том числе на
+// одном объекте (переход по документам, без вывоза). «Через Центральный склад» — пометка в
+// документе: вопросов и движений не добавляет. Склад стороной в списках не предлагается;
+// вопросы про него остались для заявок, созданных раньше.
 //
 // id заявки создаётся при открытии формы — повтор сохранения (двойное нажатие, обрыв
 // связи) не заводит вторую заявку. Позиции — из остатков отправителя, вручную или из
 // Excel; остаток каждой строки сверяет сервер (предпросмотр), сообщение — у своей строки.
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Button,
@@ -26,7 +26,7 @@ import {
   message,
 } from 'antd';
 import { DeleteOutlined, DownloadOutlined, PaperClipOutlined, PlusOutlined, UploadOutlined } from '@ant-design/icons';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   TRANSFER_ATTACHMENT_EXTENSIONS,
   TRANSFER_ATTACHMENT_MAX_BYTES,
@@ -41,7 +41,7 @@ import { UnitSelect } from '../../shared/ui/UnitSelect';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
-import { ChangesPreview } from './ChangesPreview';
+import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
 import { StockPickerModal, takenKey } from './StockPickerModal';
 import { transferErrorText } from './TransferFactModals';
@@ -77,6 +77,16 @@ function useDebounced<T>(value: T, ms: number): T {
   }, [value, ms]);
   return v;
 }
+
+/** Строка из предпросмотра и сколько по её позиции запрошено — на момент расчёта. */
+type LineCheck = { line: PreviewLine; asked: ReturnType<typeof requestedTotal> };
+const NO_CHECKS = new Map<string, LineCheck>();
+
+/** Текст в ячейке рядом с полями: отступ — до строки текста внутри поля высотой 32. */
+const CellText = ({ children }: { children: ReactNode }) => <div style={{ paddingTop: 5 }}>{children}</div>;
+
+/** Поля строки — на одной линии: подсказка под названием их не сдвигает. */
+const topCell = () => ({ style: { verticalAlign: 'top' as const } });
 
 /** Ряд формы: подпись слева, поле справа. */
 function Field({ label, children }: { label: ReactNode; children: ReactNode }) {
@@ -267,16 +277,38 @@ export function TransferFormModal({
     enabled: !!sentKey && sentKey === bodyKey,
     retry: false,
     gcTime: 60_000,
+    // Прежний расчёт стоит на месте, пока не пришёл новый: блок не пропадает при вводе.
+    placeholderData: keepPreviousData,
     // Остаток мог освободиться (чужую заявку отменили) — форма узнаёт об этом сама.
     refetchInterval: 20_000,
     refetchOnWindowFocus: true,
   });
-  const current = !!bodyKey && sentKey === bodyKey;
-  const lines = current ? preview.data?.lines : undefined;
-  const lineOf = new Map<string, PreviewLine>(lines ? filled.map((i, n) => [i.key, lines[n]!] as const) : []);
+  const failure = problem ? null : previewFailure(preview);
+  const lines =
+    !!bodyKey && sentKey === bodyKey && !preview.isPlaceholderData && !failure ? preview.data?.lines : undefined;
+  const fresh = lines
+    ? new Map(
+        filled.flatMap((i, n) =>
+          lines[n] ? [[i.key, { line: lines[n], asked: requestedTotal(filled, lines, n) }] as const] : [],
+        ),
+      )
+    : null;
+  // Пока идёт пересчёт, «Доступно», подсказка и запрет отправки держатся по прежнему ответу —
+  // только при тех же сторонах: у другого человека остаток другой.
+  const sidesKey = [sides.fromSiteId, toSiteId, sides.from, sides.to].join('|');
+  const last = useRef({ sidesKey, checks: NO_CHECKS });
+  useEffect(() => {
+    if (fresh) last.current = { sidesKey, checks: fresh };
+  });
+  const checks = fresh ?? (!failure && last.current.sidesKey === sidesKey ? last.current.checks : NO_CHECKS);
+  const checkOf = (i: DraftItem): LineCheck | undefined => {
+    const c = checks.get(i.key);
+    // Позицию уже выбрали — просьба «выберите нужную» отпала, не дожидаясь ответа.
+    return c?.line.status === 'ambiguous' && i.sourceKey ? undefined : c;
+  };
   const blocks = (l: PreviewLine | undefined) =>
     l?.status === 'ambiguous' || (l?.status === 'not_enough' && sides.sameSite);
-  const stockErrors = filled.filter((i) => blocks(lineOf.get(i.key))).length;
+  const stockErrors = filled.filter((i) => blocks(checkOf(i)?.line)).length;
   const invalidRows = localErrors + stockErrors;
   const waiting = problem
     ? problem
@@ -359,16 +391,14 @@ export function TransferFormModal({
   const contractorName =
     isContractorRef(sides.from) && senderName ? senderName : 'подрядчиком';
   const warehouseCode = codeOf(ask.warehouseSiteId);
-  const molExcluded = [
-    ask.warehouseSiteId === sides.fromSiteId ? sides.from : null,
-    ask.warehouseSiteId === toSiteId ? sides.to : null,
-  ];
+  const molExcluded = [ask.warehouseSiteId === sides.fromSiteId ? sides.from : null];
 
   const lineNote = (i: DraftItem): ReactNode => {
     const errors = rowErrors.get(i.key);
     if (errors?.length) return <Note type="danger">{errors.join('; ')}</Note>;
-    const l = lineOf.get(i.key);
-    if (!l) return null;
+    const check = checkOf(i);
+    if (!check) return null;
+    const l = check.line;
     if (l.status === 'ambiguous') {
       return (
         <div>
@@ -407,7 +437,7 @@ export function TransferFormModal({
       );
     }
     if (l.status === 'not_enough') {
-      const text = shortageText(l.available, requestedTotal(filled, lines!, filled.indexOf(i)));
+      const text = shortageText(l.available, check.asked);
       return sides.sameSite ? (
         <Note type="danger">{text}</Note>
       ) : (
@@ -428,18 +458,18 @@ export function TransferFormModal({
   };
 
   const lineColumns = [
-    { title: '#', key: 'n', width: 40, render: (_: unknown, i: DraftItem) => filled.indexOf(i) + 1 || '' },
+    { title: '#', key: 'n', width: 40, render: (_: unknown, i: DraftItem) => <CellText>{filled.indexOf(i) + 1 || ''}</CellText> },
     {
       title: 'Наименование',
       key: 'name',
       render: (_: unknown, i: DraftItem) => (
         <div>
           {i.sourceKey ? (
-            <div>
+            <CellText>
               {i.nameRaw}
               {i.inventoryNumber ? <Typography.Text type="secondary"> · инв. {i.inventoryNumber}</Typography.Text> : null}
               {i.purpose ? <Tag style={{ marginLeft: 6 }}>{DELIVERY_PURPOSE_LABELS[i.purpose]}</Tag> : null}
-            </div>
+            </CellText>
           ) : (
             <>
               <Input
@@ -477,14 +507,14 @@ export function TransferFormModal({
             width: 230,
             render: (_: unknown, i: DraftItem) =>
               i.sourceKey && i.holder ? (
-                <div>
+                <CellText>
                   {holderTitle({ kind: isMolRef(i.holder) ? 'mol' : 'contractor', name: i.holderName ?? nameOfRef(fromOptions.groups, i.holder) ?? '…' })}
                   {i.fromStorage ? (
                     <div>
                       <Tag color="cyan">с хранения</Tag>
                     </div>
                   ) : null}
-                </div>
+                </CellText>
               ) : (
                 <>
                   <SideSelect
@@ -519,8 +549,10 @@ export function TransferFormModal({
       key: 'kind',
       width: 150,
       render: (_: unknown, i: DraftItem) => {
-        const types = lineOf.get(i.key)?.types ?? i.types ?? [];
-        if (i.sourceKey) return types.length || i.itemKind === 'material' ? <MaterialTypes types={types} /> : 'ОС';
+        const types = checkOf(i)?.line.types ?? i.types ?? [];
+        if (i.sourceKey) {
+          return <CellText>{types.length || i.itemKind === 'material' ? <MaterialTypes types={types} /> : 'ОС'}</CellText>;
+        }
         return (
           <>
             <Select
@@ -544,7 +576,7 @@ export function TransferFormModal({
       width: 100,
       render: (_: unknown, i: DraftItem) =>
         i.sourceKey ? (
-          i.unit
+          <CellText>{i.unit}</CellText>
         ) : (
           <UnitSelect
             size="middle"
@@ -561,8 +593,8 @@ export function TransferFormModal({
       width: 95,
       align: 'right' as const,
       render: (_: unknown, i: DraftItem) => {
-        const l = lineOf.get(i.key);
-        return l ? qtyRu(l.available) : i.sourceKey ? qtyRu(i.available) : '—';
+        const l = checkOf(i)?.line;
+        return <CellText>{l ? qtyRu(l.available) : i.sourceKey ? qtyRu(i.available) : '—'}</CellText>;
       },
     },
     {
@@ -575,7 +607,7 @@ export function TransferFormModal({
           min={0}
           decimalSeparator=","
           style={{ width: '100%' }}
-          status={blocks(lineOf.get(i.key)) ? 'error' : undefined}
+          status={blocks(checkOf(i)?.line) ? 'error' : undefined}
           disabled={i.itemKind === 'asset'}
           value={i.qty === null ? null : Number(i.qty)}
           onChange={(v) => patch(i.key, { qty: v === null || v === undefined ? null : String(v) })}
@@ -605,6 +637,7 @@ export function TransferFormModal({
           danger
           icon={<DeleteOutlined />}
           aria-label="Удалить строку"
+          style={{ marginTop: 4 }}
           onClick={() => setItems((p) => p.filter((x) => x.key !== i.key))}
         />
       ),
@@ -721,11 +754,12 @@ export function TransferFormModal({
         ) : (
           <SideSelect
             ariaLabel="От кого"
-            placeholder={sides.fromSiteId ? 'Центральный склад, МОЛ или подрядчик' : 'Сначала выберите объект'}
+            placeholder={sides.fromSiteId ? 'МОЛ или подрядчик' : 'Сначала выберите объект'}
             style={{ maxWidth: 520 }}
             value={sides.from}
             groups={fromOptions.groups}
             loading={fromOptions.loading}
+            failed={fromOptions.failed}
             disabled={!sides.fromSiteId || fromLocked}
             onChange={(ref) => changeSender({ from: ref })}
           />
@@ -735,30 +769,23 @@ export function TransferFormModal({
       <Field label="Кому">
         <SideSelect
           ariaLabel="Кому"
-          placeholder={toSiteId ? 'Центральный склад, МОЛ или подрядчик' : 'Сначала выберите объект'}
+          placeholder={toSiteId ? 'МОЛ или подрядчик' : 'Сначала выберите объект'}
           style={{ maxWidth: 520 }}
           value={sides.to}
           groups={toOptions.groups}
           loading={toOptions.loading}
+          failed={toOptions.failed}
           disabled={!toSiteId}
           exclude={sides.sameSite ? sides.from : null}
           onChange={(ref) =>
-            setSides((p) => ({
-              ...p,
-              to: ref,
-              ...(ref === CENTRAL ? { viaCentral: false, viaSiteId: null } : {}),
-              // МОЛ склада и получатель — разные люди.
-              ...(ref && ref === molRef ? { warehouseMolId: null } : {}),
-            }))
+            setSides((p) => ({ ...p, to: ref, ...(ref === CENTRAL ? { viaCentral: false, viaSiteId: null } : {}) }))
           }
         />
         {ask.viaAllowed ? (
           <div style={{ marginTop: 8 }}>
             <Checkbox
               checked={sides.viaCentral}
-              onChange={(e) =>
-                setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null, warehouseMolId: null }))
-              }
+              onChange={(e) => setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null }))}
             >
               Через Центральный склад
             </Checkbox>
@@ -767,7 +794,7 @@ export function TransferFormModal({
                 aria-label="Склад объекта"
                 style={{ marginLeft: 16 }}
                 value={viaSiteOf(sides)}
-                onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string, warehouseMolId: null }))}
+                onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string }))}
               >
                 <Radio value={sides.fromSiteId}>склад {codeOf(sides.fromSiteId)}</Radio>
                 <Radio value={sides.toSiteId}>склад {codeOf(sides.toSiteId)}</Radio>
@@ -787,8 +814,7 @@ export function TransferFormModal({
           >
             <Space direction="vertical" size={4}>
               <Radio value="owner">
-                материал остаётся за {contractorName}
-                {sides.viaCentral ? ' до выдачи' : ' — склад только хранит'}
+                материал остаётся за {contractorName} — склад только хранит
               </Radio>
               <Radio value="su10">материал передаётся СУ-10 — числится на МОЛ склада</Radio>
             </Space>
@@ -806,6 +832,7 @@ export function TransferFormModal({
             value={molRef}
             groups={molGroups(warehouseOptions.groups, molExcluded)}
             loading={warehouseOptions.loading}
+            failed={warehouseOptions.failed}
             onChange={(ref) => setSides((p) => ({ ...p, warehouseMolId: ref ? ref.slice(4) : null }))}
           />
           <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
@@ -842,14 +869,14 @@ export function TransferFormModal({
         dataSource={items}
         scroll={{ x: central ? 1080 : 900, y: items.length > 8 ? 420 : undefined }}
         rowClassName={(i) =>
-          rowErrors.get(i.key)?.length || blocks(lineOf.get(i.key)) ? 'matcheck-transfer-row-error' : ''
+          rowErrors.get(i.key)?.length || blocks(checkOf(i)?.line) ? 'matcheck-transfer-row-error' : ''
         }
         locale={{
           emptyText: canPick
             ? 'Выберите из остатков отправителя, впишите вручную или загрузите из Excel'
             : 'Впишите материалы вручную или загрузите из Excel',
         }}
-        columns={lineColumns}
+        columns={lineColumns.map((c) => ({ ...c, onCell: topCell }))}
       />
       <style>{`.matcheck-transfer-row-error > td { background: #fff1f0 !important; }`}</style>
 
@@ -858,11 +885,11 @@ export function TransferFormModal({
           Что изменится
         </Typography.Title>
         <ChangesPreview
-          data={current ? preview.data : undefined}
-          loading={!current || preview.isFetching}
-          error={current && preview.isError ? transferErrorText(preview.error) : null}
+          data={problem || !filled.length ? undefined : preview.data}
+          stale={preview.isPlaceholderData}
+          error={failure ? transferErrorText(failure) : null}
           siteCode={codeOf(sides.fromSiteId)}
-          hint={bodyKey ? null : 'Появится, когда выбраны стороны и материалы'}
+          hint="Появится, когда выбраны стороны и материалы"
         />
       </div>
 

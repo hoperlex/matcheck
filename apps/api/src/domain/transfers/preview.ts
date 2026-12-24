@@ -62,7 +62,6 @@ export async function previewTransferCard(
   const rows = await loadItems(db, id);
   const body = bodyOfRow(t, rows);
   if (input.toMolId && body.sides.toKind !== 'contractor') body.sides.toMolId = input.toMolId;
-  if (input.viaMolId && body.sides.viaCentral) body.sides.viaMolId = input.viaMolId;
   if (input.centralCustody && body.sides.centralCustody) {
     body.sides.centralCustody = input.centralCustody;
   }

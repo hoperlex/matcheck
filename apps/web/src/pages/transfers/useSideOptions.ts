@@ -1,6 +1,7 @@
 // Кого можно выбрать стороной перемещения на объекте: сначала те, кто на объекте есть
 // (МОЛ с остатком, подрядчики по связи или остатку), ниже — остальные МОЛ: привязки МОЛ
-// к объекту в базе нет.
+// к объекту в базе нет. Центрального склада в списках нет (решение владельца 24.12.2026):
+// материал всегда числится за человеком — сдать на склад значит выбрать принимающего МОЛ.
 
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -8,7 +9,7 @@ import type { CustomerCounterparty, ResponsiblePerson, WarehouseTransferOptions 
 import { api } from '../../services/api';
 import { warehousesApi, warehousesKeys } from '../../services/warehouses';
 import { usePermissions } from '../../shared/hooks/usePermissions';
-import { CENTRAL, CENTRAL_LABEL, isMolRef, type SideRef } from './sides';
+import { isMolRef, type SideRef } from './sides';
 
 export type SideOption = {
   value: SideRef;
@@ -19,7 +20,7 @@ export type SideOption = {
 };
 export type SideGroup = { label: string; options: SideOption[] };
 
-export type SideOptions = { groups: SideGroup[]; loading: boolean };
+export type SideOptions = { groups: SideGroup[]; loading: boolean; /** Списки не загрузились. */ failed: boolean };
 
 const group = (label: string, options: SideOption[]): SideGroup[] => (options.length ? [{ label, options }] : []);
 
@@ -50,11 +51,9 @@ export function useSideOptions(
 
   const groups = useMemo<SideGroup[]>(() => {
     if (!siteId) return [];
-    const central: SideGroup = { label: 'Склад объекта', options: [{ value: CENTRAL, label: CENTRAL_LABEL }] };
     let out: SideGroup[];
     if (member) {
       out = [
-        central,
         ...group(
           'Подрядчики на объекте',
           member.contractors
@@ -65,7 +64,6 @@ export function useSideOptions(
       ];
     } else if (plain) {
       out = [
-        central,
         ...group('МОЛ', (mols.data?.items ?? []).map((m) => ({ value: `mol:${m.id}`, label: m.fullName }))),
         ...group(
           'Подрядчики',
@@ -74,10 +72,8 @@ export function useSideOptions(
       ];
     } else {
       const d = site.data;
-      if (!d) return withNames([central], names);
-      const total = [...d.mols, ...d.contractors].reduce((s, h) => s + h.positions, 0);
+      if (!d) return withNames([], names);
       out = [
-        { label: 'Склад объекта', options: [{ value: CENTRAL, label: CENTRAL_LABEL, positions: total }] },
         ...group('МОЛ на объекте', d.mols.map((h) => ({ value: h.holder, label: h.name, positions: h.positions }))),
         ...group(
           'Подрядчики на объекте',
@@ -92,7 +88,11 @@ export function useSideOptions(
     return withNames(out, names);
   }, [siteId, member, plain, site.data, mols.data, contractors.data, names]);
 
-  return { groups, loading: site.isLoading || mols.isLoading || contractors.isLoading };
+  return {
+    groups,
+    loading: site.isLoading || mols.isLoading || contractors.isLoading,
+    failed: site.isLoadingError || mols.isLoadingError || contractors.isLoadingError,
+  };
 }
 
 /** Стороны заявки, которых в списках объекта нет, — отдельной группой, чтобы не показать id. */

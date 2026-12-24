@@ -16,7 +16,7 @@ import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import type { externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
 import type { ColumnToolsState, ToolColumn } from '../../shared/ui/columnTools';
 import { parseCsvIds } from '../../shared/utils/csvIds';
-import { CENTRAL, type SideRef } from '../transfers/sides';
+import type { SideRef } from '../transfers/sides';
 import { tableWidth } from './positionsTable';
 import { HeaderHint, HolderTags, LoadError, busy, countRu as ru, plural } from './shared';
 
@@ -156,16 +156,9 @@ function SiteCard({ row, date, ...actions }: { row: WarehouseSiteRow; date: stri
           Центральный склад {row.code} · {ru(row.total.positions)}{' '}
           {plural(row.total.positions, 'позиция', 'позиции', 'позиций')}
         </Typography.Title>
-        <Space>
-          <Button size="small" onClick={() => actions.onOpenMaterials(row.id, null)}>
-            Все материалы склада
-          </Button>
-          {actions.canMove ? (
-            <Button size="small" type="primary" icon={<SwapOutlined />} onClick={() => actions.onMove(row.id, CENTRAL)}>
-              Переместить со склада
-            </Button>
-          ) : null}
-        </Space>
+        <Button size="small" onClick={() => actions.onOpenMaterials(row.id, null)}>
+          Все материалы склада
+        </Button>
       </Space>
       {section('Материалы МОЛ (СУ-10)', site.data.mols)}
       {section('Материалы подрядчиков', site.data.contractors)}
