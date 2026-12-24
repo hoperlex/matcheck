@@ -11,6 +11,8 @@
  *     сверки, повтор — без нового события;
  *   - приёмка планшета по своей заявке: автоотгрузка, правка принятого — строки
  *     автоотгрузки следуют, событие изменения одно, повтор без событий;
+ *   - планшеты 1.0.43 без сети: приёмка доходит раньше отгрузки — автоотгрузку заменяет
+ *     настоящая, повтор каждого запроса ничего не добавляет;
  *   - заявка чужого объекта — операция сохраняется без связи;
  *   - не перемещение со старой версией — по-прежнему 409.
  *
@@ -392,6 +394,99 @@ suite('перемещение на путях сохранения операц�
     const again = await req('POST', '/api/v1/deliveries', { ...edit, baseVersion: version });
     expect(again.statusCode).toBe(200);
     expect((await card(id)).events.filter((e) => e.event === 'receipt_updated')).toHaveLength(1);
+  });
+
+  it('без сети у обоих: приёмка раньше отгрузки — автоотгрузку заменяет настоящая, повторы ничего не добавляют', async () => {
+    const { id, items } = await newTransfer();
+    const [l1, l2] = [items[0]!.id, items[1]!.id];
+    // Оба этапа прошли без сети: в очереди планшета остаётся одно тело — 2 этап. Для
+    // сервера это создание сразу подтверждённой операции (baseVersion 0).
+    const at = new Date().toISOString();
+    const body = (opId: string, siteId: string, qty: string) => ({
+      id: opId,
+      statusCode: 'confirmed_mol',
+      siteId,
+      vehiclePlate: 'В777ОР77',
+      confirmedByMolAt: at,
+      transferId: id,
+      baseVersion: 0,
+      items: [
+        { id: randomUUID(), nameRaw: 'Опалубка', qtyActual: qty, unit: 'шт', lineNo: 1, transferItemId: l1 },
+        { id: randomUUID(), nameRaw: 'Перфоратор', qtyActual: '1', unit: 'шт', lineNo: 2, transferItemId: l2 },
+      ],
+    });
+    const receipt = { ...body(randomUUID(), siteB, '35'), arrivedAt: at };
+    const shipment = { ...body(randomUUID(), siteA, '40'), kind: 'transfer', destSiteId: siteB, shippedAt: at };
+    const receive = async () => {
+      asTablet(kppB, siteB);
+      const res = await req('POST', '/api/v1/deliveries', receipt);
+      expect(res.statusCode, res.body).toBe(200);
+    };
+    const ship = async () => {
+      asTablet(kppA, siteA);
+      const res = await req('POST', '/api/v1/shipments', shipment);
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json() as { transfer: { duplicate: boolean; auto: boolean } };
+    };
+    const operations = async () => {
+      const rows = await sql<{ id: string; side: string; marked: boolean; duplicate: boolean; lines: number }[]>`
+        SELECT s.id, 'shipment' AS side, s.pending_deletion_at IS NOT NULL AS marked, s.transfer_duplicate AS duplicate,
+               (SELECT count(*)::int FROM shipment_items i WHERE i.shipment_id = s.id) AS lines
+          FROM shipments s WHERE s.transfer_id = ${id}
+        UNION ALL
+        SELECT d.id, 'delivery', d.pending_deletion_at IS NOT NULL, d.transfer_duplicate,
+               (SELECT count(*)::int FROM delivery_items i WHERE i.delivery_id = d.id)
+          FROM deliveries d WHERE d.transfer_id = ${id}
+        ORDER BY 2, 3`;
+      return rows.map((r) => ({ ...r }));
+    };
+
+    await receive();
+    const early = await card(id);
+    expect(early.state).toBe('received');
+    expect(early.shipment).toMatchObject({ auto: true });
+    const autoId = early.shipment!.id;
+    await receive(); // ответ до планшета не дошёл — то же тело ещё раз
+    expect((await card(id)).events).toHaveLength(early.events.length);
+
+    expect((await ship()).transfer).toMatchObject({ duplicate: false, auto: false });
+    const done = await card(id);
+    expect(done.state).toBe('received');
+    expect(done.shipment).toMatchObject({ id: shipment.id, auto: false });
+    expect(done.items.map((i) => [i.shippedQty, i.receivedQty])).toEqual([
+      ['40', '35'],
+      ['1', '1'],
+    ]);
+    const expected = [
+      { id: receipt.id, side: 'delivery', marked: false, duplicate: false, lines: 2 },
+      { id: shipment.id, side: 'shipment', marked: false, duplicate: false, lines: 2 },
+      { id: autoId, side: 'shipment', marked: true, duplicate: false, lines: 2 },
+    ];
+    expect(await operations()).toEqual(expected);
+
+    // Повторы обеих сторон уже после замены: ни записей, ни новой автоотгрузки, ни событий.
+    await ship();
+    await receive();
+    expect(await operations()).toEqual(expected);
+    const last = await card(id);
+    expect(last.events).toHaveLength(done.events.length);
+    expect(last.items).toEqual(done.items);
+
+    // Получатель исправил принятое: вторая отгрузка не появляется, а отгруженное, которое
+    // записал отправитель, за принятым больше не следует.
+    const [d] = await sql<{ version: number }[]>`SELECT version FROM deliveries WHERE id = ${receipt.id}`;
+    asTablet(kppB, siteB);
+    const fixed = await req('POST', '/api/v1/deliveries', {
+      ...receipt,
+      baseVersion: d!.version,
+      items: receipt.items.map((i, n) => (n === 0 ? { ...i, qtyActual: '34' } : i)),
+    });
+    expect(fixed.statusCode, fixed.body).toBe(200);
+    expect(await operations()).toEqual(expected);
+    expect((await card(id)).items.map((i) => [i.shippedQty, i.receivedQty])).toEqual([
+      ['40', '34'],
+      ['1', '1'],
+    ]);
   });
 
   it('заявка чужого объекта — операция сохраняется без связи; не перемещение — по-прежнему 409', async () => {
