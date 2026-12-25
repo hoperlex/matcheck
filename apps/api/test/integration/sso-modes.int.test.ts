@@ -106,6 +106,85 @@ suite('режимы входа: планшет прежний, офис по р�
       expect(res.json()).toEqual({ error: 'invalid_credentials', message: 'Invalid email or password' });
     });
 
+    // Настройка без роли планшета — ошибка на сервере, которая не должна гасить планшеты.
+    it.each([
+      ['как на бою', undefined],
+      ['без роли планшета', 'contractor'],
+    ])('переключение mixed → keycloak (AUTH_PASSWORD_ROLES %s): вход планшета живёт', async (_name, roles) => {
+      h.setMode('mixed');
+      const tablet = (await login(inspector.email, PASSWORD, true)).json() as { refreshToken: string };
+      const office = await createSessionAndRefresh(manager.id, undefined, undefined);
+      h.setMode('keycloak', roles ? { AUTH_PASSWORD_ROLES: roles } : {});
+
+      const r = await mobileRefresh(tablet.refreshToken);
+      expect(r.statusCode).toBe(200);
+      expect((await mobileRefresh(r.json().refreshToken)).statusCode).toBe(200);
+      expect((await login(inspector.email, PASSWORD, true)).statusCode).toBe(200);
+      // Офису послабления нет.
+      expect((await mobileRefresh(office.token)).statusCode).toBe(401);
+      expect(await h.sessionAlive(office.sessionId)).toBe(false);
+    });
+
+    it.each(MODES)('режим %s: ответ потерялся, повтор через 10 минут — вход жив', async (mode) => {
+      h.setMode(mode);
+      const s = await createSessionAndRefresh(inspector.id, undefined, undefined);
+      const first = await mobileRefresh(s.token);
+      await h.shiftTime(s.sessionId, 600);
+      const again = await mobileRefresh(s.token);
+      expect(again.statusCode).toBe(200);
+      expect(again.json().refreshToken).toBe(first.json().refreshToken);
+      expect(await h.sessionAlive(s.sessionId)).toBe(true);
+    });
+
+    it('послабление — по роли, а не по заголовку: менеджер с X-Client-Type: mobile погашен', async () => {
+      h.setMode('mixed');
+      const s = await createSessionAndRefresh(manager.id, undefined, undefined);
+      await mobileRefresh(s.token);
+      await h.shiftTime(s.sessionId, 600);
+      const again = await mobileRefresh(s.token);
+      expect(again.statusCode).toBe(401);
+      expect(again.json()).toEqual({ error: 'invalid_refresh' });
+      expect(await h.sessionAlive(s.sessionId)).toBe(false);
+    });
+
+    it.each([
+      ['как на бою', undefined],
+      ['без роли планшета', 'contractor'],
+    ])('новая учётка планшета в keycloak целиком (AUTH_PASSWORD_ROLES %s)', async (_name, roles) => {
+      h.setMode('keycloak', roles ? { AUTH_PASSWORD_ROLES: roles } : {});
+      const email = `kpp-path.${randomUUID().slice(0, 6)}@tt.com`;
+      const created = await asAdmin('POST', '/api/v1/admin/users', {
+        email,
+        fullName: 'КПП Новый',
+        role: 'inspector_kpp',
+        siteId: await h.createSite(),
+      });
+      expect(created.statusCode).toBe(200);
+      const id = created.json().id as string;
+      try {
+        const link = await asAdmin('POST', `/api/v1/admin/users/${id}/password-reset-link`);
+        expect(link.statusCode).toBe(200);
+        const token = String(link.json().url).split('#')[1]!;
+        const consume = () =>
+          h.app.inject({
+            method: 'POST',
+            url: '/api/v1/public/password-reset/consume',
+            payload: { token, newPassword: PASSWORD },
+          });
+        expect((await consume()).statusCode).toBe(200);
+        // Ссылка одноразовая.
+        expect((await consume()).statusCode).not.toBe(200);
+
+        const signedIn = await login(email, PASSWORD, true);
+        expect(signedIn.statusCode).toBe(200);
+        expect((await mobileRefresh(signedIn.json().refreshToken)).statusCode).toBe(200);
+      } finally {
+        await h.sql`DELETE FROM password_reset_tokens WHERE user_id = ${id}`;
+        await h.sql`DELETE FROM auth_events WHERE user_id = ${id}`;
+        await h.sql`DELETE FROM users WHERE id = ${id}`;
+      }
+    });
+
     it('сброс пароля по ссылке админа для инспектора работает и в keycloak', async () => {
       h.setMode('keycloak');
       const link = await asAdmin('POST', `/api/v1/admin/users/${inspector.id}/password-reset-link`);

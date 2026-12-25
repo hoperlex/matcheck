@@ -4,8 +4,22 @@ import { db } from '../../db/client.js';
 import { refreshTokens, sessions, authEvents } from '../../db/schema.js';
 import { deriveReplacementToken, replacementKeyVersions, sha256Hex } from './crypto.js';
 import { loadEnv } from '../../lib/env.js';
+import { isTabletRole } from '../../lib/roles.js';
 
 const ENV = loadEnv();
+
+/**
+ * Предел поздних повторов (старше REFRESH_REUSE_GRACE_SECONDS) у планшета на
+ * одну сессию. Без него копия токена и сам планшет, отставая друг от друга на
+ * один шаг, продлевали бы вход бесконечно и незаметно.
+ *
+ * Числа — по боевой базе за 60 дней до 25.12.2026: исправный планшет терял ответ
+ * не чаще 6 раз за сутки и 13 раз за 7 дней, а продлевает вход от 10 раз в сутки.
+ * Копия вызывает поздний повтор почти на каждом продлении, то есть упирается в
+ * предел за часы, на самом тихом планшете — примерно за сутки.
+ */
+const LATE_REPLAY_MAX_PER_DAY = 8;
+const LATE_REPLAY_MAX_PER_WEEK = 20;
 
 export type IssueResult = { token: string; sessionId: string; expiresAt: Date };
 
@@ -130,6 +144,13 @@ export async function createSessionAndRefresh(
  * Повторное предъявление уже отозванного токена больше не означает «кража»
  * автоматически: сначала пробуем идемпотентный повтор (см. tryReplay) — это
  * штатный исход потерянного ответа, а не атака.
+ *
+ * Планшет КПП (парольная сессия роли из TABLET_ROLES) живёт по своим правилам:
+ * связь на объекте пропадает на часы, поэтому повтор принимается и позже окна
+ * (с пределом LATE_REPLAY_MAX_*), а абсолютный срок отсчитывается заново при
+ * каждом продлении — вход кончается, только если планшет молчал
+ * REFRESH_TOKEN_TTL_DAYS. Роль берётся из базы, а не из X-Client-Type: заголовок
+ * может прислать кто угодно.
  */
 export async function rotateRefreshToken(
   presentedToken: string,
@@ -182,7 +203,14 @@ export async function rotateRefreshTokenWithPolicy(
     // исход гонки «повтор старого токена против ротации нового» зависел бы от
     // случайного порядка внутри Postgres.
     const [session] = await tx
-      .select({ id: sessions.id, userId: sessions.userId, authMethod: sessions.authMethod })
+      .select({
+        id: sessions.id,
+        userId: sessions.userId,
+        authMethod: sessions.authMethod,
+        // Подзапрос вместо второго обращения к базе. Имя внешней колонки — полное:
+        // голое "user_id" внутри подзапроса зависело бы от набора колонок users.
+        role: sql<string>`(SELECT u.role::text FROM users u WHERE u.id = sessions.user_id)`,
+      })
       .from(sessions)
       .where(and(eq(sessions.id, found.sessionId), isNull(sessions.invalidatedAt)))
       .limit(1)
@@ -191,20 +219,18 @@ export async function rotateRefreshTokenWithPolicy(
     // повторов от одного клиента иначе размножала бы одинаковые записи (на
     // проде такие серии по 3-4 события в минуту и наблюдались).
     if (!session) return null;
+    const tablet = session.authMethod === 'password' && isTabletRole(session.role);
 
     const current = await readTokenState(tx, found.id);
     if (!current) return null;
 
     // Политика сессии — до replay и до ротации, под той же блокировкой. Только
     // для токена, который может привести к выдаче: живого (не отозван, не
-    // просрочен) или родителя внутри grace-окна. Просроченный токен и так даст
-    // 401, а отозванный вне окна обязан дойти до tryReplay → killSession
-    // (refresh_reuse_detected): 503 «повторите» отложил бы гашение украденной
-    // цепочки.
-    const grace = ENV.REFRESH_REUSE_GRACE_SECONDS;
-    const mayIssue = current.revokedAt
-      ? grace > 0 && current.revokedAgeSec !== null && current.revokedAgeSec <= grace
-      : !current.expired;
+    // просрочен) или родителя, повтор которого ещё допустим. Просроченный токен
+    // и так даст 401, а отозванный вне окна обязан дойти до tryReplay →
+    // killSession (refresh_reuse_detected): 503 «повторите» отложил бы гашение
+    // украденной цепочки.
+    const mayIssue = current.revokedAt ? replayAllowedByAge(current, tablet) : !current.expired;
     let accessTtlSec: number | undefined;
     if (opts.sessionPolicy && mayIssue) {
       const verdict = await opts.sessionPolicy(tx, {
@@ -241,7 +267,7 @@ export async function rotateRefreshTokenWithPolicy(
     }
 
     if (current.revokedAt) {
-      const replayed = await tryReplay(tx, current, session.userId, presentedToken, ip, userAgent, capabilities);
+      const replayed = await tryReplay(tx, current, session.userId, presentedToken, tablet, ip, userAgent, capabilities);
       return replayed && accessTtlSec !== undefined ? { ...replayed, accessTtlSec } : replayed;
     }
     if (current.expired) return null;
@@ -268,7 +294,7 @@ export async function rotateRefreshTokenWithPolicy(
       // и идём тем же путём, что и обычный повтор.
       const after = await readTokenState(tx, current.id);
       if (!after) return null;
-      const replayed = await tryReplay(tx, after, session.userId, presentedToken, ip, userAgent, capabilities);
+      const replayed = await tryReplay(tx, after, session.userId, presentedToken, tablet, ip, userAgent, capabilities);
       return replayed && accessTtlSec !== undefined ? { ...replayed, accessTtlSec } : replayed;
     }
 
@@ -279,7 +305,9 @@ export async function rotateRefreshTokenWithPolicy(
         sessionId: current.sessionId,
         tokenHash: sha256Hex(newToken),
         expiresAt,
-        absoluteExpiresAt: current.absoluteExpiresAt,
+        absoluteExpiresAt: tablet
+          ? new Date(Date.now() + ENV.REFRESH_TOKEN_ABSOLUTE_MAX_DAYS * 86400_000)
+          : current.absoluteExpiresAt,
         ip,
         userAgent,
       })
@@ -368,14 +396,38 @@ async function touchSession(
     .where(eq(sessions.id, sessionId));
 }
 
+/** Почему повтор сочтён кражей — `meta.reason` события refresh_reuse_detected. */
+type ReuseReason =
+  | 'replay_disabled'
+  | 'outside_window'
+  | 'no_replacement'
+  | 'foreign_replacement'
+  | 'two_steps_behind'
+  | 'replacement_expired'
+  | 'not_derived'
+  | 'late_replay_limit';
+
+/** Что писать в журнал о предъявленном токене: id строки (не сам токен) и возраст. */
+function replayMeta(parent: TokenState): Record<string, unknown> {
+  return {
+    sessionId: parent.sessionId,
+    tokenId: parent.id,
+    ageSec: parent.revokedAgeSec === null ? null : Math.round(parent.revokedAgeSec),
+  };
+}
+
 async function killSession(
   tx: Tx,
-  sessionId: string,
+  parent: TokenState,
+  reason: ReuseReason,
   userId: string,
   ip: string | undefined,
   userAgent: string | undefined,
 ): Promise<null> {
-  await tx.update(sessions).set({ invalidatedAt: new Date() }).where(eq(sessions.id, sessionId));
+  await tx
+    .update(sessions)
+    .set({ invalidatedAt: new Date() })
+    .where(eq(sessions.id, parent.sessionId));
   await tx.insert(authEvents).values({
     // userId раньше не писался (сессию читали уже после ветвления) — теперь он
     // известен, и расследование «чей аккаунт трогали» не требует join'а по meta.
@@ -383,55 +435,97 @@ async function killSession(
     event: 'refresh_reuse_detected',
     ip,
     userAgent,
-    meta: { sessionId },
+    meta: { ...replayMeta(parent), reason },
   });
   return null;
+}
+
+/** Повтор старше окна — допустим только у планшета и только в пределах LATE_REPLAY_MAX_*. */
+function isLateReplay(parent: TokenState): boolean {
+  return parent.revokedAgeSec !== null && parent.revokedAgeSec > ENV.REFRESH_REUSE_GRACE_SECONDS;
+}
+
+/**
+ * Допустим ли повтор по возрасту — одно условие для политики сессии и для
+ * tryReplay: разойдись они, повтор обошёл бы политику режима.
+ */
+function replayAllowedByAge(parent: TokenState, tablet: boolean): boolean {
+  // Явная проверка нуля, а не сравнение возраста: у только что отозванного
+  // токена возраст округляется к нулю, и «age <= 0» пропустило бы replay даже
+  // при выключенном рубильнике. Рубильник действует и на планшет.
+  if (ENV.REFRESH_REUSE_GRACE_SECONDS === 0 || parent.revokedAgeSec === null) return false;
+  return tablet || !isLateReplay(parent);
+}
+
+/**
+ * Исчерпан ли предел поздних повторов сессии. Считаются разные токены, а не
+ * запросы: при рвущейся связи планшет шлёт один и тот же токен много раз, и это
+ * по-прежнему один потерянный ответ. Предъявленный токен из счёта исключён.
+ * Гонки нет: строка сессии заблокирована до конца транзакции.
+ */
+async function lateReplayLimitReached(tx: Tx, parent: TokenState, userId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({
+      day: sql<number>`(count(DISTINCT ${authEvents.meta}->>'tokenId')
+        FILTER (WHERE ${authEvents.ts} > clock_timestamp() - interval '24 hours'))::int`,
+      week: sql<number>`count(DISTINCT ${authEvents.meta}->>'tokenId')::int`,
+    })
+    .from(authEvents)
+    .where(
+      and(
+        eq(authEvents.userId, userId),
+        eq(authEvents.event, 'refresh_grace_replay'),
+        sql`${authEvents.ts} > clock_timestamp() - interval '7 days'`,
+        sql`${authEvents.meta}->>'sessionId' = ${parent.sessionId}`,
+        sql`${authEvents.meta}->>'late' = 'true'`,
+        sql`${authEvents.meta}->>'tokenId' <> ${parent.id}`,
+      ),
+    );
+  return !row || row.day >= LATE_REPLAY_MAX_PER_DAY || row.week >= LATE_REPLAY_MAX_PER_WEEK;
 }
 
 /**
  * Повтор уже отозванного токена: потерянный ответ или кража?
  *
  * Трактуем как потерянный ответ только при совпадении ВСЕХ условий: отзыв был
- * только что, у токена есть ровно один шаг цепочки вперёд, замена жива,
- * принадлежит той же сессии и выводится из предъявленного токена серверным
- * ключом. Иначе — прежнее поведение: сессия убивается.
+ * только что (у планшета — когда угодно, но с пределом поздних повторов), у
+ * токена есть ровно один шаг цепочки вперёд, замена жива, принадлежит той же
+ * сессии и выводится из предъявленного токена серверным ключом. Иначе —
+ * прежнее поведение: сессия убивается.
  *
  * Границы, принятые осознанно:
  *  - глубина цепочки ровно один шаг. Клиент, отставший на два шага (его замена
  *    уже ротирована дальше), получит 401 — редкий разлогин в обмен на то, что
  *    защита от кражи остаётся рабочей;
  *  - внутри окна вор со старым токеном тоже получит замену. Окно узкое,
- *    срок жизни не продлевается, событие пишется отдельным типом.
+ *    срок жизни не продлевается, событие пишется отдельным типом;
+ *  - у планшета окна нет: старый токен действует, пока замену не использовали.
+ *    Взамен считаются поздние повторы, и копия токена, работающая параллельно,
+ *    гасит сессию у обоих (LATE_REPLAY_MAX_*).
  */
 async function tryReplay(
   tx: Tx,
   parent: TokenState,
   userId: string,
   presentedToken: string,
+  tablet: boolean,
   ip: string | undefined,
   userAgent: string | undefined,
   capabilities?: string,
 ): Promise<RotateResult | null> {
-  const graceSeconds = ENV.REFRESH_REUSE_GRACE_SECONDS;
-  // Явная проверка нуля, а не сравнение возраста: у только что отозванного
-  // токена возраст округляется к нулю, и «age <= 0» пропустило бы replay даже
-  // при выключенном рубильнике.
-  if (graceSeconds === 0) return killSession(tx, parent.sessionId, userId, ip, userAgent);
+  const kill = (reason: ReuseReason) => killSession(tx, parent, reason, userId, ip, userAgent);
 
-  if (parent.revokedAgeSec === null || parent.revokedAgeSec > graceSeconds) {
-    return killSession(tx, parent.sessionId, userId, ip, userAgent);
-  }
-  if (!parent.replacedById) return killSession(tx, parent.sessionId, userId, ip, userAgent);
+  if (ENV.REFRESH_REUSE_GRACE_SECONDS === 0) return kill('replay_disabled');
+  if (!replayAllowedByAge(parent, tablet)) return kill('outside_window');
+  if (!parent.replacedById) return kill('no_replacement');
 
   const replacement = await readTokenState(tx, parent.replacedById);
-  if (!replacement) return killSession(tx, parent.sessionId, userId, ip, userAgent);
+  if (!replacement) return kill('no_replacement');
   // Замена из другой сессии — цепочка нарушена, это не наш потерянный ответ.
-  if (replacement.sessionId !== parent.sessionId) {
-    return killSession(tx, parent.sessionId, userId, ip, userAgent);
-  }
+  if (replacement.sessionId !== parent.sessionId) return kill('foreign_replacement');
   // Замена сама уже отозвана — клиент отстал на два шага (см. границы выше).
-  if (replacement.revokedAt) return killSession(tx, parent.sessionId, userId, ip, userAgent);
-  if (replacement.expired) return killSession(tx, parent.sessionId, userId, ip, userAgent);
+  if (replacement.revokedAt) return kill('two_steps_behind');
+  if (replacement.expired) return kill('replacement_expired');
 
   // Выводим токен замены заново. Перебор версий keyring нужен, чтобы ротация
   // ключа не обрывала живые сессии: старая замена выведена прежней версией.
@@ -446,7 +540,10 @@ async function tryReplay(
   // Не сошлось ни по одной версии: строка-замена выпущена не из этого токена
   // (чужой ключ, ручная правка БД, легаси-строка до этой схемы) — отдавать
   // нечего, поведение прежнее.
-  if (!derived) return killSession(tx, parent.sessionId, userId, ip, userAgent);
+  if (!derived) return kill('not_derived');
+
+  const late = isLateReplay(parent);
+  if (late && (await lateReplayLimitReached(tx, parent, userId))) return kill('late_replay_limit');
 
   await touchSession(tx, parent.sessionId, ip, userAgent, capabilities);
   await tx.insert(authEvents).values({
@@ -454,7 +551,8 @@ async function tryReplay(
     event: 'refresh_grace_replay',
     ip,
     userAgent,
-    meta: { sessionId: parent.sessionId },
+    // tokenId и late читает lateReplayLimitReached.
+    meta: { ...replayMeta(parent), late },
   });
 
   // Ротации не было: TTL замены и её absolute_expires_at остаются как есть.

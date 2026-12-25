@@ -28,6 +28,7 @@ export default function ResetPasswordPage(): JSX.Element {
   const [linkError, setLinkError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [saved, setSaved] = useState(false);
 
   useEffect(() => {
     const token = window.location.hash.replace(/^#/, '');
@@ -76,7 +77,12 @@ export default function ResetPasswordPage(): JSX.Element {
       });
       // Автоматического входа нет намеренно: пароль могли менять не на своём
       // устройстве, да и человеку полезно сразу проверить, что он работает.
-      navigate('/login', { replace: true });
+      //
+      // Только единый вход: пароль портала остался у планшетов, а /login сам
+      // уводит на su10, где этот пароль не подойдёт. Остаёмся здесь и говорим,
+      // куда его вводить.
+      if (config?.mode === 'keycloak') setSaved(true);
+      else navigate('/login', { replace: true });
     } catch (err) {
       setError(localizeApiError(err, 'Не удалось сменить пароль'));
     } finally {
@@ -89,6 +95,13 @@ export default function ResetPasswordPage(): JSX.Element {
       <Space direction="vertical" style={{ width: '100%' }} size="middle">
         {checking ? (
           <Spin />
+        ) : saved ? (
+          <Alert
+            type="success"
+            showIcon
+            message="Пароль сохранён"
+            description="Войдите в приложение «Матбаланс» на планшете с этой почтой и новым паролем. Страницу можно закрыть."
+          />
         ) : linkError ? (
           <>
             <Alert type="error" message={linkError} showIcon />

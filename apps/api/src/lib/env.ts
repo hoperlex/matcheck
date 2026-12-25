@@ -593,6 +593,7 @@ const envSchema = z.object({
   JWT_AUDIENCE: z.string().default('matcheck-web'),
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(900),
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().default(14),
+  // У планшета отсчитывается заново при каждом продлении (domain/auth/refresh.ts).
   REFRESH_TOKEN_ABSOLUTE_MAX_DAYS: z.coerce.number().int().positive().default(90),
 
   // Окно, внутри которого повторное предъявление уже отозванного refresh-токена
@@ -603,6 +604,8 @@ const envSchema = z.object({
   // повтором (от долей секунды у параллельных запросов до ~60с у клиента,
   // оборвавшего fetch по 10-секундному таймауту). 0 — аварийное отключение
   // replay без релиза; потолок 300 — чтобы окно нельзя было раздуть до суток.
+  // Планшет (парольная сессия инспектора) окном не ограничен: у него считаются
+  // поздние повторы, LATE_REPLAY_MAX_* в refresh.ts. Ноль выключает повтор и ему.
   //
   // preprocess: пустая строка (REFRESH_REUSE_GRACE_SECONDS= при копировании
   // env-примера) иначе прошла бы через z.coerce.number() как 0 и молча
@@ -640,7 +643,8 @@ const envSchema = z.object({
   //
   // AUTH_MODE: password (как раньше) | mixed (оба входа) | keycloak (офис — только su10).
   AUTH_MODE: z.string().optional(),
-  // Роли, которым в режиме keycloak оставлен вход по паролю (планшет). CSV.
+  // Роли, которым в режиме keycloak оставлен вход по паролю. CSV. Роль планшета
+  // (inspector_kpp) сохраняет пароль всегда, даже если её здесь нет.
   AUTH_PASSWORD_ROLES: z.string().optional(),
   // Домены, почты на которых можно привязывать автоматически (и только при
   // email_verified в su10). CSV.

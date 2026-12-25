@@ -443,7 +443,7 @@ export async function authRoutes(rawApp: FastifyInstance): Promise<void> {
       if (result.replayed) {
         req.log.info(
           { sessionId: result.sessionId, mobile },
-          'refresh replay: повтор в grace-окне, сессия сохранена',
+          'refresh replay: повтор потерянного ответа, сессия сохранена',
         );
       }
 

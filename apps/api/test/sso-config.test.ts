@@ -140,6 +140,25 @@ describe('каждое правило — отдельно', () => {
     expect([...good('keycloak', { AUTH_PASSWORD_ROLES: '' }).passwordRoles]).toEqual(['inspector_kpp']);
   });
 
+  it('AUTH_PASSWORD_ROLES без роли планшета: пароль у планшета остаётся, вход su10 не закрывается', () => {
+    const cfg = good('keycloak', { AUTH_PASSWORD_ROLES: 'contractor' });
+    expect(cfg.status).toBe('ok');
+    expect(cfg.problems).toEqual([]);
+    expect([...cfg.passwordRoles].sort()).toEqual(['contractor', 'inspector_kpp']);
+    expect(passwordAllowedForRole('inspector_kpp', cfg)).toBe(true);
+    expect(passwordAllowedForRole('manager', cfg)).toBe(false);
+    expect(cfg.warnings.filter((w) => w.startsWith('AUTH_PASSWORD_ROLES'))).toHaveLength(1);
+  });
+
+  it.each(['', 'inspector_kpp', 'contractor,inspector_kpp'])(
+    'AUTH_PASSWORD_ROLES=%j — без предупреждения о планшете',
+    (value) => {
+      const cfg = good('keycloak', { AUTH_PASSWORD_ROLES: value });
+      expect(cfg.passwordRoles.has('inspector_kpp')).toBe(true);
+      expect(cfg.warnings.filter((w) => w.startsWith('AUTH_PASSWORD_ROLES'))).toEqual([]);
+    },
+  );
+
   it('SSO_AUTOLINK_DOMAINS: не домен', () => {
     expectOnlyProblem(good('keycloak', { SSO_AUTOLINK_DOMAINS: 'su10.ru,@gmail' }), 'SSO_AUTOLINK_DOMAINS');
   });

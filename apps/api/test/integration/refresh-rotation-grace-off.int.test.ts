@@ -38,6 +38,8 @@ suite('REFRESH_REUSE_GRACE_SECONDS=0 — повтор выключен (реал
 
   const userId = randomUUID();
   const email = `refresh-off-${userId}@example.com`;
+  const inspectorId = randomUUID();
+  const both = [userId, inspectorId];
 
   const sessionAlive = async (sessionId: string) => {
     const [row] = await sql<{ invalidated_at: Date | null }[]>`
@@ -49,16 +51,17 @@ suite('REFRESH_REUSE_GRACE_SECONDS=0 — повтор выключен (реал
     sql = postgres(TEST_DATABASE_URL!, { max: 2 });
     const hash = await hashPassword(PASSWORD);
     await sql`INSERT INTO users (id, email, password_hash, role, is_active)
-      VALUES (${userId}, ${email}, ${hash}, 'manager', true)`;
+      VALUES (${userId}, ${email}, ${hash}, 'manager', true),
+             (${inspectorId}, ${`refresh-off-${inspectorId}@example.com`}, ${hash}, 'inspector_kpp', true)`;
   });
 
   afterAll(async () => {
     if (!sql) return;
     await sql`DELETE FROM refresh_tokens WHERE session_id IN
-      (SELECT id FROM sessions WHERE user_id = ${userId})`;
-    await sql`DELETE FROM sessions WHERE user_id = ${userId}`;
-    await sql`DELETE FROM auth_events WHERE user_id = ${userId}`;
-    await sql`DELETE FROM users WHERE id = ${userId}`;
+      (SELECT id FROM sessions WHERE user_id = ANY(${both}::uuid[]))`;
+    await sql`DELETE FROM sessions WHERE user_id = ANY(${both}::uuid[])`;
+    await sql`DELETE FROM auth_events WHERE user_id = ANY(${both}::uuid[])`;
+    await sql`DELETE FROM users WHERE id = ANY(${both}::uuid[])`;
     await sql.end({ timeout: 5 });
   });
 
@@ -77,6 +80,19 @@ suite('REFRESH_REUSE_GRACE_SECONDS=0 — повтор выключен (реал
       WHERE event = 'refresh_grace_replay' AND meta->>'sessionId' = ${issued.sessionId}`;
     expect(Number(row!.n)).toBe(0);
   });
+
+  it.each(['0 seconds', '10 minutes'])(
+    'планшету рубильник тоже выключает повтор (через %s)',
+    async (interval) => {
+      const issued = await createSessionAndRefresh(inspectorId, IP, UA);
+      await rotateRefreshToken(issued.token, IP, UA);
+      await sql`UPDATE refresh_tokens SET revoked_at = revoked_at - ${interval}::interval
+        WHERE session_id = ${issued.sessionId} AND revoked_at IS NOT NULL`;
+
+      expect(await rotateRefreshToken(issued.token, IP, UA)).toBeNull();
+      expect(await sessionAlive(issued.sessionId)).toBe(false);
+    },
+  );
 
   it('обычная ротация при выключенном повторе работает как раньше', async () => {
     const issued = await createSessionAndRefresh(userId, IP, UA);

@@ -16,6 +16,7 @@
  */
 import { UserRoleSchema, type AuthMode, type UserRole } from '@matcheck/contracts';
 import { loadEnv, type Env } from '../../lib/env.js';
+import { TABLET_ROLES } from '../../lib/roles.js';
 
 export type OidcSettings = {
   issuer: string;
@@ -52,6 +53,7 @@ export type SsoConfig = {
   problems: string[];
   /** Предупреждения, не закрывающие вход (например, сверка группы не настроена). */
   warnings: string[];
+  /** Роли с паролем в режиме keycloak: AUTH_PASSWORD_ROLES и всегда роли планшета. */
   passwordRoles: ReadonlySet<UserRole>;
   autolinkDomains: ReadonlySet<string>;
   requestPiiDays: number;
@@ -59,7 +61,6 @@ export type SsoConfig = {
   kcAdmin: KcAdminSettings | null;
 };
 
-const DEFAULT_PASSWORD_ROLES: readonly UserRole[] = ['inspector_kpp'];
 const DEFAULTS = {
   scopes: 'openid email profile',
   recheckSec: 300,
@@ -168,7 +169,7 @@ export function parseSsoConfig(opts: LoadSsoOptions = {}): SsoConfig {
   // ── Роли с паролем (планшет) ─────────────────────────────────────────────
   const passwordRoles = new Set<UserRole>();
   const rawRoles = csv(env.AUTH_PASSWORD_ROLES);
-  for (const r of rawRoles.length > 0 ? rawRoles : DEFAULT_PASSWORD_ROLES) {
+  for (const r of rawRoles) {
     const parsed = UserRoleSchema.safeParse(r);
     if (parsed.success) passwordRoles.add(parsed.data);
     else problems.push('AUTH_PASSWORD_ROLES: неизвестная роль');
@@ -176,6 +177,16 @@ export function parseSsoConfig(opts: LoadSsoOptions = {}): SsoConfig {
   if (passwordRoles.has('admin')) {
     problems.push('AUTH_PASSWORD_ROLES: роль admin входит только через единый вход');
     passwordRoles.delete('admin');
+  }
+  // Роль планшета из набора не выпадает: su10 приложение не умеет, и список без
+  // неё погасил бы все планшеты за 15 минут после включения keycloak. Это
+  // предупреждение, а не problem: problem закрыл бы вход su10 офису.
+  for (const r of TABLET_ROLES) {
+    if (passwordRoles.has(r)) continue;
+    passwordRoles.add(r);
+    if (rawRoles.length > 0) {
+      warnings.push(`AUTH_PASSWORD_ROLES: нет роли планшета ${r} — вход по паролю ей оставлен`);
+    }
   }
 
   const autolinkDomains = new Set(csv(env.SSO_AUTOLINK_DOMAINS).map((d) => d.toLowerCase()));

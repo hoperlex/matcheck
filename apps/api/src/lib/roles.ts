@@ -21,6 +21,18 @@ export function isWebOnlyRole(role: string): boolean {
 }
 
 /**
+ * Роли планшета КПП: приложение входит по паролю matcheck и другого входа не
+ * умеет. Поэтому пароль у них остаётся в любом режиме единого входа, что бы ни
+ * стояло в AUTH_PASSWORD_ROLES (domain/sso/config.ts), а парольная сессия
+ * продлевается по своим правилам (domain/auth/refresh.ts).
+ */
+export const TABLET_ROLES: readonly UserRole[] = ['inspector_kpp'];
+
+export function isTabletRole(role: string): boolean {
+  return (TABLET_ROLES as readonly string[]).includes(role);
+}
+
+/**
  * Роли без исторического доступа: в дефолте у них нет ни одного права, всё
  * выдаётся галочками матрицы. Смена роли в такую или из такой обязана
  * инвалидировать сессии — набор доступного меняется целиком, а не в деталях.
