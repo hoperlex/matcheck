@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Alert, ConfigProvider, Modal, Space, Switch, Table, Tag, Typography } from 'antd';
+import { ConfigProvider, Modal, Space, Switch, Table, Tag, Typography } from 'antd';
 import { useQuery } from '@tanstack/react-query';
 import type {
   SourceDirection,
@@ -12,6 +12,8 @@ import { documentPartyColumns } from '../../shared/ui/documentPartyColumns';
 import { useColumnTools, type ToolColumn } from '../../shared/ui/columnTools';
 import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { useAuthStore } from '../../stores/auth';
+import { footerWithError } from '../../shared/ui/workModal';
+import { keepWhileSearching } from '../../shared/utils/keepWhileSearching';
 
 type List = z.infer<typeof SourceDocumentListResponseSchema>;
 
@@ -55,10 +57,11 @@ export function LinkSourceDocumentModal({
   const currentUserId = useAuthStore((s) => s.user?.id ?? null);
   const bp = useBreakpoint();
 
+  // Кешируем РАЗНЫЕ ключи под выключенным/включенным «Несколько поставок»
+  // — потому что бэк возвращает разные подмножества (unaccepted vs all).
+  const listKey = ['source-documents', 'link-upd', direction, multiple ? 'all' : 'unaccepted'] as const;
   const list = useQuery({
-    // Кешируем РАЗНЫЕ ключи под выключенным/включенным «Несколько поставок»
-    // — потому что бэк возвращает разные подмножества (unaccepted vs all).
-    queryKey: ['source-documents', 'link-upd', direction, multiple ? 'all' : 'unaccepted'],
+    queryKey: listKey,
     queryFn: () => {
       const qs = new URLSearchParams({
         kind: 'upd,transport_waybill,os2_transfer',
@@ -72,7 +75,10 @@ export function LinkSourceDocumentModal({
       return api.get<List>(`/source-documents?${qs.toString()}`);
     },
     enabled: open,
+    placeholderData: keepWhileSearching(listKey, 3),
   });
+  /** Идёт привязка или на экране ещё прежний список — нажимать на строку нельзя. */
+  const locked = busy || list.isPlaceholderData;
 
   const items = list.data?.items ?? [];
   const filtered = useMemo(() => {
@@ -133,28 +139,20 @@ export function LinkSourceDocumentModal({
       title="Привязать УПД"
       width="95vw"
       style={{ maxWidth: 'none' }}
+      // Высота постоянная (ModalLookStyle): смена переключателя окно не двигает.
+      rootClassName="mc-modal-fill"
       styles={{
-        // Body высоты 95vh минус заголовок (~50) — скролл идёт ВНУТРИ
-        // таблицы (scroll.y ниже), а не на уровне body или страницы.
-        // Раньше при длинном списке УПД таблица выходила за нижний край
-        // экрана и приходилось скроллить всю страницу. overflow не прячем:
-        // на невысоком экране окно упирается в потолок (ModalLookStyle) и
-        // тело чуть сжимается — пусть лучше появится его скролл, чем
-        // срежется пагинация.
-        body: {
-          padding: '12px 16px',
-          maxHeight: 'calc(95vh - 56px)',
-          display: 'flex',
-          flexDirection: 'column',
-        },
+        // Скролл идёт ВНУТРИ таблицы (scroll.y ниже), а не на уровне body или
+        // страницы. overflow не прячем: на невысоком экране пусть лучше появится
+        // скролл тела, чем срежется пагинация.
+        body: { padding: '12px 16px', display: 'flex', flexDirection: 'column' },
       }}
-      footer={null}
+      footer={error ? footerWithError(error)(null) : null}
       destroyOnClose
       maskClosable={false}
       keyboard={false}
     >
       <Space direction="vertical" size="middle" style={{ width: '100%', flex: 1, minHeight: 0 }}>
-        {error ? <Alert type="error" message={error} showIcon /> : null}
         <Space size={24} wrap>
           {siteId ? (
             <Space>
@@ -183,18 +181,18 @@ export function LinkSourceDocumentModal({
           <Table<SourceDocument>
             rowKey="id"
             dataSource={filtered}
-            loading={list.isLoading || busy}
+            loading={list.isLoading || locked}
             pagination={{ pageSize: 50, showSizeChanger: false }}
             showSorterTooltip={false}
             // Скролл внутри tbody — фиксируем высоту с учётом высот шапки
             // модалки, switch'а «все объекты», заголовка таблицы и пагинации.
-            // ~240px суммарно при 95vh body, остальное — данные.
-            scroll={{ y: 'calc(95vh - 260px)' }}
+            // ~250px суммарно, остальное — данные.
+            scroll={{ y: 'calc(100dvh - 260px)' }}
             onRow={(r) => ({
               onClick: () => {
-                if (!busy) onPick(r);
+                if (!locked) onPick(r);
               },
-              style: { cursor: busy ? 'progress' : 'pointer' },
+              style: { cursor: locked ? 'progress' : 'pointer' },
             })}
             locale={{
               emptyText: list.isLoading

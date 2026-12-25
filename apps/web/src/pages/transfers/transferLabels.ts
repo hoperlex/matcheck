@@ -3,6 +3,7 @@
 // роняет экран: подпись — само значение, цвет — нейтральный.
 
 import type { Transfer, TransferEvent, TransferLinkCandidate, TransferState } from '@matcheck/contracts';
+import { mskDate } from '../../shared/utils/formatRu';
 
 export const TRANSFER_STATE_LABELS: Record<TransferState, { label: string; color: string }> = {
   requested: { label: 'Ждёт согласования', color: 'gold' },
@@ -140,9 +141,14 @@ export const SOURCE_LABELS: Record<string, string> = {
   system: 'система',
 };
 
-/** «П-12». */
+/** «№ 12» — пробел неразрывный: номер не отрывается от знака. */
 export function transferNo(displayId: number): string {
-  return `П-${displayId}`;
+  return `№\u00a0${displayId}`;
+}
+
+/** «№ 12 от 25.12.2026»: дата заявки, как в накладной. */
+export function transferNoDate(t: Pick<Transfer, 'displayId' | 'createdAt'>): string {
+  return `${transferNo(t.displayId)} от ${mskDate(t.createdAt)}`;
 }
 
 /** Разница «принято − заявлено» со знаком; null — не с чем сравнивать. */

@@ -120,7 +120,7 @@ export async function openTransferAttachment(
 
 /** Накладная MatCheck: PDF строит сервер, каждый раз заново — количество могли исправить. */
 export function openTransferWaybill(t: { id: string; displayId: number }): Promise<void> {
-  return openInTab(`/transfers/${t.id}/print/waybill.pdf`, `Накладная П-${t.displayId}.pdf`);
+  return openInTab(`/transfers/${t.id}/print/waybill.pdf`, `Накладная на перемещение № ${t.displayId}.pdf`);
 }
 
 export async function downloadItemsTemplate(): Promise<void> {

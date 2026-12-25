@@ -4,7 +4,7 @@
  * настоящем PostgreSQL:
  *   - «Исправить количество» и «Отменить передачу»: остаток, автоотгрузка, резерв, события,
  *     повтор, версия, права; снять пометку с операций отменённой передачи нельзя;
- *   - принятое уже передано дальше — 409 со списком П-N на каждом входе портала (правка
+ *   - принятое уже передано дальше — 409 со списком номеров на каждом входе портала (правка
  *     приёмки, пометка, снятие, «Сделать основной»); с планшета — сохраняется, у
  *     перемещения предупреждение;
  *   - на одном объекте ship / arrive / link / приёмка и отгрузка / пометка — 409;
@@ -105,7 +105,7 @@ suite('перемещение: исправление, отмена, завис�
     expect(status(no)).toEqual([409, 'dependent_movements']);
     const body = no.json() as unknown as { message: string; details: { transfers: { displayId: number }[] } };
     expect(body.details.transfers.map((t) => t.displayId)).toEqual([back.displayId]);
-    expect(body.message).toContain(`П-${back.displayId}`);
+    expect(body.message).toContain(`Сначала исправьте перемещение № ${back.displayId}:`);
     expect(body.message).toContain('на хранении получилось бы -7 шт');
     expect(status(await b.correct(put.id, ['6']))).toEqual([409, 'dependent_movements']);
     // Отказ ничего не записал.
@@ -209,6 +209,50 @@ suite('перемещение: исправление, отмена, завис�
     expect(await b.qty(b.con(ks), item)).toBe('12');
   });
 
+  it('администратор один проводит перемещение на объекте; повторы ничего не добавляют, нехватка запрещена', async () => {
+    const { ks, fx, admin } = b.ids;
+    const item = name('Один админ');
+    await b.upload(b.con(ks), [{ name: item, qty: '10' }]);
+    b.as(admin, 'admin');
+    const body = { from: b.side.con(ks), to: b.side.con(fx), items: [{ nameRaw: item, qty: '7' }] };
+    const { id, res } = await b.create(body);
+    expect(res.statusCode, res.body).toBe(200);
+
+    // Без согласования передачи нет и у администратора: это отдельный шаг.
+    const early = await b.receive(id);
+    expect(status(early)).toEqual([409, 'not_approved']);
+    expect(early.body).not.toContain('другой сотрудник');
+
+    const approve = async () =>
+      b.req('POST', `/api/v1/transfers/${id}/approve`, { version: (await b.card(id)).version });
+    expect((await approve()).statusCode).toBe(200);
+    expect((await approve()).statusCode).toBe(200);
+
+    const done = {
+      deliveryId: randomUUID(),
+      version: (await b.card(id)).version,
+      items: (await b.card(id)).items.map((i) => ({ transferItemId: i.id, qty: i.qty })),
+    };
+    for (let i = 0; i < 2; i++) {
+      const r = await b.req('POST', `/api/v1/transfers/${id}/receive`, done);
+      expect(r.statusCode, r.body).toBe(200);
+    }
+    const t = await b.card(id);
+    expect(t.state).toBe('received');
+    expect(kinds(t).filter((e) => e === 'approved' || e === 'received')).toEqual(['approved', 'received']);
+    expect([await b.qty(b.con(ks), item), await b.qty(b.con(fx), item)]).toEqual(['3', '7']);
+
+    // Осталось 3: второй раз 7 не согласовать.
+    b.as(admin, 'admin');
+    const more = await b.create(body);
+    const refused =
+      more.res.statusCode === 200
+        ? await b.req('POST', `/api/v1/transfers/${more.id}/approve`, { version: (await b.card(more.id)).version })
+        : more.res;
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect([await b.qty(b.con(ks), item), await b.qty(b.con(fx), item)]).toEqual(['3', '7']);
+  });
+
   it('исправить и отменить может менеджер и администратор; между объектами — в карточке приёмки', async () => {
     const { ks, fx, kppA, siteA, siteB, admin } = b.ids;
     const here = await b.pass({ from: b.side.con(ks), to: b.side.con(fx), items: [{ nameRaw: name('Права'), qty: '2' }] });
@@ -241,7 +285,7 @@ suite('перемещение: исправление, отмена, завис�
 
     const edit = await b.req('POST', '/api/v1/deliveries', await receiptBody(deliveryId, '7'));
     expect(status(edit)).toEqual([409, 'dependent_movements']);
-    expect((edit.json() as unknown as { message: string }).message).toContain(`П-${second.displayId}`);
+    expect((edit.json() as unknown as { message: string }).message).toContain(`Сначала исправьте перемещение № ${second.displayId}:`);
     const mark = await b.req('POST', `/api/v1/deliveries/${deliveryId}/mark-deletion`, {});
     expect(status(mark)).toEqual([409, 'dependent_movements']);
     const bulk = await b.req('POST', '/api/v1/deliveries/bulk-mark-deletion', { ids: [deliveryId] });
@@ -283,7 +327,7 @@ suite('перемещение: исправление, отмена, завис�
       operationId: dup,
     });
     expect(status(swap)).toEqual([409, 'dependent_movements']);
-    expect((swap.json() as unknown as { message: string }).message).toContain(`П-${second.displayId}`);
+    expect((swap.json() as unknown as { message: string }).message).toContain(`Сначала исправьте перемещение № ${second.displayId}:`);
   });
 
   it('факт с планшета не отклоняется: сохраняется, у перемещения предупреждение до правки менеджером', async () => {

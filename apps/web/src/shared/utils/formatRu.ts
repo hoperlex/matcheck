@@ -39,6 +39,11 @@ export function formatIsoDayRu(input: string | null | undefined): string {
   return m ? `${m[3]}.${m[2]}.${m[1]}` : input;
 }
 
+/** Календарный день по Москве: момент «10.12 00:00 МСК» в UTC — ещё 09.12. */
+export function mskDate(iso: string): string {
+  return new Date(iso).toLocaleDateString('ru-RU', { timeZone: 'Europe/Moscow' });
+}
+
 /**
  * Дата + время в русском виде: `20.05.2026 14:35`. Используется в колонках
  * таблиц с ISO-строками вида `2026-05-20T14:35:23.105Z`. Время — локальное

@@ -157,7 +157,7 @@ export async function assertNoShortages(tx: Tx, watch: DependentsWatch): Promise
   throw new TransferError(
     409,
     'dependent_movements',
-    `${later.length ? `Сначала исправьте ${later.map((x) => `П-${x.displayId}`).join(', ')}: материал уже передан дальше` : 'Не хватит материала'}. ${await describe(tx, list)}`,
+    `${later.length ? `Сначала исправьте ${later.length > 1 ? 'перемещения' : 'перемещение'} ${later.map((x) => `№ ${x.displayId}`).join(', ')}: материал уже передан дальше` : 'Не хватит материала'}. ${await describe(tx, list)}`,
     { transfers: later, shortages: list },
   );
 }

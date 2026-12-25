@@ -35,7 +35,7 @@ export function isPrintable(t: Pick<Transfer, 'state'>): boolean {
 }
 
 export function waybillFileName(t: Pick<Transfer, 'displayId'>): string {
-  return `Накладная П-${t.displayId}.pdf`;
+  return `Накладная на перемещение № ${t.displayId}.pdf`;
 }
 
 const MSK = new Intl.DateTimeFormat('ru-RU', {
@@ -290,8 +290,8 @@ function signatures(t: Transfer): PdfContent[] {
 
 /** @param printedAt время печати: после исправления количества версии на бумаге различимы. */
 export function buildWaybillDefinition(t: Transfer, printedAt: Date): PdfDocumentDefinition {
-  const date = msk(confirmation(t)?.occurredAt ?? t.createdAt).date;
-  const title = `НАКЛАДНАЯ НА ПЕРЕМЕЩЕНИЕ № П-${t.displayId} от ${date}`;
+  // Дата заявки, как в карточке: у одного номера одна дата. Когда передано — строкой «Подтвердил».
+  const title = `НАКЛАДНАЯ НА ПЕРЕМЕЩЕНИЕ № ${t.displayId} от ${msk(t.createdAt).date}`;
   return {
     pageSize: 'A4',
     pageOrientation: 'landscape',
@@ -309,7 +309,7 @@ export function buildWaybillDefinition(t: Transfer, printedAt: Date): PdfDocumen
     footer: (currentPage: number, pageCount: number) => ({
       columns: [
         {
-          text: `П-${t.displayId} · внутренний документ MatCheck, сформирован ${msk(printedAt).dateTime} МСК`,
+          text: `Перемещение № ${t.displayId} · внутренний документ MatCheck, сформирован ${msk(printedAt).dateTime} МСК`,
           fontSize: 7,
           color: '#777777',
         },

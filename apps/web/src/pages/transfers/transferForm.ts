@@ -280,7 +280,7 @@ export function shortageInitial(card: Transfer): TransferFormInitial {
     .map((i) => ({ i, short: Number(i.qty) - received.get(i.id!)! }))
     .filter((x) => x.short > 0)
     .map(({ i, short }) => ({ ...asNewLine(i), qty: String(Math.round(short * 10000) / 10000) }));
-  return { ...sidesFromCard(card), comment: `Довоз по П-${card.displayId}`, items };
+  return { ...sidesFromCard(card), comment: `Довоз по перемещению № ${card.displayId}`, items };
 }
 
 export type PreviewLine = TransferPreviewResponse['lines'][number];

@@ -319,14 +319,14 @@ describe('исправление и отмена передачи', () => {
 
   it('«Отменить передачу»: материал уже передан дальше — отказ сервера виден в окне', async () => {
     state.card = done();
-    state.reject = { path: '/revoke', code: 'dependent_movements', message: 'Сначала исправьте П-15: материал уже передан дальше' };
+    state.reject = { path: '/revoke', code: 'dependent_movements', message: 'Сначала исправьте перемещение № 15: материал уже передан дальше' };
     await openMenu('Отменить передачу');
     const input = await screen.findByPlaceholderText('Причина (обязательно)');
     const ok = screen.getByRole('button', { name: 'Отменить передачу' }) as HTMLButtonElement;
     expect(ok.disabled).toBe(true);
     fireEvent.change(input, { target: { value: 'не тому' } });
     fireEvent.click(ok);
-    expect(await screen.findByText(/Сначала исправьте П-15/)).toBeTruthy();
+    expect(await screen.findByText(/Сначала исправьте перемещение № 15/)).toBeTruthy();
     expect(state.posts[0]).toEqual({ path: `/transfers/${TID}/revoke`, body: { version: 2, reason: 'не тому' } });
   });
 });

@@ -41,6 +41,8 @@ import { UnitSelect } from '../../shared/ui/UnitSelect';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
+import { CellText, WORK_MODAL, topCell } from '../../shared/ui/workModal';
+import { transferNoDate } from './transferLabels';
 import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
 import { StockPickerModal, takenKey } from './StockPickerModal';
@@ -81,12 +83,6 @@ function useDebounced<T>(value: T, ms: number): T {
 /** Строка из предпросмотра и сколько по её позиции запрошено — на момент расчёта. */
 type LineCheck = { line: PreviewLine; asked: ReturnType<typeof requestedTotal> };
 const NO_CHECKS = new Map<string, LineCheck>();
-
-/** Текст в ячейке рядом с полями: отступ — до строки текста внутри поля высотой 32. */
-const CellText = ({ children }: { children: ReactNode }) => <div style={{ paddingTop: 5 }}>{children}</div>;
-
-/** Поля строки — на одной линии: подсказка под названием их не сдвигает. */
-const topCell = () => ({ style: { verticalAlign: 'top' as const } });
 
 /** Списки объектов: сжимаются, но стоят в одной строке — второй ничего не сдвигает. */
 const SITE_SELECT = { flex: '1 1 220px', maxWidth: 320, minWidth: 0 } as const;
@@ -664,16 +660,12 @@ export function TransferFormModal({
   return (
     <Modal
       open
-      // Размер постоянный: окно по центру, и высота «по содержимому» двигала бы все поля
-      // при каждом выборе. Прокручивается только тело (mc-modal-fill, ModalLookStyle).
-      width={1400}
-      rootClassName="mc-modal-fill"
-      styles={{ body: { scrollbarGutter: 'stable' } }}
+      {...WORK_MODAL}
       title={
         updating
-          ? `Правка заявки П-${updating.displayId}`
+          ? `Правка заявки ${transferNoDate(updating)}`
           : editing
-            ? `Новое перемещение вместо П-${editing.displayId}`
+            ? `Новое перемещение вместо ${transferNoDate(editing)}`
             : 'Новое перемещение'
       }
       onCancel={onClose}

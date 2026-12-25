@@ -89,6 +89,15 @@ const CSS = `
 }
 ${T} .ant-table-tbody > tr:last-child > td { border-bottom: 0; }
 
+/* Таблица со своей прокруткой: antd держит полосу всегда (inline overflow-y: scroll), и рядом с
+   двумя строками стояла пустая полоса со стрелками. Полоса — только когда есть что прокручивать;
+   место под неё остаётся, поэтому шапка и столбцы совпадают при любом числе строк. У пустой
+   таблицы antd полосу не держит (inline auto) — место под неё сдвинуло бы «Нет данных». */
+.ant-table-wrapper .ant-table-body[style*="scroll"] {
+  overflow-y: auto !important;
+  scrollbar-gutter: stable;
+}
+
 /* ── шапка ───────────────────────────────────────────────────────────── */
 ${T} .ant-table-thead > tr > th.ant-table-cell {
   padding-top: 6px;

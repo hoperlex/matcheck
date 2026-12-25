@@ -3,9 +3,11 @@ import { useQuery } from '@tanstack/react-query';
 import {
   Alert,
   Button,
+  Col,
   DatePicker,
   Input,
   Modal,
+  Row as GridRow,
   Space,
   Table,
   Tag,
@@ -22,6 +24,8 @@ import {
 import type { z } from 'zod';
 import { ApiError, api } from '../../services/api';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
+import { WORK_MODAL, footerWithError } from '../../shared/ui/workModal';
+import { keepWhileSearching } from '../../shared/utils/keepWhileSearching';
 import { deliveriesCount } from './deliveryGroupRows';
 import { useDeliveryGroupMutations } from './useDeliveryGroups';
 
@@ -139,15 +143,17 @@ export function DeliveryGroupModal({
   );
   const memberIds = useMemo(() => new Set(members.map((m) => m.id)), [members]);
 
+  const candidatesKey = [
+    'delivery-group-candidates',
+    siteId,
+    groupId ?? initial.map((d) => d.id).join(','),
+    query,
+    range?.[0].toISOString() ?? null,
+    range?.[1].toISOString() ?? null,
+    page,
+  ] as const;
   const candidates = useQuery({
-    queryKey: [
-      'delivery-group-candidates',
-      siteId,
-      query,
-      range?.[0].toISOString() ?? null,
-      range?.[1].toISOString() ?? null,
-      page,
-    ],
+    queryKey: candidatesKey,
     queryFn: () => {
       const qs = new URLSearchParams({
         siteIds: siteId,
@@ -164,7 +170,10 @@ export function DeliveryGroupModal({
       return api.get<List>(`/deliveries?${qs}`);
     },
     enabled: open,
+    placeholderData: keepWhileSearching(candidatesKey, 3),
   });
+  /** На экране ещё прежний список — отмечать в нём нельзя. */
+  const searching = candidates.isPlaceholderData;
 
   // Добавленные — без тех, кто уже в группе: в новую группу добавляется всё.
   const toAdd = [...added.values()].filter((d) => !memberIds.has(d.id));
@@ -239,10 +248,9 @@ export function DeliveryGroupModal({
       open={open}
       onCancel={onClose}
       title={groupId ? 'Группа приёмок — состав' : 'Новая группа приёмок'}
-      width="min(1000px, 96vw)"
-      centered
+      {...WORK_MODAL}
       destroyOnClose
-      footer={
+      footer={footerWithError(error)(
         <Space>
           {groupId && changed && finalCount < 2 && (
             <Typography.Text type="warning">
@@ -261,164 +269,177 @@ export function DeliveryGroupModal({
           >
             Сохранить
           </Button>
-        </Space>
-      }
+        </Space>,
+      )}
     >
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
         <Typography.Text type="secondary">
           {siteName ? `Объект: ${siteName}. ` : ''}В группе — рейсы одной поставки (одна УПД на
           несколько машин). Только приёмки этого объекта, не больше {DELIVERY_GROUP_MAX}.
         </Typography.Text>
-        {error && <Alert type="error" showIcon message={error} />}
         {membersQuery.isError && (
           <Alert type="error" showIcon message="Не удалось загрузить состав группы" />
         )}
 
-        <div>
-          <Typography.Title level={5} style={{ marginTop: 0 }}>
-            В группе: {deliveriesCount(finalCount)}
-          </Typography.Title>
-          <Table<Lite & { member: boolean }>
-            rowKey="id"
-            size="small"
-            pagination={false}
-            loading={!!groupId && membersQuery.isLoading}
-            dataSource={composition}
-            locale={{ emptyText: 'Пока пусто — отметьте приёмки в поиске ниже' }}
-            rowClassName={(row) => (row.member && removed.has(row.id) ? 'mc-group-removed' : '')}
-            columns={[
-              { title: 'id', dataIndex: 'displayId', width: 90 },
-              {
-                title: 'Прибытие',
-                key: 'arrivedAt',
-                width: 150,
-                render: (_v, row) => (row.arrivedAt ? formatDateTimeRu(row.arrivedAt) : '—'),
-              },
-              {
-                title: 'Авто',
-                key: 'plate',
-                width: 120,
-                render: (_v, row) => row.vehiclePlate ?? '—',
-              },
-              { title: 'Поставщик', key: 'supplier', render: (_v, row) => row.supplierName ?? '—' },
-              {
-                title: '',
-                key: 'action',
-                width: 150,
-                align: 'right',
-                render: (_v, row) =>
-                  row.member ? (
-                    <Space size={4}>
-                      {removed.has(row.id) && <Tag color="red">будет убрана</Tag>}
-                      <Button size="small" type="link" onClick={() => toggleRemoved(row.id)}>
-                        {removed.has(row.id) ? 'Вернуть' : 'Убрать'}
-                      </Button>
-                    </Space>
-                  ) : (
-                    <Space size={4}>
-                      <Tag color="green">добавится</Tag>
-                      <Button size="small" type="link" onClick={() => toggleAdded(row, false)}>
-                        Убрать
-                      </Button>
-                    </Space>
-                  ),
-              },
-            ]}
-          />
-        </div>
-
-        <div>
-          <Typography.Title level={5} style={{ marginTop: 0 }}>
-            Найти рейсы этого объекта
-          </Typography.Title>
-          <Space wrap style={{ marginBottom: 8 }}>
-            <Input.Search
-              allowClear
-              placeholder="№ приёмки или номер авто"
-              value={search}
-              onChange={(event) => {
-                setSearch(event.target.value);
-                if (!event.target.value) {
-                  setQuery('');
-                  setPage(1);
-                }
-              }}
-              onSearch={(value) => {
-                setQuery(value.trim());
-                setPage(1);
-              }}
-              style={{ width: 280 }}
-            />
-            <DatePicker.RangePicker
-              value={range}
-              format="DD.MM.YYYY"
-              allowClear
-              placeholder={['Прибытие с', 'по']}
-              onChange={(value) => {
-                setRange(
-                  value?.[0] && value[1] ? [value[0].startOf('day'), value[1].endOf('day')] : null,
-                );
-                setPage(1);
-              }}
-            />
-          </Space>
-          <Table<Row>
-            rowKey="id"
-            size="small"
-            loading={candidates.isLoading}
-            dataSource={results}
-            locale={{ emptyText: 'Ничего не найдено — уточните поиск или даты' }}
-            pagination={{
-              current: page,
-              pageSize: SEARCH_PAGE,
-              total: candidates.data?.total ?? 0,
-              showSizeChanger: false,
-              size: 'small',
-              onChange: setPage,
-            }}
-            rowSelection={{
-              selectedRowKeys: results
-                .filter(
-                  (row) => (memberIds.has(row.id) && !removed.has(row.id)) || added.has(row.id),
-                )
-                .map((row) => row.id),
-              onSelect: (row, selected) => toggleAdded(row, selected),
-              onSelectAll: (selected, _rows, changedRows) =>
-                changedRows
-                  .filter((row) => !memberIds.has(row.id) && !unavailable(row, groupId))
-                  .forEach((row) => toggleAdded(row, selected)),
-              getCheckboxProps: (row) => ({
-                disabled: memberIds.has(row.id) || !!unavailable(row, groupId),
-              }),
-            }}
-            columns={[
-              { title: 'id', dataIndex: 'displayId', width: 90 },
-              {
-                title: 'Прибытие',
-                key: 'arrivedAt',
-                width: 150,
-                render: (_v, row) => (row.arrivedAt ? formatDateTimeRu(row.arrivedAt) : '—'),
-              },
-              {
-                title: 'Авто',
-                key: 'plate',
-                width: 120,
-                render: (_v, row) => row.vehiclePlate ?? '—',
-              },
-              { title: 'Поставщик', key: 'supplier', render: (_v, row) => row.supplierName ?? '—' },
-              {
-                title: '',
-                key: 'state',
-                width: 220,
-                render: (_v, row) => {
-                  if (memberIds.has(row.id)) return <Tag color="purple">в этой группе</Tag>;
-                  const why = unavailable(row, groupId);
-                  return why ? <Tag>{why}</Tag> : null;
+        {/* Рядом, а не друг под другом: отметка в поиске добавляет строку в состав, и список под
+            ним уезжал бы из-под курсора. */}
+        <GridRow gutter={[24, 16]}>
+          <Col xs={24} xl={11}>
+            <Typography.Title level={5} style={{ marginTop: 0 }}>
+              В группе: {deliveriesCount(finalCount)}
+            </Typography.Title>
+            <Table<Lite & { member: boolean }>
+              rowKey="id"
+              size="small"
+              pagination={false}
+              loading={!!groupId && membersQuery.isLoading}
+              dataSource={composition}
+              locale={{ emptyText: 'Пока пусто — отметьте приёмки в поиске' }}
+              rowClassName={(row) => (row.member && removed.has(row.id) ? 'mc-group-removed' : '')}
+              columns={[
+                { title: 'id', dataIndex: 'displayId', width: 70 },
+                {
+                  title: 'Прибытие',
+                  key: 'arrivedAt',
+                  width: 130,
+                  render: (_v, row) => (row.arrivedAt ? formatDateTimeRu(row.arrivedAt) : '—'),
                 },
-              },
-            ]}
-          />
-        </div>
+                {
+                  title: 'Авто',
+                  key: 'plate',
+                  width: 105,
+                  render: (_v, row) => row.vehiclePlate ?? '—',
+                },
+                {
+                  title: 'Поставщик',
+                  key: 'supplier',
+                  render: (_v, row) => row.supplierName ?? '—',
+                },
+                {
+                  title: '',
+                  key: 'action',
+                  width: 150,
+                  align: 'right',
+                  render: (_v, row) =>
+                    row.member ? (
+                      <Space size={4}>
+                        {removed.has(row.id) && <Tag color="red">будет убрана</Tag>}
+                        <Button size="small" type="link" onClick={() => toggleRemoved(row.id)}>
+                          {removed.has(row.id) ? 'Вернуть' : 'Убрать'}
+                        </Button>
+                      </Space>
+                    ) : (
+                      <Space size={4}>
+                        <Tag color="green">добавится</Tag>
+                        <Button size="small" type="link" onClick={() => toggleAdded(row, false)}>
+                          Убрать
+                        </Button>
+                      </Space>
+                    ),
+                },
+              ]}
+            />
+          </Col>
+
+          <Col xs={24} xl={13}>
+            <Typography.Title level={5} style={{ marginTop: 0 }}>
+              Найти рейсы этого объекта
+            </Typography.Title>
+            <Space wrap style={{ marginBottom: 8 }}>
+              <Input.Search
+                allowClear
+                placeholder="№ приёмки или номер авто"
+                value={search}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  if (!event.target.value) {
+                    setQuery('');
+                    setPage(1);
+                  }
+                }}
+                onSearch={(value) => {
+                  setQuery(value.trim());
+                  setPage(1);
+                }}
+                style={{ width: 280 }}
+              />
+              <DatePicker.RangePicker
+                value={range}
+                format="DD.MM.YYYY"
+                allowClear
+                placeholder={['Прибытие с', 'по']}
+                onChange={(value) => {
+                  setRange(
+                    value?.[0] && value[1]
+                      ? [value[0].startOf('day'), value[1].endOf('day')]
+                      : null,
+                  );
+                  setPage(1);
+                }}
+              />
+            </Space>
+            <Table<Row>
+              rowKey="id"
+              size="small"
+              loading={candidates.isLoading || searching}
+              dataSource={results}
+              locale={{ emptyText: 'Ничего не найдено — уточните поиск или даты' }}
+              pagination={{
+                current: page,
+                pageSize: SEARCH_PAGE,
+                total: candidates.data?.total ?? 0,
+                showSizeChanger: false,
+                size: 'small',
+                onChange: setPage,
+              }}
+              rowSelection={{
+                selectedRowKeys: results
+                  .filter(
+                    (row) => (memberIds.has(row.id) && !removed.has(row.id)) || added.has(row.id),
+                  )
+                  .map((row) => row.id),
+                onSelect: (row, selected) => toggleAdded(row, selected),
+                onSelectAll: (selected, _rows, changedRows) =>
+                  changedRows
+                    .filter((row) => !memberIds.has(row.id) && !unavailable(row, groupId))
+                    .forEach((row) => toggleAdded(row, selected)),
+                getCheckboxProps: (row) => ({
+                  disabled: searching || memberIds.has(row.id) || !!unavailable(row, groupId),
+                }),
+              }}
+              columns={[
+                { title: 'id', dataIndex: 'displayId', width: 70 },
+                {
+                  title: 'Прибытие',
+                  key: 'arrivedAt',
+                  width: 130,
+                  render: (_v, row) => (row.arrivedAt ? formatDateTimeRu(row.arrivedAt) : '—'),
+                },
+                {
+                  title: 'Авто',
+                  key: 'plate',
+                  width: 105,
+                  render: (_v, row) => row.vehiclePlate ?? '—',
+                },
+                {
+                  title: 'Поставщик',
+                  key: 'supplier',
+                  render: (_v, row) => row.supplierName ?? '—',
+                },
+                {
+                  title: '',
+                  key: 'state',
+                  width: 150,
+                  render: (_v, row) => {
+                    if (memberIds.has(row.id)) return <Tag color="purple">в этой группе</Tag>;
+                    const why = unavailable(row, groupId);
+                    return why ? <Tag style={{ whiteSpace: 'normal' }}>{why}</Tag> : null;
+                  },
+                },
+              ]}
+            />
+          </Col>
+        </GridRow>
       </Space>
       <style>{`.mc-group-removed td:not(:last-child) { opacity: 0.55; text-decoration: line-through; }`}</style>
     </Modal>

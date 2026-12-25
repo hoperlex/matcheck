@@ -2,7 +2,7 @@ import { Tag, Tooltip } from 'antd';
 import { useNavigate } from 'react-router-dom';
 
 /**
- * Тег перемещения в списках и карточках операций (0172): «Перемещение П-N»
+ * Тег перемещения в списках и карточках операций (0172): «Перемещение № N»
  * (клик — карточка заявки), повторное оформление и автоотгрузка — пометкой.
  * Старая отгрузка «Перемещение на объект» без заявки — «Перемещение (старое)».
  */
@@ -32,7 +32,8 @@ export function TransferTag({
             navigate(`/operations?type=transfer&transfer=${transfer.id}`);
           }}
         >
-          Перемещение П-{transfer.displayId}
+          Перемещение №{'\u00a0'}
+          {transfer.displayId}
           {suffix}
         </Tag>
       </Tooltip>

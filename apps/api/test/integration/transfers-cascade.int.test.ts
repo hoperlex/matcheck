@@ -279,7 +279,7 @@ suite('перемещение: удаление, восстановление, �
     expect(c.delivery!.id).toBe(second);
     expect(c.flags.hasDuplicate).toBe(true);
     expect(c.duplicates.map((d) => [d.side, d.id, d.qty[items[0]!.id]])).toEqual([['delivery', first, '38']]);
-    // В ответе приёмки — заявка и признак повтора (тег «Перемещение П-N · повтор»).
+    // В ответе приёмки — заявка и признак повтора (тег «Перемещение № N · повтор»).
     const dto = (await req('GET', `/api/v1/deliveries/${first}`)).json() as {
       transfer: { id: string; duplicate: boolean } | null;
     };

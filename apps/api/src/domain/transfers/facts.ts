@@ -307,7 +307,7 @@ export async function createAutoShipment(
     vehiclePlate,
     shippedAt: at,
     inspectorId: null,
-    comment: noteComment(`Оформлено автоматически по приёмке перемещения П-${t.displayId}`),
+    comment: noteComment(`Оформлено автоматически по приёмке перемещения № ${t.displayId}`),
     confirmedByMolAt: now,
     isAssets: items.some((i) => i.itemKind === 'asset'),
     transferId: t.id,
@@ -767,7 +767,7 @@ export async function receiveTransfer(
         // Между объектами факт с КПП принимается и без согласования; на одном объекте
         // фактом становится само согласованное решение.
         if (!t.approvedAt) {
-          throw new TransferError(409, 'not_approved', 'Сначала перемещение должен согласовать другой сотрудник');
+          throw new TransferError(409, 'not_approved', 'Сначала перемещение нужно согласовать');
         }
         assertFreshVersion(t, input.version);
         assertNotOver(items, received);

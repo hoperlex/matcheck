@@ -40,14 +40,25 @@ const card = (patch: Partial<Transfer> = {}): Transfer =>
   });
 const preview = { sameSite: false, lines: [], changes: [] };
 
-const calls = vi.hoisted(() => ({ post: [] as string[], bodies: [] as unknown[], gets: [] as string[] }));
+const calls = vi.hoisted(() => ({
+  post: [] as string[],
+  bodies: [] as unknown[],
+  gets: [] as string[],
+  /** Чем карточка отличается от обычной; ожидание — ответ сервера ещё не пришёл. */
+  patch: null as object | null,
+  wait: null as Promise<void> | null,
+  list: [] as unknown[],
+}));
 
 vi.mock('../../services/api', () => ({
   api: {
     get: async (path: string) => {
       calls.gets.push(path);
-      if (path.startsWith(`/transfers/${TID}`)) return card();
-      if (path.startsWith('/transfers')) return { items: [], total: 0, awaitingMyApproval: 1 };
+      if (path.startsWith(`/transfers/${TID}`)) {
+        await calls.wait;
+        return card(calls.patch ?? {});
+      }
+      if (path.startsWith('/transfers')) return { items: calls.list, total: calls.list.length, awaitingMyApproval: 1 };
       if (path.startsWith('/warehouses/sites/')) {
         return { started: true, startDate: '2026-12-18', date: '2026-12-23', site: FX.siteA, mols: [], contractors: [], otherMols: [] };
       }
@@ -79,7 +90,7 @@ vi.mock('../kpp/DeliveriesHistory', () => ({ DeliveriesHistory: () => null }));
 vi.mock('../shipments/ShipmentsHistory', () => ({ ShipmentsHistory: () => null }));
 
 const { default: OperationsPage } = await import('../operations/OperationsPage');
-const { eventText, qtyDiff, stateLabel, visibleEvents } = await import('./transferLabels');
+const { eventText, qtyDiff, stateLabel, transferNo, transferNoDate, visibleEvents } = await import('./transferLabels');
 const { TransferFormModal } = await import('./TransferFormModal');
 
 let search = '';
@@ -103,6 +114,9 @@ beforeEach(() => {
   calls.post = [];
   calls.bodies = [];
   calls.gets = [];
+  calls.patch = null;
+  calls.wait = null;
+  calls.list = [];
   useAuthStore.getState().setUser({ id: ME, email: 'me@test', role: 'manager' } as UserDto);
 });
 afterEach(() => {
@@ -139,6 +153,12 @@ describe('подписи перемещений', () => {
     // Приёмку пометили напрямую, без «Отменить передачу», — это событие нужно видеть.
     expect(names(list, true)).toEqual(['received', 'reverted']);
     expect(names([...list, ev('revoked')], true)).toEqual(['received', 'revoked']);
+  });
+
+  it('номер — как у документа; дата заявки по Москве, а не по UTC', () => {
+    expect(transferNo(6)).toBe('№\u00a06');
+    // 25.12 00:30 по Москве — в UTC ещё 24.12.
+    expect(transferNoDate({ displayId: 6, createdAt: '2026-12-24T21:30:00.000Z' })).toBe('№\u00a06 от 25.12.2026');
   });
 
   it('разница к заявке со знаком', () => {
@@ -209,13 +229,87 @@ describe('Операции → Перемещения', () => {
     renderPage(`?type=transfer&transfer=${TID}`);
     expect(await screen.findByText('Ждут вашего согласования: 1')).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Согласовать' }));
-    const dialog = (await screen.findByText('Согласовать П-12')).closest<HTMLElement>('.ant-modal')!;
+    const dialog = (await screen.findByText('Согласовать перемещение № 12 от 15.12.2026')).closest<HTMLElement>('.ant-modal')!;
     expect(calls.post).toEqual([]);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Согласовать' }));
     await waitFor(() => expect(calls.post).toEqual([`/transfers/${TID}/approve`]));
     // Без версии сервер не узнает, что заявку изменили, пока окно было открыто.
     expect(calls.bodies[0]).toEqual({ version: 1 });
     expect(await screen.findAllByText('Согласовано')).not.toHaveLength(0);
+  });
+
+  const buttons = () => within(document.querySelector<HTMLElement>('.ant-modal')!).getAllByRole('button').map((b) => b.textContent);
+  const more = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: /Ещё/ }));
+    await waitFor(() => expect(document.querySelectorAll('.ant-dropdown-menu-item').length).toBeGreaterThan(0));
+    return [...document.querySelectorAll('.ant-dropdown-menu-item')].map((e) => e.textContent);
+  };
+
+  it('заявка ждёт согласования: автору крупно «Править», отгрузка и приёмка — в «Ещё»', async () => {
+    calls.patch = { allowedActions: { ...NO_ACTIONS, edit: true, cancel: true } };
+    renderPage(`?type=transfer&transfer=${TID}`);
+    const main = await screen.findByRole('button', { name: 'Править' });
+    expect(main.className).toContain('ant-btn-primary');
+    expect(buttons()).not.toContain('Отметить отгрузку');
+    expect(screen.getByText('ждёт согласования (согласует не автор)')).toBeTruthy();
+    // Ни одно действие не пропало.
+    expect(await more()).toEqual([
+      'Отметить отгрузку',
+      'Отметить прибытие',
+      'Принять сразу',
+      'Привязать оформленную отгрузку',
+      'Привязать оформленную приёмку',
+      'Отменить заявку',
+    ]);
+  });
+
+  it('администратор — автор: крупно «Согласовать», править и отклонить — в «Ещё»', async () => {
+    calls.patch = { allowedActions: { ...NO_ACTIONS, approve: true, reject: true, edit: true, cancel: true } };
+    renderPage(`?type=transfer&transfer=${TID}`);
+    expect((await screen.findByRole('button', { name: 'Согласовать' })).className).toContain('ant-btn-primary');
+    expect(screen.getByText('ждёт согласования')).toBeTruthy();
+    expect(await more()).toEqual(expect.arrayContaining(['Отметить отгрузку', 'Править', 'Отклонить', 'Отменить заявку']));
+  });
+
+  it('согласованная заявка: крупно — следующий шаг рейса, как прежде', async () => {
+    calls.patch = { state: 'approved', approvedAt: '2026-12-15T11:00:00.000Z', allowedActions: { ...NO_ACTIONS, edit: true, cancel: true } };
+    renderPage(`?type=transfer&transfer=${TID}`);
+    expect((await screen.findByRole('button', { name: 'Отметить отгрузку' })).className).toContain('ant-btn-primary');
+    expect(await more()).toContain('Править');
+  });
+
+  it('карточка: рамка при загрузке та же, что после неё; номер с датой в заголовке', async () => {
+    let done = () => {};
+    calls.wait = new Promise<void>((r) => (done = r));
+    renderPage(`?type=transfer&transfer=${TID}`);
+    const frame = () => {
+      const m = document.querySelector<HTMLElement>('.ant-modal')!;
+      return [m.style.width, m.closest('.ant-modal-root')!.className];
+    };
+    await waitFor(() => expect(document.querySelector('.ant-modal .ant-spin')).toBeTruthy());
+    const before = frame();
+    expect(before[0]).toBe('1400px');
+    expect(before[1]).toContain('mc-modal-fill');
+    done();
+    expect(await screen.findByText(/^Перемещение № 12 от 15\.12\.2026/)).toBeTruthy();
+    expect(frame()).toEqual(before);
+  });
+
+  it('список: номер и под ним дата заявки', async () => {
+    const c = card();
+    calls.list = [
+      {
+        ...c,
+        fromSite: c.from.site,
+        toSite: c.to.site,
+        itemsCount: 1,
+        assetsCount: 0,
+        lastEvent: null,
+      },
+    ];
+    renderPage('?type=transfer');
+    const no = (await screen.findByText('от 15.12.2026')).closest('td')!;
+    expect(no.textContent).toBe('12от 15.12.2026');
   });
 
   it('фильтры из адреса уходят на сервер', async () => {

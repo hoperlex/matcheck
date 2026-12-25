@@ -51,8 +51,8 @@ describe('блок входящих перемещений', () => {
     state.items = [row(12, 'requested'), row(11, 'shipped'), row(10, 'arrived')];
     show('?type=delivery&site=b');
     expect(await screen.findByText('Ожидаемые перемещения')).toBeTruthy();
-    const nums = screen.getAllByText(/^П-\d+$/).map((e) => e.textContent);
-    expect(nums).toEqual(['П-11', 'П-12']);
+    const nums = screen.getAllByText(/^№\s\d+$/).map((e) => e.textContent);
+    expect(nums).toEqual(['№\u00a011', '№\u00a012']);
     expect(screen.getByText('не согласовано — принять можно')).toBeTruthy();
     expect(state.queries[0]).toMatchObject({ siteId: 'b', direction: 'incoming', bucket: 'active' });
   });
@@ -60,8 +60,8 @@ describe('блок входящих перемещений', () => {
   it('переход на одном объекте не показывается: машина не приедет', async () => {
     state.items = [row(13, 'approved', true), row(11, 'shipped')];
     show('?type=delivery&site=b');
-    expect(await screen.findByText('П-11')).toBeTruthy();
-    expect(screen.queryByText('П-13')).toBeNull();
+    expect(await screen.findByText('№ 11')).toBeTruthy();
+    expect(screen.queryByText('№ 13')).toBeNull();
   });
 
   it('нет входящих — блока нет', async () => {

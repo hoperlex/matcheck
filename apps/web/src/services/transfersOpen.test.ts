@@ -14,7 +14,7 @@ const open = vi.fn<(url: string, target: string) => Window | null>();
 
 beforeEach(() => {
   vi.useFakeTimers();
-  m.download.mockReset().mockResolvedValue({ blob, filename: 'Накладная П-57.pdf' });
+  m.download.mockReset().mockResolvedValue({ blob, filename: 'Накладная на перемещение № 57.pdf' });
   m.save.mockReset();
   open.mockReset();
   vi.stubGlobal('open', open);
@@ -43,7 +43,7 @@ describe('открытие файлов перемещения', () => {
   it('вкладку заблокировал браузер — файл скачивается с именем от сервера', async () => {
     open.mockReturnValue(null);
     await openTransferWaybill(T);
-    expect(m.save).toHaveBeenCalledWith(blob, 'Накладная П-57.pdf');
+    expect(m.save).toHaveBeenCalledWith(blob, 'Накладная на перемещение № 57.pdf');
   });
 
   it('ошибка сервера: вкладка закрыта, ошибка — вызывающему', async () => {

@@ -67,7 +67,7 @@ suite('накладная на перемещение (реальный PostgreS
       const text = await textOf(r);
       expect(text, who).toContain(mine);
       expect(text, who).toContain(other);
-      expect(text, who).toContain(`НАКЛАДНАЯ НА ПЕРЕМЕЩЕНИЕ № П-${t.displayId}`);
+      expect(text, who).toContain(`НАКЛАДНАЯ НА ПЕРЕМЕЩЕНИЕ № ${t.displayId} от `);
     }
     const denied: [string, () => void][] = [
       ['КПП другого объекта', () => b.as(kppB, 'inspector_kpp', { siteId: siteB } as Partial<AuthUser>)],

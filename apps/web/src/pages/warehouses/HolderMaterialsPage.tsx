@@ -40,6 +40,7 @@ import { DELIVERY_PURPOSE_OPTIONS } from '../../shared/utils/deliveryPurpose';
 import { parseCsvIds, toCsvIds } from '../../shared/utils/csvIds';
 import { TransferFormModal } from '../transfers/TransferFormModal';
 import type { TransferFormInitial } from '../transfers/transferForm';
+import { transferNo } from '../transfers/transferLabels';
 import { draftFromPosition } from '../transfers/StockPickerModal';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
 import { HolderUploadModal } from './HolderUploadModal';
@@ -591,7 +592,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
               Строки приёмки не сопоставлены с заявкой — по ним остаток не перенесён:{' '}
               {info!.unmatched.map((u) => (
                 <a key={u.transferId} style={{ marginRight: 8 }} onClick={() => openTransfer(u.transferId)}>
-                  П-{u.displayId}
+                  {transferNo(u.displayId)}
                 </a>
               ))}
             </span>
@@ -744,7 +745,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
               void qc.invalidateQueries({ queryKey: transfersKeys.all });
               message.success(
                 <span>
-                  Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+                  Заявка {transferNo(card.displayId)} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
                 </span>,
               );
             }}

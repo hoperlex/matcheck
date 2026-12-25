@@ -11,6 +11,8 @@ import type {
 } from '@matcheck/contracts';
 import { api, ApiError } from '../../services/api';
 import { formatMsk } from '../../shared/utils/estimatOrder';
+import { WORK_MODAL, footerWithError } from '../../shared/ui/workModal';
+import { keepWhileSearching } from '../../shared/utils/keepWhileSearching';
 import { contractDateRu, contractShortLabel, siteMatchTag } from '../../shared/utils/supplierContract';
 
 const PAGE_SIZE = 20;
@@ -74,14 +76,15 @@ export function LinkContractModal({
   }, [open]);
 
   const offset = (page - 1) * PAGE_SIZE;
+  const candidatesKey = [
+    ...keys.candidates,
+    edoMatchId ? `edo:${edoMatchId}` : (documentId ?? 'general'),
+    query,
+    allSuppliers,
+    offset,
+  ] as const;
   const candidates = useQuery({
-    queryKey: [
-      ...keys.candidates,
-      edoMatchId ? `edo:${edoMatchId}` : (documentId ?? 'general'),
-      query,
-      allSuppliers,
-      offset,
-    ],
+    queryKey: candidatesKey,
     queryFn: () => {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offset) });
       if (edoMatchId) params.set('edoMatchId', edoMatchId);
@@ -94,7 +97,10 @@ export function LinkContractModal({
     staleTime: 0,
     refetchOnMount: 'always',
     refetchInterval: open ? CONTRACT_CANDIDATES_REFRESH_MS : false,
+    placeholderData: keepWhileSearching(candidatesKey, 3),
   });
+  /** На экране ещё прежний список — выбирать из него нельзя. */
+  const searching = candidates.isPlaceholderData;
 
   const refreshBoth = () => {
     void queryClient.invalidateQueries({ queryKey: keys.contract });
@@ -215,7 +221,7 @@ export function LinkContractModal({
             Текущий
           </Tag>
         ) : (
-          <Button size="small" type="primary" loading={link.isPending} onClick={() => choose(r)}>
+          <Button size="small" type="primary" loading={link.isPending} disabled={searching} onClick={() => choose(r)}>
             Выбрать
           </Button>
         ),
@@ -254,23 +260,12 @@ export function LinkContractModal({
         if (!link.isPending) onClose();
       }}
       title={documentLabel ? `Договор 1С для ${documentLabel}` : 'Выбрать договор 1С'}
-      width="min(1200px, 96vw)"
-      footer={null}
+      {...WORK_MODAL}
+      footer={error ? footerWithError(error)(null) : null}
       destroyOnHidden
     >
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        <Typography.Text type="secondary" data-testid="contract-modal-context">
-          {ctx
-            ? ctx.supplierKnown
-              ? `Договоры поставщика ${documentId || edoMatchId ? 'документа' : 'приёмки'} (ИНН ${ctx.supplierInns.join(', ')})${
-                  ctx.filteredBySupplier ? '' : ' — сверху, ниже все остальные'
-                }. Сверху — договоры объекта ${ctx.siteCode ?? 'приёмки'}.`
-              : `Поставщик ${documentId || edoMatchId ? 'документа' : 'приёмки'} не определён — ищите по номеру, адресу или ИНН.`
-            : null}{' '}
-          {importedText}
-        </Typography.Text>
-        {error && <Alert type="error" showIcon message={error} />}
-        {candidates.isError && <Alert type="error" showIcon message="Не удалось загрузить договоры" />}
+        {/* Первой строкой: текст ниже приходит с ответом сервера и двигал бы поиск. */}
         <Space wrap size="middle">
           <Input.Search
             placeholder="Номер, адрес, контрагент или ИНН"
@@ -298,12 +293,23 @@ export function LinkContractModal({
             </Space>
           )}
         </Space>
+        <Typography.Text type="secondary" data-testid="contract-modal-context">
+          {ctx
+            ? ctx.supplierKnown
+              ? `Договоры поставщика ${documentId || edoMatchId ? 'документа' : 'приёмки'} (ИНН ${ctx.supplierInns.join(', ')})${
+                  ctx.filteredBySupplier ? '' : ' — сверху, ниже все остальные'
+                }. Сверху — договоры объекта ${ctx.siteCode ?? 'приёмки'}.`
+              : `Поставщик ${documentId || edoMatchId ? 'документа' : 'приёмки'} не определён — ищите по номеру, адресу или ИНН.`
+            : null}{' '}
+          {importedText}
+        </Typography.Text>
+        {candidates.isError && <Alert type="error" showIcon message="Не удалось загрузить договоры" />}
         <Table<ContractCandidate>
           rowKey="id"
           size="small"
           columns={columns}
           dataSource={data?.items ?? []}
-          loading={candidates.isLoading}
+          loading={candidates.isLoading || searching}
           tableLayout="fixed"
           scroll={{ x: 1000 }}
           pagination={{

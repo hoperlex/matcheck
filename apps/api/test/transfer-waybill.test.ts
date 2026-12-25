@@ -186,12 +186,12 @@ describe('накладная на перемещение', () => {
     expect(s).not.toContain('Госномер');
   });
 
-  it('дата — подтверждения и по Москве; до подтверждения — создания, факт пустой, пометка', () => {
-    expect(text(card({}))).toContain('№ П-57 от 23.12.2026');
+  it('дата — заявки, по Москве; подтверждено — строкой; до подтверждения факт пустой, пометка', () => {
+    expect(text(card({}))).toContain('№ 57 от 20.12.2026');
     expect(text(card({}))).toContain('Подтвердил:  | Пост КПП, 23.12.2026 00:30');
     // Приёмку уже начали на планшете: до подтверждения это ещё не факт.
     const t = card({ state: 'approved', events: [], items: [item(1, { receivedQty: '1' })] });
-    expect(text(t)).toContain('№ П-57 от 20.12.2026');
+    expect(text(t)).toContain('№ 57 от 20.12.2026');
     expect(text(t)).toContain('ПРЕДВАРИТЕЛЬНО — передача ещё не подтверждена');
     expect(rows(t)[1]).toEqual(['1', 'Материал 1', '—', 'шт', '1', '—']);
     expect(text(card({ state: 'requested', approvedAt: null, approvedBy: null, events: [] }))).toContain(
@@ -203,10 +203,10 @@ describe('накладная на перемещение', () => {
     const delivery = { id: uid(601), displayId: 9, statusCode: 'confirmed_mol' };
     const main = event({ id: 1, deliveryId: uid(601), occurredAt: '2026-12-21T10:00:00.000Z' });
     const dup = event({ id: 2, deliveryId: uid(602), occurredAt: '2026-12-22T10:00:00.000Z' });
-    expect(text(card({ delivery, events: [main, dup] }))).toContain('от 21.12.2026');
+    expect(text(card({ delivery, events: [main, dup] }))).toMatch(/Подтвердил: [^\n]*21\.12\.2026 13:00/);
     const linked = event({ event: 'linked', deliveryId: uid(601), occurredAt: '2026-12-22T10:00:00.000Z' });
     const ship = event({ id: 3, event: 'linked', shipmentId: uid(603), occurredAt: '2026-12-23T10:00:00.000Z' });
-    expect(text(card({ delivery, events: [linked, ship] }))).toContain('от 22.12.2026');
+    expect(text(card({ delivery, events: [linked, ship] }))).toMatch(/Подтвердил: [^\n]*22\.12\.2026 13:00/);
   });
 
   it('рейс: оба объекта, госномер, отгружено и принято; в пути — отгружено есть, принято пусто', () => {
@@ -297,7 +297,7 @@ describe('накладная на перемещение', () => {
   it('отклонённая и отменённая не печатаются, остальные — да; имя файла', () => {
     expect((['requested', 'approved', 'shipped', 'arrived', 'received'] as const).every((state) => isPrintable({ state }))).toBe(true);
     expect((['rejected', 'cancelled'] as const).some((state) => isPrintable({ state }))).toBe(false);
-    expect(waybillFileName({ displayId: 57 })).toBe('Накладная П-57.pdf');
+    expect(waybillFileName({ displayId: 57 })).toBe('Накладная на перемещение № 57.pdf');
   });
 
   it('таблица не шире листа, какой бы ни была строка: ширины — числами', () => {
@@ -328,7 +328,7 @@ describe('накладная на перемещение', () => {
     const parser = new PDFParse({ data: new Uint8Array(pdf) });
     const out = (await parser.getText()).text.replace(/\s+/g, ' ');
     await parser.destroy().catch(() => undefined);
-    expect(out).toContain('НАКЛАДНАЯ НА ПЕРЕМЕЩЕНИЕ № П-57 от 23.12.2026');
+    expect(out).toContain('НАКЛАДНАЯ НА ПЕРЕМЕЩЕНИЕ № 57 от 20.12.2026');
     expect(out).toContain('Материал 499');
     expect(out).toContain('сформирован 23.12.2026 15:48 МСК');
     expect(out).toContain('Получил: ООО «ФОРТЭКС»');

@@ -54,7 +54,7 @@ export function TransferRoute({ t, tags = true }: { t: RouteParts; tags?: boolea
         </>
       )}
       {sideTitle(t.to)}
-      {tags && t.viaCentral ? <Tag style={{ marginInline: '6px 0' }}>через склад</Tag> : null}
+      {tags && t.viaCentral ? <Tag style={{ marginInline: '6px 0' }}>через Центральный склад</Tag> : null}
       {tags && t.sameSite ? (
         <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>
           на объекте, без вывоза

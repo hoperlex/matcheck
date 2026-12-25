@@ -62,11 +62,12 @@ import {
   busy,
   countRu,
   keepWhen,
-  mskDate,
   periodPatch,
   plural,
   typeFilterPatch,
 } from './shared';
+import { mskDate } from '../../shared/utils/formatRu';
+import { transferNo } from '../transfers/transferLabels';
 
 /** Позиции — страницами с сервера; людей и подрядчиков десятки, они приходят целиком. */
 const PAGE = 100;
@@ -595,7 +596,7 @@ export default function WarehousesPage() {
               В приёмках перемещений есть строки, не сопоставленные с заявкой — по ним остатки не перенесены:{' '}
               {unmatched.map((u) => (
                 <a key={u.transferId} style={{ marginRight: 8 }} onClick={() => openTransfer(u.transferId)}>
-                  П-{u.displayId} ({u.lines})
+                  {transferNo(u.displayId)} ({u.lines})
                 </a>
               ))}
             </span>
@@ -732,8 +733,8 @@ export default function WarehousesPage() {
                   {r.positions} {plural(r.positions, 'позиция', 'позиции', 'позиций')} на учёте ·{' '}
                   {r.sites.map((s) => s.code).join(', ') || '—'}
                 </div>
-                {r.inTransitOut.length ? <div>В пути, отправлено: {r.inTransitOut.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
-                {r.inTransitIn.length ? <div>В пути, к получению: {r.inTransitIn.map((t) => `П-${t.displayId}`).join(', ')}</div> : null}
+                {r.inTransitOut.length ? <div>В пути, отправлено: {r.inTransitOut.map((t) => transferNo(t.displayId)).join(', ')}</div> : null}
+                {r.inTransitIn.length ? <div>В пути, к получению: {r.inTransitIn.map((t) => transferNo(t.displayId)).join(', ')}</div> : null}
                 {accountsText(r.accounts) ? (
                   <div>
                     Учётная запись: <AccountsCell accounts={r.accounts} inline />
@@ -755,7 +756,7 @@ export default function WarehousesPage() {
               void qc.invalidateQueries({ queryKey: transfersKeys.all });
               message.success(
                 <span>
-                  Заявка П-{card.displayId} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+                  Заявка {transferNo(card.displayId)} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
                 </span>,
               );
             }}

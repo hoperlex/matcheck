@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Alert, Checkbox, Input, Select, Space, Tag } from 'antd';
+import { Alert, Checkbox, Input, Select, Space, Tag, Typography } from 'antd';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   WAREHOUSE_TYPE_FILTERS,
@@ -11,7 +11,7 @@ import {
 } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { transfersApi, transfersKeys } from '../../services/transfers';
-import { formatDateTimeRu } from '../../shared/utils/formatRu';
+import { formatDateTimeRu, mskDate } from '../../shared/utils/formatRu';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
@@ -19,7 +19,7 @@ import type { ToolColumn } from '../../shared/ui/columnTools';
 import { tableWidth } from '../warehouses/positionsTable';
 import { MaterialTypeSelect } from '../warehouses/shared';
 import { TransferRoute } from './sides';
-import { eventText, flagLabels, stateLabel, transferNo } from './transferLabels';
+import { eventText, flagLabels, stateLabel } from './transferLabels';
 
 const PAGE_SIZE = 50;
 
@@ -113,9 +113,19 @@ export function TransfersList({
   const columns: ToolColumn<TransferListItem>[] = [
     {
       title: '№',
-      dataIndex: 'displayId',
-      width: 90,
-      render: (v: number) => <b>{transferNo(v)}</b>,
+      key: 'no',
+      width: 120,
+      ellipsis: false,
+      render: (_, r) => (
+        <>
+          <b>{r.displayId}</b>
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+              от {mskDate(r.createdAt)}
+            </Typography.Text>
+          </div>
+        </>
+      ),
     },
     { title: 'От кого → кому', key: 'route', ellipsis: false, render: (_, r) => <TransferRoute t={r} /> },
     {

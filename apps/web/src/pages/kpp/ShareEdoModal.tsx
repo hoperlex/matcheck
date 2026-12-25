@@ -5,6 +5,8 @@ import type { OperationSourceDocument } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { formatDateRu, formatDateTimeRu, formatMoneyRu } from '../../shared/utils/formatRu';
 import { sourceKindLabel } from '../../shared/utils/sourceKindLabel';
+import { WORK_MODAL, footerWithError } from '../../shared/ui/workModal';
+import { keepWhileSearching } from '../../shared/utils/keepWhileSearching';
 import { edoOperatorLabel } from '../shared/edoOperator';
 
 type SourceKind = OperationSourceDocument['kind'];
@@ -136,15 +138,16 @@ export function ShareEdoModal({
     setError(null);
   }, [open, document?.id, include]);
 
+  const candidatesKey = [
+    'delivery-edo-share',
+    anchorDeliveryId,
+    document?.source,
+    document?.id,
+    include,
+    query,
+  ] as const;
   const candidates = useQuery({
-    queryKey: [
-      'delivery-edo-share',
-      anchorDeliveryId,
-      document?.source,
-      document?.id,
-      query,
-      include,
-    ],
+    queryKey: candidatesKey,
     queryFn: () => {
       const params = new URLSearchParams({ source: document!.source, documentId: document!.id });
       if (query) params.set('q', query);
@@ -152,7 +155,10 @@ export function ShareEdoModal({
       return api.get<Response>(`/deliveries/${anchorDeliveryId}/edo-share-candidates?${params}`);
     },
     enabled: open && !!anchorDeliveryId && !!document,
+    placeholderData: keepWhileSearching(candidatesKey, 5),
   });
+  /** На экране ещё прежний список — отмечать в нём нельзя. */
+  const searching = candidates.isPlaceholderData;
   const data = candidates.data;
 
   // Отмеченные приёмки помним между поисками: найденная поиском строка
@@ -239,9 +245,9 @@ export function ShareEdoModal({
       onCancel={onCancel}
       afterClose={afterClose}
       title={title}
-      width="min(1100px, 96vw)"
+      {...WORK_MODAL}
       destroyOnClose
-      footer={
+      footer={footerWithError(error)(
         <Space>
           <Button onClick={onCancel} disabled={link.isPending}>
             Отмена
@@ -254,19 +260,11 @@ export function ShareEdoModal({
           >
             {targets.length ? `Привязать к ${toDeliveries(targets.length)}` : 'Привязать'}
           </Button>
-        </Space>
-      }
+        </Space>,
+      )}
     >
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        <Typography.Text type="secondary">
-          {header
-            ? `${header.supplierName ?? 'Поставщик не указан'}${header.supplierInn ? ` (${header.supplierInn})` : ''}${
-                header.totalSum ? ` · итого ${formatMoneyRu(Number(header.totalSum))}` : ''
-              }${document?.operator ? ` · ${edoOperatorLabel(document.operator)}` : ''}. `
-            : ''}
-          Приёмки этого объекта: сверху — с тем же номером и поставщиком, ниже — без документа,
-          ближайшие по времени. Отметьте, к каким ещё приёмкам относится эта УПД.
-        </Typography.Text>
+        {/* Первой строкой: текст ниже дополняется ответом сервера и двигал бы поиск. */}
         <Input.Search
           allowClear
           placeholder="Поиск: № приёмки или номер авто"
@@ -278,7 +276,15 @@ export function ShareEdoModal({
           onSearch={(value) => setQuery(value.trim())}
           style={{ maxWidth: 360 }}
         />
-        {error && <Alert type="error" showIcon message={error} />}
+        <Typography.Text type="secondary">
+          {header
+            ? `${header.supplierName ?? 'Поставщик не указан'}${header.supplierInn ? ` (${header.supplierInn})` : ''}${
+                header.totalSum ? ` · итого ${formatMoneyRu(Number(header.totalSum))}` : ''
+              }${document?.operator ? ` · ${edoOperatorLabel(document.operator)}` : ''}. `
+            : ''}
+          Приёмки этого объекта: сверху — с тем же номером и поставщиком, ниже — без документа,
+          ближайшие по времени. Отметьте, к каким ещё приёмкам относится эта УПД.
+        </Typography.Text>
         {candidates.isError && (
           <Alert
             type="error"
@@ -297,7 +303,7 @@ export function ShareEdoModal({
           rowKey="deliveryId"
           size="small"
           pagination={false}
-          loading={candidates.isLoading}
+          loading={candidates.isLoading || searching}
           dataSource={rows}
           locale={{
             emptyText: query
@@ -318,7 +324,7 @@ export function ShareEdoModal({
                 .filter((row) => !members.has(row.deliveryId))
                 .forEach((row) => toggle(row.deliveryId, selected)),
             getCheckboxProps: (row) => ({
-              disabled: row.state === 'linked' || members.has(row.deliveryId),
+              disabled: searching || row.state === 'linked' || members.has(row.deliveryId),
             }),
           }}
           columns={[
@@ -406,6 +412,7 @@ export function ShareEdoModal({
                 row.state === 'linked' ? null : (
                   <Select
                     size="small"
+                    disabled={searching}
                     style={{ width: '100%' }}
                     aria-label={`Блок приёмки ${row.displayId}`}
                     value={sections.get(row.deliveryId) ?? row.defaultSectionId ?? WHOLE}

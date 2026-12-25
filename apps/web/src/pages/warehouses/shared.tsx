@@ -20,7 +20,9 @@ import type {
   WarehousePositionsResponse,
 } from '@matcheck/contracts';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
+import { mskDate } from '../../shared/utils/formatRu';
 import { mskToday, qtyRu, type DateOrPeriod } from '../../services/warehouses';
+import { transferNo } from '../transfers/transferLabels';
 
 /** «2142» → «2 142»: счётчики позиций. */
 export const countRu = (n: number): string => n.toLocaleString('ru-RU');
@@ -278,7 +280,7 @@ export function PositionMarks({
         onOpenTransfer(id);
       }}
     >
-      П-{displayId}
+      {transferNo(displayId)}
     </a>
   );
   return (
@@ -341,7 +343,7 @@ export function EntryDescription({
 }): ReactNode {
   const transfer =
     e.transferId && e.transferDisplayId !== null ? (
-      <a onClick={() => onOpenTransfer(e.transferId!)}>П-{e.transferDisplayId}</a>
+      <a onClick={() => onOpenTransfer(e.transferId!)}>перемещение {transferNo(e.transferDisplayId)}</a>
     ) : null;
   // Без id (у «Пользователя» сервер их не отдаёт) — номер приёмки подписью, без ссылки.
   // У перехода на одном объекте приёмка — внутренняя запись, машины не было: не показываем.
@@ -404,11 +406,6 @@ export function entryQty(e: WarehouseEntry): string {
   return `${n > 0 ? '+' : ''}${qtyRu(e.qty)}`;
 }
 
-/** Календарный день по Москве: момент «10.12 00:00 МСК» в UTC — ещё 09.12. */
-export function mskDate(iso: string): string {
-  return new Date(iso).toLocaleDateString('ru-RU', { timeZone: 'Europe/Moscow' });
-}
-
 export function formatDateTime(iso: string): string {
   return new Date(iso).toLocaleString('ru-RU', {
     timeZone: 'Europe/Moscow',
@@ -454,7 +451,7 @@ export const MOVE_KIND_LABEL: Record<WarehouseMoveKind, string> = {
 };
 
 /**
- * «N перемещений» в пути со всплывающим списком: П-N · откуда → куда · вторая сторона ·
+ * «N перемещений» в пути со всплывающим списком: № · откуда → куда · вторая сторона ·
  * когда отгружено · статус · позиций. Клики внутри не открывают строку таблицы.
  */
 export function TransitCell({
@@ -471,7 +468,7 @@ export function TransitCell({
     <div style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
       {list.map((t) => (
         <div key={t.transferId} style={{ padding: '4px 0' }}>
-          <a onClick={() => onOpenTransfer(t.transferId)}>П-{t.displayId}</a> · {t.fromSite.code} → {t.toSite.code}
+          <a onClick={() => onOpenTransfer(t.transferId)}>{transferNo(t.displayId)}</a> · {t.fromSite.code} → {t.toSite.code}
           {t.counterHolder ? ` · ${direction === 'out' ? 'получатель' : 'от'} ${t.counterHolder.name}` : ''}
           {t.shippedAt ? ` · отгружено ${formatDateTime(t.shippedAt)}` : ''} ·{' '}
           <Typography.Text type="warning">{t.arrived ? 'прибыло, ждёт подтверждения' : 'в пути'}</Typography.Text> ·{' '}

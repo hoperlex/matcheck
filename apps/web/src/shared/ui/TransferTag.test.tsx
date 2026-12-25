@@ -12,13 +12,13 @@ afterEach(cleanup);
 describe('тег перемещения в списках операций', () => {
   it('по заявке, повтор, автоотгрузка, старое, обычная операция', () => {
     show(<TransferTag transfer={{ ...T, duplicate: false }} />);
-    expect(screen.getByText('Перемещение П-7')).toBeTruthy();
+    expect(screen.getByText('Перемещение № 7')).toBeTruthy();
     cleanup();
     show(<TransferTag transfer={{ ...T, duplicate: true }} />);
-    expect(screen.getByText('Перемещение П-7 · повтор')).toBeTruthy();
+    expect(screen.getByText('Перемещение № 7 · повтор')).toBeTruthy();
     cleanup();
     show(<TransferTag transfer={{ ...T, duplicate: false, auto: true }} />);
-    expect(screen.getByText('Перемещение П-7 · по приёмке')).toBeTruthy();
+    expect(screen.getByText('Перемещение № 7 · по приёмке')).toBeTruthy();
     cleanup();
     show(<TransferTag transfer={null} legacyPurpose="Перемещение на объект" />);
     expect(screen.getByText('Перемещение (старое)')).toBeTruthy();

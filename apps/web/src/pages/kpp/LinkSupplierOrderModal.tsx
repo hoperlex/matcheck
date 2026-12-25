@@ -13,6 +13,8 @@ import type {
 } from '@matcheck/contracts';
 import { api, ApiError } from '../../services/api';
 import { formatMoneyRu } from '../../shared/utils/formatRu';
+import { WORK_MODAL, footerWithError } from '../../shared/ui/workModal';
+import { keepWhileSearching } from '../../shared/utils/keepWhileSearching';
 import {
   APPROVAL_STATE_COLORS,
   approvalText,
@@ -124,8 +126,9 @@ export function LinkSupplierOrderModal({
   }, [query, allSites, allStages, page]);
 
   const offset = (page - 1) * PAGE_SIZE;
+  const candidatesKey = ['delivery-supplier-order-candidates', deliveryId, query, allSites, allStages, offset] as const;
   const candidates = useQuery({
-    queryKey: ['delivery-supplier-order-candidates', deliveryId, query, allSites, allStages, offset],
+    queryKey: candidatesKey,
     queryFn: () => {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offset) });
       if (query) params.set('q', query);
@@ -136,7 +139,10 @@ export function LinkSupplierOrderModal({
       );
     },
     enabled: open && !!deliveryId,
+    placeholderData: keepWhileSearching(candidatesKey, 2),
   });
+  /** На экране ещё прежний список — привязывать из него нельзя. */
+  const searching = candidates.isPlaceholderData;
 
   const link = useMutation({
     mutationFn: (body: { orderId: string; confirmSiteMismatch?: boolean }) =>
@@ -287,6 +293,7 @@ export function LinkSupplierOrderModal({
                 choose(r);
               }}
               loading={link.isPending}
+              disabled={searching}
             >
               Привязать
             </Button>
@@ -308,17 +315,13 @@ export function LinkSupplierOrderModal({
         if (!link.isPending) onClose();
       }}
       title="Подобрать заказ EstiMat"
-      width="min(1440px, 96vw)"
-      footer={null}
+      {...WORK_MODAL}
+      width={1440}
+      footer={error ? footerWithError(error)(null) : null}
       destroyOnHidden
     >
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        <Typography.Text type="secondary">
-          Сверху — заказы, где совпал ИНН поставщика или подрядчика приёмки. Нажмите на строку, чтобы увидеть
-          состав и подробности. {syncInfoText(data?.syncInfo)}
-        </Typography.Text>
-        {error && <Alert type="error" showIcon message={error} />}
-        {candidates.isError && <Alert type="error" showIcon message="Не удалось загрузить заказы EstiMat" />}
+        {/* Первой строкой: текст ниже дополняется ответом сервера и двигал бы поиск. */}
         <Space wrap size="middle">
           <Input.Search
             placeholder="Номер (З-12, 12/1), поставщик, подрядчик или ИНН"
@@ -355,12 +358,17 @@ export function LinkSupplierOrderModal({
             <Typography.Text>Все стадии</Typography.Text>
           </Space>
         </Space>
+        <Typography.Text type="secondary">
+          Сверху — заказы, где совпал ИНН поставщика или подрядчика приёмки. Нажмите на строку, чтобы увидеть
+          состав и подробности. {syncInfoText(data?.syncInfo)}
+        </Typography.Text>
+        {candidates.isError && <Alert type="error" showIcon message="Не удалось загрузить заказы EstiMat" />}
         <Table<SupplierOrderCandidate>
           rowKey="id"
           size="small"
           columns={columns}
           dataSource={data?.items ?? []}
-          loading={candidates.isLoading}
+          loading={candidates.isLoading || searching}
           tableLayout="fixed"
           scroll={{ x: allSites ? 1248 : 1058 }}
           onRow={() => ({ style: { cursor: 'pointer' } })}

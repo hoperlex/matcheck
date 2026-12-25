@@ -5,7 +5,7 @@
  *     тот же id с другим содержимым — 409;
  *   - проверки тела: один объект, единица не из справочника, ОС с количеством 2,
  *     МОЛ в архиве;
- *   - согласует не автор; повтор согласования — без события; правка после
+ *   - согласует не автор, администратор — и свои; повтор согласования — без события; правка после
  *     согласования снимает его, id строк сохраняются; повтор правки со старой
  *     версией — не правка; другая правка со старой версией — 409;
  *   - отклонение и отмена окончательны, повторы — без событий;
@@ -71,6 +71,7 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
   const managerA = randomUUID();
   const managerB = randomUUID();
   const managerC = randomUUID();
+  const admin = randomUUID();
   const inspectorA = randomUUID();
   const inspectorC = randomUUID();
   const transferIds: string[] = [];
@@ -156,6 +157,7 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
       [managerA, 'manager', null, 'Менеджер А'],
       [managerB, 'manager', null, 'Менеджер Б'],
       [managerC, 'manager', null, 'Менеджер В'],
+      [admin, 'admin', null, 'Админ'],
       [inspectorA, 'inspector_kpp', siteA, 'КПП А'],
       [inspectorC, 'inspector_kpp', siteC, 'КПП В'],
     ] as const) {
@@ -178,7 +180,7 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
     await sql`DELETE FROM shipments WHERE transfer_id = ANY(${transferIds})`;
     await sql`DELETE FROM transfer_events WHERE transfer_id = ANY(${transferIds})`;
     await sql`DELETE FROM transfers WHERE id = ANY(${transferIds})`;
-    await sql`DELETE FROM users WHERE id IN (${managerA}, ${managerB}, ${managerC}, ${inspectorA}, ${inspectorC})`;
+    await sql`DELETE FROM users WHERE id IN (${managerA}, ${managerB}, ${managerC}, ${admin}, ${inspectorA}, ${inspectorC})`;
     await sql`DELETE FROM responsible_persons WHERE id IN (${molA}, ${molB}, ${molArchived})`;
     await sql`DELETE FROM sites WHERE id IN (${siteA}, ${siteB}, ${office}, ${siteC})`;
     await sql.end();
@@ -251,7 +253,14 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
     expect(eventsOf(again.json() as Card)).toEqual(['created', 'approved']);
     expect(events.published).toHaveLength(0);
 
+    // Автор нажал «Согласовать» уже после чужого согласования — тихий повтор, а не отказ.
+    currentUser = asA();
+    const late = await req('POST', `/api/v1/transfers/${id}/approve`, {});
+    expect(late.statusCode).toBe(200);
+    expect(eventsOf(late.json() as Card)).toEqual(['created', 'approved']);
+
     // Правит только автор.
+    currentUser = asB();
     const foreign = await req('PATCH', `/api/v1/transfers/${id}`, {
       ...body(id),
       id: undefined,
@@ -288,6 +297,59 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
     const stale = await req('PATCH', `/api/v1/transfers/${id}`, { ...edit, comment: 'иначе' });
     expect(stale.statusCode).toBe(409);
     expect(stale.json().error).toBe('version_conflict');
+  });
+
+  it('администратор согласует и отклоняет свои заявки; менеджер — только чужие; счётчик — по роли', async () => {
+    const waiting = async () => {
+      const res = await req('GET', '/api/v1/transfers?bucket=all');
+      expect(res.statusCode).toBe(200);
+      return res.json().awaitingMyApproval as number;
+    };
+    const asAdmin = () => user(admin, 'admin');
+
+    currentUser = asAdmin();
+    const before = await waiting();
+    currentUser = asA();
+    const authorBefore = await waiting();
+    currentUser = asB();
+    const otherBefore = await waiting();
+
+    // Своя заявка администратора: кнопки есть, в счётчике, согласование — с одним событием.
+    currentUser = asAdmin();
+    const own = randomUUID();
+    expect(((await create(own)).json() as Card).allowedActions).toMatchObject({ approve: true, reject: true, edit: true });
+    expect(await waiting()).toBe(before + 1);
+    const ok = await req('POST', `/api/v1/transfers/${own}/approve`, {});
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect((ok.json() as Card).state).toBe('approved');
+    const again = await req('POST', `/api/v1/transfers/${own}/approve`, {});
+    expect(again.statusCode).toBe(200);
+    const c = again.json() as Card;
+    expect(c.events.map((e) => [e.event, e.actor?.id])).toEqual([
+      ['created', admin],
+      ['approved', admin],
+    ]);
+    expect(await waiting()).toBe(before);
+
+    const refused = randomUUID();
+    await create(refused);
+    const rej = await req('POST', `/api/v1/transfers/${refused}/reject`, { reason: 'проба' });
+    expect((rej.json() as Card).state).toBe('rejected');
+
+    // Менеджер: своя заявка — не согласовать и не отклонить, в его счётчике её нет.
+    currentUser = asA();
+    const mine = randomUUID();
+    expect(((await create(mine)).json() as Card).allowedActions).toMatchObject({ approve: false, reject: false });
+    expect(await waiting()).toBe(authorBefore);
+    for (const [action, payload] of [
+      ['approve', {}],
+      ['reject', { reason: 'x' }],
+    ] as const) {
+      const res = await req('POST', `/api/v1/transfers/${mine}/${action}`, payload);
+      expect([res.statusCode, res.json().error], action).toEqual([403, 'self_approval']);
+    }
+    currentUser = asB();
+    expect(await waiting()).toBe(otherBefore + 1);
   });
 
   it('отклонение и отмена окончательны; повторы — без событий', async () => {
@@ -372,8 +434,12 @@ suite('заявки на перемещение (реальный PostgreSQL)', 
 
     currentUser = user(inspectorA, 'inspector_kpp', siteA);
     expect((await req('GET', `/api/v1/transfers/${id}`)).statusCode).toBe(200);
-    const mine = await req('GET', `/api/v1/transfers?bucket=all&q=П-${c.displayId}`);
-    expect(mine.json().items.map((i: { id: string }) => i.id)).toEqual([id]);
+    const search = (q: string) => req('GET', `/api/v1/transfers?bucket=all&q=${encodeURIComponent(q)}`);
+    const mine = await search(String(c.displayId));
+    // Номер — как на экране, без знака и как раньше («П-6»).
+    for (const q of [`${c.displayId}`, `№ ${c.displayId}`, `№\u00a0${c.displayId}`, `№${c.displayId}`, `П-${c.displayId}`, `п ${c.displayId}`]) {
+      expect((await search(q)).json().items.map((i: { id: string }) => i.id), q).toEqual([id]);
+    }
     expect(mine.json().awaitingMyApproval).toBe(0);
     expect((await req('POST', '/api/v1/transfers', body(randomUUID()))).statusCode).toBe(403);
 

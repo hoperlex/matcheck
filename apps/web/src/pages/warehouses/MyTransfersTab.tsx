@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import type { TransferListItem } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { TransferRoute } from '../transfers/sides';
-import { stateLabel, transferNo } from '../transfers/transferLabels';
+import { stateLabel } from '../transfers/transferLabels';
 import { formatDateRu } from '../../shared/utils/formatRu';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import type { ToolColumn } from '../../shared/ui/columnTools';
@@ -44,8 +44,8 @@ export function MyTransfersTab({ bucket, onOpen }: { bucket: TransfersBucket; on
       title: '№',
       key: 'no',
       width: 110,
-      tools: { text: (r) => transferNo(r.displayId), sortValue: (r) => r.displayId, filter: false },
-      render: (_: unknown, r) => <a onClick={() => onOpen(r.id)}>{transferNo(r.displayId)}</a>,
+      tools: { text: (r) => String(r.displayId), sortValue: (r) => r.displayId, filter: false },
+      render: (_: unknown, r) => <a onClick={() => onOpen(r.id)}>{r.displayId}</a>,
     },
     {
       title: 'Состояние',

@@ -246,7 +246,7 @@ describe('«Склады»', () => {
     // Кнопки объектов и строки объектов в таблице.
     expect(screen.getAllByText(/Д56 · ЖК ДОМ 56/).length).toBeGreaterThan(1);
     expect(await screen.findByText('Профиль Т-образный')).toBeTruthy();
-    expect(screen.getByText('П-15')).toBeTruthy();
+    expect(screen.getByText('№ 15')).toBeTruthy();
     expect(screen.getByText(/в пути 40/)).toBeTruthy();
     // У объекта — число позиций от сервера (по всему списку), а не строк на странице.
     expect(screen.getByText('2 позиции')).toBeTruthy();
@@ -517,7 +517,7 @@ describe('список ответственных', () => {
     expect(screen.getByText('16.12.2026')).toBeTruthy();
     expect(screen.getByText(/· передано/)).toBeTruthy();
     fireEvent.click(screen.getByText('1 перемещение'));
-    expect(await screen.findByText('П-15')).toBeTruthy();
+    expect(await screen.findByText('№ 15')).toBeTruthy();
     expect(screen.getByText(/получатель Студзинский Виктор Михайлович/)).toBeTruthy();
     expect(screen.getByText(/3 позиции/)).toBeTruthy();
     expect(screen.getByText('в пути')).toBeTruthy();

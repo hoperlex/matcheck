@@ -171,6 +171,14 @@ async function accessTo(db: DbOrTx, actor: TransferActor, t: TransferRow): Promi
 
 export const DECIDERS: ReadonlySet<AuthUser['role']> = new Set(['admin', 'manager']);
 
+/**
+ * Согласует и отклоняет не автор; администратор — и свои заявки (решение владельца 25.12.2026).
+ * Одно правило для кнопок карточки и для самих действий, чтобы они не разошлись.
+ */
+export function mayDecide(actor: TransferActor, t: Pick<TransferRow, 'createdByUserId'>): boolean {
+  return DECIDERS.has(actor.role) && (actor.role === 'admin' || t.createdByUserId !== actor.id);
+}
+
 // ─── Нормализация и проверка тела ───────────────────────────────────────────
 
 type NormalizedItem = {
@@ -980,7 +988,7 @@ export async function approveTransfer(
       throw new TransferError(409, 'transfer_closed', 'Заявка отклонена или отменена');
     }
     if (t.approvedAt) return { id, changed: false };
-    if (t.createdByUserId === actor.id) {
+    if (!mayDecide(actor, t)) {
       throw new TransferError(403, 'self_approval', 'Свою заявку согласует другой сотрудник');
     }
     const facts = await loadFacts(tx, id);
@@ -1089,7 +1097,7 @@ export async function rejectTransfer(
         'Отклонить можно только заявку, которая ждёт согласования',
       );
     }
-    if (t.createdByUserId === actor.id) {
+    if (!mayDecide(actor, t)) {
       throw new TransferError(403, 'self_approval', 'Свою заявку согласует другой сотрудник');
     }
     const now = new Date();
@@ -1264,12 +1272,13 @@ function allowedActionsFor(
   const present = factsPresent(facts);
   const author = t.createdByUserId === actor.id;
   const decider = DECIDERS.has(actor.role);
+  const decides = mayDecide(actor, t);
   // Пользователь — только своя заявка и только до согласования (assertMemberMayChange).
   const memberOk = actor.role !== 'member' || t.approvedAt === null;
   return {
     edit: !closed && !present && (author || actor.role === 'admin') && memberOk,
-    approve: !closed && t.approvedAt === null && state !== 'received' && decider && !author,
-    reject: state === 'requested' && decider && !author,
+    approve: !closed && t.approvedAt === null && state !== 'received' && decides,
+    reject: state === 'requested' && decides,
     cancel: !closed && !present && (author || decider) && memberOk,
     correct: !closed && decider && isSameSite(t) && state === 'received',
     revoke: !closed && decider && isSameSite(t) && state === 'received',
@@ -1684,7 +1693,7 @@ function listWhere(q: TransferListQuery, actor: TransferActor): SQL {
   if (q.bucket === 'closed') conds.push(sql`t.state NOT IN (${active})`);
   if (q.state) conds.push(sql`t.state = ${q.state}`);
   if (q.q) {
-    const num = /^(?:п-?\s*)?(\d{1,12})$/i.exec(q.q.trim());
+    const num = /^(?:п-?|№)?\s*(\d{1,12})$/i.exec(q.q.trim());
     const like = `%${escapeLike(q.q)}%`;
     conds.push(sql`(
       ${num ? sql`t.display_id = ${Number(num[1])} OR` : sql``}
@@ -1789,7 +1798,7 @@ export async function listTransfers(
     const r = await db.execute<{ n: string }>(sql`
       SELECT count(*)::text AS n FROM transfers t
       WHERE ${scopeWhere} AND t.state = 'requested'
-        AND t.created_by_user_id IS DISTINCT FROM ${actor.id}`);
+        ${actor.role === 'admin' ? sql`` : sql`AND t.created_by_user_id IS DISTINCT FROM ${actor.id}`}`);
     awaitingMyApproval = Number([...r][0]?.n ?? 0);
   }
 

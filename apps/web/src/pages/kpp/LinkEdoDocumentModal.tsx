@@ -18,6 +18,8 @@ import type { TableProps } from 'antd';
 import type { Delivery } from '@matcheck/contracts';
 import { api } from '../../services/api';
 import { formatDateRu, formatDateTimeRu, formatMoneyRu } from '../../shared/utils/formatRu';
+import { WORK_MODAL, footerWithError } from '../../shared/ui/workModal';
+import { keepWhileSearching } from '../../shared/utils/keepWhileSearching';
 import { edoOperatorGenitive, edoOperatorLabel } from '../shared/edoOperator';
 import { EdoCompareDrawer, type ComparePhoto } from './EdoCompareDrawer';
 import { candidateKey, possibleTwins } from './edoPossibleTwins';
@@ -365,8 +367,9 @@ export function LinkEdoDocumentModal({
     setCompareOpen(true);
   };
   const sectionId = section?.id ?? null;
+  const candidatesKey = ['delivery-edo-candidates', deliveryId, sectionId, query] as const;
   const candidates = useQuery({
-    queryKey: ['delivery-edo-candidates', deliveryId, query, sectionId],
+    queryKey: candidatesKey,
     queryFn: () => {
       const params = new URLSearchParams();
       if (query) params.set('q', query);
@@ -375,7 +378,10 @@ export function LinkEdoDocumentModal({
       return api.get<Response>(`/deliveries/${deliveryId}/edo-candidates${qs ? `?${qs}` : ''}`);
     },
     enabled: open && !!deliveryId,
+    placeholderData: keepWhileSearching(candidatesKey, 3),
   });
+  /** На экране ещё прежний список — привязывать из него нельзя. */
+  const searching = candidates.isPlaceholderData;
   const data = candidates.data;
   const diagnostics = data?.diagnostics;
 
@@ -484,6 +490,7 @@ export function LinkEdoDocumentModal({
   const tableProps: TableProps<Candidate> = {
     rowKey: (row) => `${row.source}:${row.id}`,
     size: 'small',
+    loading: candidates.isLoading || searching || busy,
     expandable: {
       expandedRowRender: (row) =>
         deliveryId ? (
@@ -603,7 +610,7 @@ export function LinkEdoDocumentModal({
             <Button size="small" type="link" onClick={() => openFile(row)}>
               Открыть файл
             </Button>
-            <Button size="small" disabled={busy} onClick={() => choose(row)}>
+            <Button size="small" disabled={busy || searching} onClick={() => choose(row)}>
               Привязать
             </Button>
           </Space>
@@ -617,30 +624,23 @@ export function LinkEdoDocumentModal({
       open={open}
       onCancel={onCancel}
       title={section ? `Подобрать УПД из ЭДО к блоку «${section.label}»` : 'Подобрать УПД из ЭДО'}
-      width="min(1200px, 96vw)"
-      footer={null}
+      {...WORK_MODAL}
+      footer={error ? footerWithError(error)(null) : null}
       destroyOnClose
     >
       <Space ref={rootRef} direction="vertical" size="middle" style={{ width: '100%' }}>
         {headerExtra}
-        <div
-          style={{
-            display: 'flex',
-            gap: 12,
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-          }}
-        >
-          <Typography.Text type="secondary">
-            Сверху — УПД с тем же номером и поставщиком. «Сильное совпадение» — только когда совпали
-            полный номер, ИНН поставщика и дата. Раскройте строку, чтобы сверить позиции; «Открыть
-            файл» покажет УПД рядом с фото приёмки.
-            {diagnostics?.registryAsOf?.basis === 'checked'
-              ? ` Реестр ЭДО проверен ${formatDateTimeRu(diagnostics.registryAsOf.at)}.`
-              : diagnostics?.registryReceivedUntil
-                ? ` Самая поздняя полученная УПД в реестре — ${formatDateTimeRu(diagnostics.registryReceivedUntil)}; полнота загрузки не подтверждена.`
-                : ''}
-          </Typography.Text>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+          {/* Поиск — над подсказками: их число зависит от ответа, и строка уезжала бы из-под курсора. */}
+          <Input.Search
+            placeholder="Номер УПД, поставщик, ИНН или имя файла"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            onSearch={(value) => setQuery(value.trim())}
+            allowClear
+            enterButton="Найти"
+            style={{ flex: '1 1 320px' }}
+          />
           <Space size={8} wrap={false}>
             {deliveryId && onLegalUpdUploaded && (
               <UploadLegalUpdButton
@@ -654,7 +654,16 @@ export function LinkEdoDocumentModal({
             </Button>
           </Space>
         </div>
-        {error && <Alert type="error" message={error} showIcon />}
+        <Typography.Text type="secondary">
+          Сверху — УПД с тем же номером и поставщиком. «Сильное совпадение» — только когда совпали
+          полный номер, ИНН поставщика и дата. Раскройте строку, чтобы сверить позиции; «Открыть
+          файл» покажет УПД рядом с фото приёмки.
+          {diagnostics?.registryAsOf?.basis === 'checked'
+            ? ` Реестр ЭДО проверен ${formatDateTimeRu(diagnostics.registryAsOf.at)}.`
+            : diagnostics?.registryReceivedUntil
+              ? ` Самая поздняя полученная УПД в реестре — ${formatDateTimeRu(diagnostics.registryReceivedUntil)}; полнота загрузки не подтверждена.`
+              : ''}
+        </Typography.Text>
         {candidates.isError && (
           <Alert type="error" message="Не удалось загрузить УПД из ЭДО" showIcon />
         )}
@@ -770,14 +779,6 @@ export function LinkEdoDocumentModal({
         {!!data?.truncated.length && (
           <Alert type="info" showIcon message="Показаны не все найденные УПД — уточните поиском." />
         )}
-        <Input.Search
-          placeholder="Номер УПД, поставщик, ИНН или имя файла"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          onSearch={(value) => setQuery(value.trim())}
-          allowClear
-          enterButton="Найти"
-        />
         {/* Группа «только услуги» — над списком УПД на материалы: внизу, под длинным списком и
             переключателем страниц, её не находили (владелец 22.12: «не вижу, где привязать УПД с доставкой»). */}
         {servicesOnly.length > 0 && (
@@ -807,7 +808,6 @@ export function LinkEdoDocumentModal({
         <Table<Candidate>
           {...tableProps}
           dataSource={mainItems}
-          loading={candidates.isLoading || busy}
           // Без своего вертикального скролла: прокручивается тело окна
           // (ModalLookStyle), иначе под подсказками выходил скролл в скролле.
           scroll={{ x: 950 }}

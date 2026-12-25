@@ -157,6 +157,8 @@ export function WaybillUploadModal({
         </Space>
       }
       width={720}
+      // Высота постоянная: новый файл и показ итога окно не двигают, прокручивается тело.
+      styles={{ body: { height: '72vh', overflowY: 'auto', scrollbarGutter: 'stable' } }}
     >
       <Alert
         type="info"

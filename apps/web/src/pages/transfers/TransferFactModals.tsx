@@ -1,7 +1,8 @@
 // Окна действий по заявке на перемещение: «Согласовать», «Отметить отгрузку», «Отметить
 // прибытие», «Подтвердить приёмку» (на одном объекте — «Подтвердить передачу»),
-// «Привязать существующую», «Исправить количество», причина отклонения или отмены. id операции создаётся при открытии окна: повтор того же запроса
-// (двойное нажатие, обрыв связи) не заводит вторую отгрузку или приёмку.
+// «Привязать существующую», «Исправить количество», причина отклонения или отмены. id операции
+// создаётся при открытии окна: повтор того же запроса (двойное нажатие, обрыв связи) не заводит
+// вторую отгрузку или приёмку.
 
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Input, InputNumber, Modal, Space, Table, Tag, Typography, message } from 'antd';
@@ -9,11 +10,12 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import type { Transfer, TransferCardPreview, TransferItem, TransferLinkCandidate } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
+import { CellText, WORK_MODAL, footerWithError, topCell } from '../../shared/ui/workModal';
 import { qtyRu } from '../../services/warehouses';
 import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
 import { TransferRoute, holderTitle } from './sides';
-import { likelyTripShipments, qtyDiff } from './transferLabels';
+import { likelyTripShipments, qtyDiff, transferNoDate } from './transferLabels';
 import { molGroups, useSideOptions } from './useSideOptions';
 
 export type FactKind = 'ship' | 'arrive' | 'receive' | 'link-shipment' | 'link-delivery';
@@ -127,8 +129,9 @@ export function ApproveModal({
   return (
     <Modal
       open
-      width={900}
-      title={`Согласовать П-${t.displayId}`}
+      {...WORK_MODAL}
+      title={`Согласовать перемещение ${transferNoDate(t)}`}
+      footer={footerWithError(error)}
       okText="Согласовать"
       okButtonProps={{ disabled: needMol && !molId }}
       cancelText="Отмена"
@@ -138,7 +141,6 @@ export function ApproveModal({
       maskClosable={false}
       destroyOnClose
     >
-      {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
       <Typography.Paragraph style={{ marginBottom: 8 }}>
         <TransferRoute t={t} />
       </Typography.Paragraph>
@@ -220,8 +222,9 @@ export function CorrectModal({
   return (
     <Modal
       open
-      width={900}
-      title={`Исправить количество П-${t.displayId}`}
+      {...WORK_MODAL}
+      title={`Исправить количество · перемещение ${transferNoDate(t)}`}
+      footer={footerWithError(error)}
       okText="Исправить"
       okButtonProps={{ disabled: !changed || missing || allZero || !reason.trim() }}
       cancelText="Отмена"
@@ -231,7 +234,6 @@ export function CorrectModal({
       maskClosable={false}
       destroyOnClose
     >
-      {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
       <Typography.Paragraph type="secondary">
         Остатки обеих сторон пересчитаются. Больше заявленного передать нельзя.
         {allZero ? ' Чтобы ничего не передавать, нажмите «Отменить передачу».' : ''}
@@ -271,15 +273,19 @@ function QtyTable({
     <Table<TransferItem>
       rowKey="id"
       size="small"
+      tableLayout="fixed"
+      // На телефоне таблица прокручивается вбок: наименование не сжимается в столбик.
+      scroll={{ x: 640 }}
       pagination={false}
       dataSource={items}
       columns={[
-        { title: '#', dataIndex: 'lineNo', width: 40 },
+        { title: '#', key: 'no', width: 44, onCell: topCell, render: (_, i) => <CellText>{i.lineNo}</CellText> },
         {
           title: 'Позиция',
           key: 'name',
+          onCell: topCell,
           render: (_, i) => (
-            <span>
+            <CellText>
               {i.nameRaw}
               {i.itemKind === 'asset' ? (
                 <Tag style={{ marginLeft: 6 }}>ОС{i.inventoryNumber ? ` ${i.inventoryNumber}` : ''}</Tag>
@@ -292,18 +298,30 @@ function QtyTable({
                   </Typography.Text>
                 </div>
               ) : null}
-            </span>
+            </CellText>
           ),
         },
-        { title: 'Ед.', dataIndex: 'unit', width: 60 },
-        { title: 'Заявлено', dataIndex: 'qty', width: 90 },
+        { title: 'Ед.', key: 'unit', width: 80, onCell: topCell, render: (_, i) => <CellText>{i.unit}</CellText> },
+        { title: 'Заявлено', key: 'qty', width: 120, onCell: topCell, render: (_, i) => <CellText>{qtyRu(i.qty)}</CellText> },
         ...(reference
-          ? [{ title: 'Отгружено', key: 'ref', width: 100, render: (_: unknown, i: TransferItem) => reference(i) ?? '—' }]
+          ? [
+              {
+                title: 'Отгружено',
+                key: 'ref',
+                width: 120,
+                onCell: topCell,
+                render: (_: unknown, i: TransferItem) => {
+                  const v = reference(i);
+                  return <CellText>{v === null ? '—' : qtyRu(v)}</CellText>;
+                },
+              },
+            ]
           : []),
         {
           title: factTitle,
           key: 'fact',
-          width: 130,
+          width: 160,
+          onCell: topCell,
           render: (_, i) =>
             i.itemKind === 'asset' ? (
               <Space size={4}>
@@ -452,8 +470,19 @@ export function TransferFactModal({
   return (
     <Modal
       open
-      title={title}
-      width={kind === 'arrive' ? 560 : 900}
+      {...(kind === 'arrive' ? { width: 560 } : WORK_MODAL)}
+      title={`${title} · перемещение ${transferNoDate(transfer)}`}
+      footer={footerWithError(
+        error,
+        // Подсказка приходит с задержкой — у кнопок она не сдвигает поля и видна перед подтверждением.
+        tripShipments.length ? (
+          <TripShipmentHint
+            fromCode={transfer.fromSite.code}
+            shipments={tripShipments}
+            onLinkShipment={onLinkShipment}
+          />
+        ) : null,
+      )}
       onCancel={onClose}
       okText={kind === 'receive' ? 'Подтвердить' : kind.startsWith('link') ? 'Привязать' : 'Сохранить'}
       cancelText="Отмена"
@@ -462,14 +491,6 @@ export function TransferFactModal({
       maskClosable={false}
       destroyOnClose
     >
-      {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
-      {tripShipments.length ? (
-        <TripShipmentHint
-          fromCode={transfer.fromSite.code}
-          shipments={tripShipments}
-          onLinkShipment={onLinkShipment}
-        />
-      ) : null}
       {linkSide ? (
         <>
           <Typography.Paragraph type="secondary">
@@ -508,23 +529,27 @@ export function TransferFactModal({
             <Typography.Paragraph>
               <TransferRoute t={transfer} />
             </Typography.Paragraph>
-          ) : (
-          <Space wrap style={{ marginBottom: 12 }}>
-            <Input placeholder="Госномер" value={plate} onChange={(e) => setPlate(e.target.value)} style={{ width: 160 }} maxLength={16} />
-            <Input placeholder="Водитель" value={driver} onChange={(e) => setDriver(e.target.value)} style={{ width: 220 }} maxLength={200} />
-          </Space>
-          )}
-          <Input.TextArea
-            placeholder="Комментарий"
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            autoSize={{ minRows: 1, maxRows: 3 }}
-            maxLength={1000}
-            style={{ marginBottom: 12 }}
-          />
+          ) : null}
+          {/* Одной строкой; на узком экране поля переносятся. */}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+            {handover ? null : (
+              <>
+                <Input placeholder="Госномер" value={plate} onChange={(e) => setPlate(e.target.value)} style={{ flex: '0 1 160px' }} maxLength={16} />
+                <Input placeholder="Водитель" value={driver} onChange={(e) => setDriver(e.target.value)} style={{ flex: '0 1 260px' }} maxLength={200} />
+              </>
+            )}
+            <Input.TextArea
+              placeholder="Комментарий"
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              autoSize={{ minRows: 1, maxRows: 3 }}
+              maxLength={1000}
+              style={{ flex: '1 1 240px' }}
+            />
+          </div>
           {kind !== 'arrive' ? (
             <>
-              <Space style={{ marginBottom: 8 }}>
+              <Space wrap style={{ marginBottom: 8 }}>
                 <Button size="small" onClick={allByRequest}>
                   Всё по заявке
                 </Button>
@@ -573,7 +598,7 @@ export function TransferFactModal({
 
 const HINT_LIST_LIMIT = 3;
 
-/** «Сначала привяжите отгрузку с планшета» — над формой приёмки заявки без отгрузки. */
+/** «Сначала привяжите отгрузку с планшета» — у кнопок окна приёмки заявки без отгрузки. */
 function TripShipmentHint({
   fromCode,
   shipments,
@@ -596,7 +621,7 @@ function TripShipmentHint({
     <Alert
       type="warning"
       showIcon
-      style={{ marginBottom: 12 }}
+      style={{ marginBottom: 12, textAlign: 'left' }}
       message={
         one
           ? `У ${fromCode} есть отгрузка с планшета, не привязанная к заявке`

@@ -35,6 +35,7 @@ import { operationCardUrl } from '../../shared/listMemory';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
 import { openTransferAttachment, openTransferWaybill, transfersApi, transfersKeys } from '../../services/transfers';
 import { warehousesKeys } from '../../services/warehouses';
+import { WORK_MODAL } from '../../shared/ui/workModal';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
 import {
@@ -57,7 +58,7 @@ import {
   opStatusLabel,
   qtyDiff,
   stateLabel,
-  transferNo,
+  transferNoDate,
 } from './transferLabels';
 
 const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
@@ -147,7 +148,8 @@ export function TransferCardModal({
 
   if (!t) {
     return (
-      <Modal open onCancel={onClose} footer={null} width={1100} title="Перемещение">
+      // Та же рамка, что у готовой карточки: после загрузки окно не вырастает.
+      <Modal open {...WORK_MODAL} onCancel={onClose} footer={null} destroyOnClose title="Перемещение">
         {card.isError ? (
           <Alert type="error" showIcon message={transferErrorText(card.error)} />
         ) : (
@@ -233,8 +235,14 @@ export function TransferCardModal({
   }
   // Подтверждённую передачу правят редко: оба действия — в меню, крупной кнопки нет.
   const menuOnly = t.sameSite && t.state === 'received';
-  const main = menuOnly ? undefined : actions[0];
-  const rest = menuOnly ? actions : actions.slice(1);
+  // Пока заявка ждёт согласования, рейс ещё не начинают: крупная кнопка — «Согласовать», автору —
+  // «Править». Отгрузка, прибытие и приёмка остаются в «Ещё»: машина могла уехать раньше решения.
+  const next =
+    t.state === 'requested'
+      ? (actions.find((a) => a.key === 'approve') ?? actions.find((a) => a.key === 'edit'))
+      : actions[0];
+  const main = menuOnly ? undefined : next;
+  const rest = actions.filter((a) => a !== main);
 
   const print = () => {
     setPrinting(true);
@@ -328,14 +336,14 @@ export function TransferCardModal({
   return (
     <Modal
       open
+      {...WORK_MODAL}
       onCancel={onClose}
-      width={1150}
       footer={null}
       destroyOnClose
       title={
-        <Space wrap>
+        <Space wrap style={{ paddingInlineEnd: 24 }}>
           <span>
-            {transferNo(t.displayId)} · <TransferRoute t={t} tags={false} />
+            Перемещение {transferNoDate(t)} · <TransferRoute t={t} tags={false} />
           </span>
           <Tag color={s.color}>{s.label}</Tag>
           {flagLabels(t.flags, t.sameSite).map((f) => (
@@ -409,7 +417,7 @@ export function TransferCardModal({
               ? `Отклонил ${t.rejectedBy?.name ?? '—'}: ${t.rejectedReason ?? ''}`
               : t.cancelledAt
                 ? `Отменил ${t.cancelledBy?.name ?? '—'}${t.cancelledReason ? `: ${t.cancelledReason}` : ''}`
-                : 'ждёт согласования (согласует не автор)'}
+                : `ждёт согласования${t.allowedActions.approve ? '' : ' (согласует не автор)'}`}
         </Descriptions.Item>
         {t.sameSite ? null : (
           <Descriptions.Item label="Операции" span="filled">

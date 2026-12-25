@@ -19,6 +19,7 @@ import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { parseDateRangeKey, serverDateRangeColumnFilter } from '../../shared/ui/DateRangeFilter';
 import { antdColumnFilter, externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
 import { formatMoneyRu } from '../../shared/utils/formatRu';
+import { transferNo } from '../transfers/transferLabels';
 import { useSyncGlobalFiltersSiteContractor } from '../../shared/hooks/useSyncGlobalFilters';
 import { patchSearchParams, type SearchParamsPatch } from '../../shared/utils/searchParams';
 import { operationCardUrl } from '../../shared/listMemory';
@@ -352,7 +353,7 @@ export default function MaterialsPage() {
             {
               title: 'Тип',
               key: 'type',
-              // Шире прежних 130: «Перемещение · поступление» и строка П-N под ним.
+              // Шире прежних 130: «Перемещение · поступление» и строка с номером под ним.
               width: 215,
               // По умолчанию открыт только «Поступление» — раздел исторически
               // называется «История поступлений». Пользователь снимает галочку
@@ -404,7 +405,7 @@ export default function MaterialsPage() {
                             navigate(`/operations?type=transfer&transfer=${r.transferId}`);
                           }}
                         >
-                          П-{r.transferDisplayId}
+                          {transferNo(r.transferDisplayId)}
                         </a>
                       </div>
                     ) : r.legacyTransfer ? (

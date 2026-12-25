@@ -211,7 +211,8 @@ export function UploadDocumentsModal({
       // скроллится ВНУТРИ, а footer с кнопкой «Загрузить N файлов» вынесен из
       // тела и остаётся виден всегда — не нужно скроллить страницу к кнопке,
       // даже когда добавлено много файлов.
-      styles={{ body: { maxHeight: '72vh', overflowY: 'auto' } }}
+      // Высота постоянная: новый файл и показ итога окно не двигают, прокручивается тело.
+      styles={{ body: { height: '72vh', overflowY: 'auto', scrollbarGutter: 'stable' } }}
     >
       {inResult ? (
         <ImportResultPanel inProgress={inProgress} result={result} />
