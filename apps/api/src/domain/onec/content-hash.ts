@@ -194,21 +194,6 @@ export const EXCLUDED_PATHS: Readonly<Record<string, string>> = {
   'export.lastErrorAt': NOT_CONTENT,
 };
 
-const CORE = new Set(CORE_PATHS);
-/** Префиксы, у которых есть потомки в ядре — их объекты проецируются. */
-const CORE_PREFIXES = new Set(
-  CORE_PATHS.flatMap((p) => {
-    const parts: string[] = [];
-    let acc = '';
-    for (const seg of p.split('.')) {
-      acc = acc ? `${acc}.${seg}` : seg;
-      parts.push(acc);
-      if (acc.endsWith('[]')) parts.push(acc.slice(0, -2));
-    }
-    return parts;
-  }),
-);
-
 /** JSON с отсортированными ключами — одна строка на одно значение. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null);
@@ -219,28 +204,51 @@ export function canonicalJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 
-function project(value: unknown, prefix: string): unknown {
-  if (value === null || typeof value !== 'object') return value ?? null;
-  if (Array.isArray(value)) {
-    const itemPrefix = `${prefix}[]`;
-    return value
-      .map((v) => project(v, itemPrefix))
-      .map((v) => [canonicalJson(v), v] as const)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([, v]) => v);
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    const path = prefix ? `${prefix}.${k}` : k;
-    if (CORE.has(path)) out[k] = v ?? null;
-    else if (CORE_PREFIXES.has(path)) out[k] = project(v, path);
-  }
-  return out;
+/**
+ * Проекция тела на список полей ядра: остальное отбрасывается, массивы сортируются.
+ * Общая для приёмок и перемещений (transfers/hash.ts) — список у каждого свой.
+ */
+export function coreProjector(corePaths: readonly string[]): (body: unknown) => unknown {
+  const core = new Set(corePaths);
+  /** Префиксы, у которых есть потомки в ядре — их объекты проецируются. */
+  const prefixes = new Set(
+    corePaths.flatMap((p) => {
+      const parts: string[] = [];
+      let acc = '';
+      for (const seg of p.split('.')) {
+        acc = acc ? `${acc}.${seg}` : seg;
+        parts.push(acc);
+        if (acc.endsWith('[]')) parts.push(acc.slice(0, -2));
+      }
+      return parts;
+    }),
+  );
+  const project = (value: unknown, prefix: string): unknown => {
+    if (value === null || typeof value !== 'object') return value ?? null;
+    if (Array.isArray(value)) {
+      const itemPrefix = `${prefix}[]`;
+      return value
+        .map((v) => project(v, itemPrefix))
+        .map((v) => [canonicalJson(v), v] as const)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, v]) => v);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const path = prefix ? `${prefix}.${k}` : k;
+      if (core.has(path)) out[k] = v ?? null;
+      else if (prefixes.has(path)) out[k] = project(v, path);
+    }
+    return out;
+  };
+  return (body) => project(body, '');
 }
+
+const projectDelivery = coreProjector(CORE_PATHS);
 
 /** Ядро ответа — то, что хешируется. Экспортировано для тестов. */
 export function hashCore(body: OnecDeliveryBody): unknown {
-  return project(body, '');
+  return projectDelivery(body);
 }
 
 export function computeContentHash(body: OnecDeliveryBody): string {

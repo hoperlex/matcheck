@@ -221,6 +221,7 @@ export async function sidesBench(url: string) {
       kind?: 'material' | 'asset';
       inv?: string;
       account?: string;
+      onecName?: string;
     }[],
     o: { at?: Date } = {},
   ) => {
@@ -232,9 +233,9 @@ export async function sidesBench(url: string) {
     let n = 0;
     for (const r of rows) {
       n += 1;
-      await sql`INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, name_raw, unit, qty, purpose, item_kind, inventory_number, account_code)
+      await sql`INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, name_raw, unit, qty, purpose, item_kind, inventory_number, account_code, onec_name)
         VALUES (${id}, ${n}, ${r.site ?? ids.siteA}, ${r.name}, ${r.unit ?? 'шт'}, ${r.qty}, ${r.purpose ?? null},
-                ${r.kind ?? 'material'}, ${r.inv ?? null}, ${r.account ?? null})`;
+                ${r.kind ?? 'material'}, ${r.inv ?? null}, ${r.account ?? null}, ${r.onecName ?? null})`;
     }
     return id;
   };

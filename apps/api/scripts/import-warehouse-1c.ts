@@ -26,7 +26,13 @@
  *   pnpm --filter @matcheck/api exec tsx scripts/import-warehouse-1c.ts --file … --as-of … --out-dir …
  *
  * Флаги: --actor-email <email админа> — автор загрузок в «Истории загрузок» (иначе пусто);
- * --lock-timeout-ms <мс> — сколько ждать блокировок при записи (по умолчанию 10000).
+ * --lock-timeout-ms <мс> — сколько ждать блокировок при записи (по умолчанию 10000);
+ * --ignore-unsettled-transfers — загрузить, хотя 1С провела не все перемещения (см. ниже).
+ *
+ * Перемещения: загрузка заменяет остатки МОЛ целиком на начало дня --as-of. Если перемещение
+ * приняли раньше, а 1С его ещё не загрузила, в файле его нет — и из «Складов» оно пропало бы.
+ * Поэтому такая загрузка отклоняется (код 1) и показывает номера. Порядок: 1С загрузила и
+ * подтвердила перемещения → выгрузка остатков из 1С → этот скрипт.
  *
  * Коды выхода: 0 — успех; 1 — ошибка, ошибки плана (и в dry-run) или откат транзакции; 2 — занято другим
  * импортом, не дождались блокировки или план изменился после dry-run; 3 — файл или аргументы
@@ -39,8 +45,11 @@ import { db, sql } from '../src/db/client.js';
 import {
   OnecImportError,
   runOnecImport,
+  unsettledMessage,
   type OnecImportResult,
 } from '../src/domain/warehouse/onec-import/apply.js';
+import { parseFromNumber, parseSkipSites } from '../src/domain/onec/transfers/eligible.js';
+import { loadEnv } from '../src/lib/env.js';
 import {
   OnecFileError,
   readOnecSheet,
@@ -62,6 +71,7 @@ const actorEmail = argValue('--actor-email');
 const lockTimeoutArg = argValue('--lock-timeout-ms');
 const apply = process.argv.includes('--apply');
 const cancel = process.argv.includes('--cancel');
+const ignoreUnsettled = process.argv.includes('--ignore-unsettled-transfers');
 
 class ExitError extends Error {
   constructor(
@@ -137,7 +147,14 @@ async function run(): Promise<void> {
   console.info(`Файл ${file.name}, sha256 ${file.sha256.slice(0, 16)}…`);
 
   await mkdir(outDir, { recursive: true });
+  const env = loadEnv();
   const result = await runOnecImport(db, file, {
+    // Очередь ещё не включена — 1С не знает ни об одном перемещении, проверяются все.
+    transfers: {
+      fromNumber: parseFromNumber(env.ONEC_TRANSFERS_FROM_NUMBER) ?? 1,
+      skipSites: parseSkipSites(env.ONEC_TRANSFERS_SKIP_SITES),
+    },
+    ignoreUnsettled,
     mode: cancel ? 'cancel' : 'load',
     asOfDate: asOf,
     apply,
@@ -159,9 +176,13 @@ async function run(): Promise<void> {
     }),
   );
   console.info(`Отчёт: ${reportPath}`);
+  if (result.unsettled.length) console.info(`ВНИМАНИЕ: ${unsettledMessage(result.unsettled)}`);
   if (!apply) {
     if (result.plan.fatal.length) {
       throw new ExitError(1, 'Записать нельзя: в плане есть ошибки (см. выше и «Сводку» отчёта).');
+    }
+    if (result.unsettled.length && !ignoreUnsettled) {
+      throw new ExitError(1, 'Записать нельзя: сначала 1С должна загрузить перемещения (см. выше).');
     }
     console.info(
       result.plan.ops === 0

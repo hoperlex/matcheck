@@ -20,8 +20,6 @@ import {
   ApiKeyRotateSchema,
   ApiKeySecretResponseSchema,
   ErrorResponseSchema,
-  SCOPE_ONEC_ACK,
-  SCOPE_ONEC_READ,
   type ApiKeyDto,
 } from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
@@ -31,6 +29,7 @@ import {
   generateClientSecret,
   revokeServiceAccount,
   rotateServiceAccountSecret,
+  scopesFor,
   ServiceAccountError,
   toApiKeyDto,
   updateServiceAccount,
@@ -122,7 +121,7 @@ export async function apiKeyRoutes(rawApp: FastifyInstance): Promise<void> {
           const row = await createServiceAccount(tx, {
             name: req.body.name,
             description: req.body.description || null,
-            scopes: req.body.allowAck ? [SCOPE_ONEC_READ, SCOPE_ONEC_ACK] : [SCOPE_ONEC_READ],
+            scopes: scopesFor([], req.body),
             expiresAt: toDate(req.body.expiresAt) ?? null,
             createdByUserId: req.user!.id,
             secret,
@@ -160,6 +159,7 @@ export async function apiKeyRoutes(rawApp: FastifyInstance): Promise<void> {
             name: req.body.name,
             description: req.body.description,
             allowAck: req.body.allowAck,
+            allowTransfers: req.body.allowTransfers,
             expiresAt: toDate(req.body.expiresAt),
           });
           if (changed.length > 0) {

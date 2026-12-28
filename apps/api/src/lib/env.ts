@@ -860,6 +860,12 @@ const envSchema = z.object({
     .preprocess((v) => (v === '' ? undefined : v), z.enum(['0', '1']).default('0'))
     .transform((v) => v === '1'),
   ONEC_EXPORT_SINCE: z.string().optional(),
+  // Перемещения для 1С (docs/ONEC_API.md, раздел 13): с какого номера отдавать. Не
+  // разбираем здесь по той же причине, что и дату выше: пусто или не число — очередь
+  // перемещений отвечает 503 not_configured, приёмки работают.
+  ONEC_TRANSFERS_FROM_NUMBER: z.string().optional(),
+  // Коды пробных объектов через запятую: перемещения с ними в очередь не встают.
+  ONEC_TRANSFERS_SKIP_SITES: z.string().default('test,test2'),
   // Сколько дней после подтверждения 1С ищем изменения приёмки. Найденное
   // изменение держится в очереди до подтверждения независимо от окна.
   ONEC_CHANGE_WINDOW_DAYS: z.coerce.number().int().min(1).max(365).default(30),

@@ -320,9 +320,9 @@ export async function writeUploadTx(
   h: HolderRef,
   input: WarehouseUploadCreate,
   actorId: string | null,
-  // Счета 1С строк (по порядку input.rows) — только от импорта из 1С. Отдельно от тела:
-  // из запроса API они прийти не могут и в request_hash не входят.
-  accounts: readonly (string | null)[] = [],
+  // Счета и исходные названия 1С строк (по порядку input.rows) — только от импорта из 1С.
+  // Отдельно от тела: из запроса API они прийти не могут и в request_hash не входят.
+  onec: { accounts: readonly (string | null)[]; names: readonly string[] } = { accounts: [], names: [] },
 ): Promise<{ id: string; changed: boolean }> {
   const cols = holderColumns(h);
   const asOf = mskDayStart(input.asOfDate);
@@ -348,11 +348,11 @@ export async function writeUploadTx(
     const values = chunk.map(
       (r, j) => sql`(${input.id}, ${i + j + 1}, ${r.siteId}, ${r.itemKind}::item_kind, ${r.nameRaw}, ${r.unit},
                      ${canonQty(String(r.qty))}::numeric, ${r.inventoryNumber ?? null}, ${r.serialNumber ?? null},
-                     ${r.purpose ?? null}, ${accounts[i + j] ?? null})`,
+                     ${r.purpose ?? null}, ${onec.accounts[i + j] ?? null}, ${onec.names[i + j] ?? null})`,
     );
     await tx.execute(sql`
       INSERT INTO warehouse_upload_items (upload_id, row_no, site_id, item_kind, name_raw, unit, qty,
-                                          inventory_number, serial_number, purpose, account_code)
+                                          inventory_number, serial_number, purpose, account_code, onec_name)
       VALUES ${sql.join(values, sql`, `)}`);
   }
   return { id: input.id, changed: true };

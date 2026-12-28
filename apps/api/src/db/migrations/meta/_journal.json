@@ -1240,6 +1240,13 @@
       "when": 1800500000000,
       "tag": "0177_transfer_sides",
       "breakpoints": true
+    },
+    {
+      "idx": 178,
+      "version": "7",
+      "when": 1800600000000,
+      "tag": "0178_transfer_onec_exports",
+      "breakpoints": true
     }
   ]
 }

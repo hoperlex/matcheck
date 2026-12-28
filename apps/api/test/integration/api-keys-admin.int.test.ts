@@ -37,6 +37,7 @@ type KeyDto = {
   name: string;
   status: string;
   allowAck: boolean;
+  allowTransfers: boolean;
   allowedCidrs: string[] | null;
   expiresAt: string | null;
   revokedAt: string | null;
@@ -176,6 +177,36 @@ suite('API-доступ: ключи 1С (реальный PostgreSQL)', () => {
     const fresh = await tokenOk(key.clientId, clientSecret);
     expect((await principal(fresh))?.scopes).toEqual([SCOPE_ONEC_READ, SCOPE_ONEC_ACK]);
     expect(await events(key.clientId, 'service_account_updated')).toBe('1');
+  });
+
+  it('галочка «Перемещения»: чтение и вместе с подтверждением — ack; снятие действует сразу', async () => {
+    const { key, clientSecret } = await create('перемещения', { allowAck: true, allowTransfers: true });
+    expect(key).toMatchObject({ allowAck: true, allowTransfers: true });
+    const t = await tokenOk(key.clientId, clientSecret);
+    const all = ['onec.deliveries:ack', 'onec.deliveries:read', 'onec.transfers:ack', 'onec.transfers:read'];
+    expect([...((await principal(t))?.scopes ?? [])].sort()).toEqual(all);
+
+    // Без подтверждения перемещения только читаются.
+    expect((await patch(key.id, { allowAck: false })).json()).toMatchObject({ allowAck: false, allowTransfers: true });
+    expect([...((await principal(t))?.scopes ?? [])].sort()).toEqual(['onec.deliveries:read', 'onec.transfers:read']);
+    expect((await patch(key.id, { allowAck: true, allowTransfers: false })).statusCode).toBe(200);
+    expect([...((await principal(t))?.scopes ?? [])].sort()).toEqual(['onec.deliveries:ack', 'onec.deliveries:read']);
+  });
+
+  it('старая вкладка не знает про «Перемещения»: создаёт без них, правкой права не меняет', async () => {
+    expect((await create('старая-вкладка')).key.allowTransfers).toBe(false);
+    const { key } = await create('старая-правка', { allowAck: true, allowTransfers: true });
+    const scopes = async () => (await list()).find((k) => k.id === key.id)!.scopes;
+    const before = await scopes();
+    expect(before).toHaveLength(4);
+    // Прежнее тело правки: название, описание и подтверждение — без поля allowTransfers.
+    const res = await patch(key.id, { name: NAME('старая-правка-2'), description: '', allowAck: true });
+    expect(res.json()).toMatchObject({ allowAck: true, allowTransfers: true });
+    expect(await scopes()).toEqual(before);
+    // Повтор той же правки журнал не засоряет.
+    const events1 = await events(key.clientId, 'service_account_updated');
+    await patch(key.id, { name: NAME('старая-правка-2'), allowAck: true, allowTransfers: true });
+    expect(await events(key.clientId, 'service_account_updated')).toBe(events1);
   });
 
   it('новый секрет: старый секрет и старый токен перестают работать; устаревшее поколение — 409', async () => {

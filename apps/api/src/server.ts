@@ -16,6 +16,7 @@ import queuePlugin from './plugins/queue.js';
 import securityPlugin from './plugins/security.js';
 import { integrationTokenRoutes } from './routes/integration-token.js';
 import { integrationOnecRoutes } from './routes/integration-onec.js';
+import { integrationOnecTransferRoutes } from './routes/integration-onec-transfers.js';
 import authPlugin from './plugins/auth.js';
 import permissionsPlugin from './plugins/permissions.js';
 import ssoPlugin from './plugins/sso.js';
@@ -187,6 +188,7 @@ export async function buildServer() {
   // /api/v1/integration/1c/ (своя ветка авторизации в plugins/auth.ts).
   await app.register(integrationTokenRoutes);
   await app.register(integrationOnecRoutes);
+  await app.register(integrationOnecTransferRoutes);
 
   // Глобальный onSend hook: проставляем no-store / Vary: Authorization на
   // все API-ответы, чтобы PWA Service Worker / прокси / CDN не отдавали

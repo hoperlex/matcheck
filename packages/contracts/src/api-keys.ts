@@ -8,12 +8,22 @@ import { z } from 'zod';
 
 export const SCOPE_ONEC_READ = 'onec.deliveries:read';
 export const SCOPE_ONEC_ACK = 'onec.deliveries:ack';
-export const API_SCOPES = [SCOPE_ONEC_READ, SCOPE_ONEC_ACK] as const;
+/** Перемещения — отдельные права: ключ получает их галочкой «Перемещения». */
+export const SCOPE_ONEC_TRANSFERS_READ = 'onec.transfers:read';
+export const SCOPE_ONEC_TRANSFERS_ACK = 'onec.transfers:ack';
+export const API_SCOPES = [
+  SCOPE_ONEC_READ,
+  SCOPE_ONEC_ACK,
+  SCOPE_ONEC_TRANSFERS_READ,
+  SCOPE_ONEC_TRANSFERS_ACK,
+] as const;
 export type ApiScope = (typeof API_SCOPES)[number];
 
 export const API_SCOPE_LABELS: Record<ApiScope, string> = {
   [SCOPE_ONEC_READ]: 'Чтение очереди и приёмок',
   [SCOPE_ONEC_ACK]: 'Подтверждение загрузки',
+  [SCOPE_ONEC_TRANSFERS_READ]: 'Чтение очереди и перемещений',
+  [SCOPE_ONEC_TRANSFERS_ACK]: 'Подтверждение загрузки перемещений',
 };
 
 export const ApiKeyStatusSchema = z.enum(['active', 'expired', 'revoked']);
@@ -27,6 +37,8 @@ export const ApiKeyDtoSchema = z.object({
   scopes: z.array(z.string()),
   /** Есть ли право подтверждать загрузку (единственный пишущий метод API). */
   allowAck: z.boolean(),
+  /** Отдаёт ли ключ перемещения (кроме приёмок). */
+  allowTransfers: z.boolean(),
   /** Ограничение по сетям; задаётся командой на сервере, здесь только для чтения. */
   allowedCidrs: z.array(z.string()).nullable(),
   status: ApiKeyStatusSchema,
@@ -49,6 +61,8 @@ export const ApiKeyCreateSchema = z.object({
   name: NameSchema,
   description: DescriptionSchema.optional(),
   allowAck: z.boolean(),
+  /** Нет поля (старая вкладка) — без перемещений. */
+  allowTransfers: z.boolean().optional(),
   /** ISO-8601; отсутствует или null — бессрочно. */
   expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
@@ -59,6 +73,7 @@ export const ApiKeyPatchSchema = z.object({
   name: NameSchema.optional(),
   description: DescriptionSchema.nullable().optional(),
   allowAck: z.boolean().optional(),
+  allowTransfers: z.boolean().optional(),
   expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
 });
 export type ApiKeyPatch = z.infer<typeof ApiKeyPatchSchema>;

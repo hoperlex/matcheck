@@ -17,6 +17,8 @@ import {
   API_SCOPES,
   SCOPE_ONEC_ACK,
   SCOPE_ONEC_READ,
+  SCOPE_ONEC_TRANSFERS_ACK,
+  SCOPE_ONEC_TRANSFERS_READ,
   type ApiKeyDto,
   type ApiKeyStatus,
 } from '@matcheck/contracts';
@@ -309,11 +311,22 @@ export function validateCidrs(cidrs: readonly string[] | null | undefined): stri
   return list.length > 0 ? list : null;
 }
 
-/** Права по галочке «Разрешить подтверждение загрузки»; прочие права не трогаем. */
-export function scopesWithAck(current: readonly string[], allowAck: boolean): string[] {
-  const rest = current.filter((s) => s !== SCOPE_ONEC_ACK);
-  const base = rest.includes(SCOPE_ONEC_READ) ? rest : [SCOPE_ONEC_READ, ...rest];
-  return allowAck ? [...base, SCOPE_ONEC_ACK] : base;
+/**
+ * Права ключа по галочкам вкладки «API-доступ»: чтение приёмок есть всегда, подтверждение
+ * действует на всё, что ключ читает. Не переданная галочка — как сейчас у ключа.
+ */
+export function scopesFor(
+  current: readonly string[],
+  want: { allowAck?: boolean; allowTransfers?: boolean },
+): string[] {
+  const ack = want.allowAck ?? current.includes(SCOPE_ONEC_ACK);
+  const transfers = want.allowTransfers ?? current.includes(SCOPE_ONEC_TRANSFERS_READ);
+  return [
+    SCOPE_ONEC_READ,
+    ...(ack ? [SCOPE_ONEC_ACK] : []),
+    ...(transfers ? [SCOPE_ONEC_TRANSFERS_READ] : []),
+    ...(transfers && ack ? [SCOPE_ONEC_TRANSFERS_ACK] : []),
+  ];
 }
 
 function isUniqueViolation(err: unknown): boolean {
@@ -444,6 +457,7 @@ export type UpdateServiceAccountPatch = {
   name?: string;
   description?: string | null;
   allowAck?: boolean;
+  allowTransfers?: boolean;
   expiresAt?: Date | null;
   /** Только командная строка (set-cidr); страница сети не меняет. */
   allowedCidrs?: readonly string[] | null;
@@ -474,9 +488,9 @@ export async function updateServiceAccount(
     set.description = patch.description || null;
     changed.push('description');
   }
-  if (patch.allowAck !== undefined) {
-    const scopes = scopesWithAck(current.scopes, patch.allowAck);
-    if (scopes.join(',') !== current.scopes.join(',')) {
+  if (patch.allowAck !== undefined || patch.allowTransfers !== undefined) {
+    const scopes = scopesFor(current.scopes, patch);
+    if ([...scopes].sort().join(',') !== [...current.scopes].sort().join(',')) {
       set.scopes = validateScopes(scopes);
       changed.push('scopes');
     }
@@ -543,6 +557,7 @@ export function toApiKeyDto(row: ServiceAccountRow, createdByName: string | null
     description: row.description,
     scopes: row.scopes,
     allowAck: row.scopes.includes(SCOPE_ONEC_ACK),
+    allowTransfers: row.scopes.includes(SCOPE_ONEC_TRANSFERS_READ),
     allowedCidrs: row.allowedCidrs,
     status: serviceAccountStatus(row),
     createdAt: row.createdAt.toISOString(),

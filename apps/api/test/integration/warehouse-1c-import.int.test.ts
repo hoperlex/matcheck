@@ -7,7 +7,8 @@
  *   - база изменилась после dry-run — отказ «fingerprint», ничего не записано;
  *   - второй импорт в то же время — «busy»;
  *   - --cancel отменяет загрузки импорта (снова действует прежняя), повтор — 0 изменений;
- *   - ручная загрузка на архивный объект по-прежнему запрещена.
+ *   - ручная загрузка на архивный объект по-прежнему запрещена;
+ *   - есть принятое перемещение, которого 1С ещё не загрузила, — отказ с номером.
  *
  * Запуск: TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5444/<база>
  */
@@ -32,7 +33,7 @@ import {
   OnecImportError,
   runOnecImport,
 } from '../../src/domain/warehouse/onec-import/apply.js';
-import { runAccountBackfill } from '../../src/domain/warehouse/onec-import/backfill-accounts.js';
+import { runColumnBackfill } from '../../src/domain/warehouse/onec-import/backfill-accounts.js';
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const suite = TEST_DATABASE_URL ? describe : describe.skip;
@@ -126,7 +127,14 @@ suite(
     ];
     const file = xlsxFile(rows);
     const load = (over: Partial<Parameters<typeof runOnecImport>[2]> = {}, f = file) =>
-      runOnecImport(db, f, { mode: 'load', asOfDate: today, apply: false, ...over });
+      runOnecImport(db, f, {
+        mode: 'load',
+        asOfDate: today,
+        apply: false,
+        // Чужие перемещения базы не мешают: нужный номер задаёт свой тест.
+        transfers: { fromNumber: 2_000_000_000, skipSites: [] },
+        ...over,
+      });
     const uploadsOf = (mol: string) =>
       sql<
         {
@@ -282,6 +290,50 @@ suite(
       }
     });
 
+    it('принятое перемещение ещё не в 1С — отказ с номером, ничего не записано; подтвердила — можно', async () => {
+      const transferId = randomUUID();
+      const deliveryId = randomUUID();
+      const itemId = randomUUID();
+      // Принято вчера: остатки на начало сегодняшнего дня его уже должны учитывать.
+      const at = new Date(mskDayStart(today).getTime() - 3_600_000).toISOString();
+      const [t] = await sql<{ display_id: string }[]>`
+        INSERT INTO transfers (id, from_kind, to_kind, from_site_id, to_site_id, from_mol_id, to_mol_id, create_request_hash, state)
+        VALUES (${transferId}, 'mol', 'mol', ${siteActive}, ${siteActive}, ${molA}, ${molBLocal}, ${transferId}, 'received')
+        RETURNING display_id::text`;
+      const number = Number(t!.display_id);
+      await sql`INSERT INTO transfer_items (id, transfer_id, line_no, name_raw, unit, qty)
+        VALUES (${itemId}, ${transferId}, 1, ${P('Анкер забивной')}, 'шт', 5)`;
+      await sql`INSERT INTO deliveries (id, site_id, status_id, transfer_id, confirmed_by_mol_at, arrived_at)
+        SELECT ${deliveryId}, ${siteActive}, id, ${transferId}, ${at}, ${at} FROM statuses
+         WHERE entity_type = 'delivery' AND code = 'confirmed_mol' LIMIT 1`;
+      await sql`INSERT INTO delivery_items (delivery_id, transfer_item_id, line_no, name_raw, unit, qty_actual)
+        VALUES (${deliveryId}, ${itemId}, 1, ${P('Анкер забивной')}, 'шт', 5)`;
+      const transfers = { fromNumber: number, skipSites: [] };
+      try {
+        const dry = await load({ transfers });
+        expect(dry.unsettled).toEqual([{ displayId: number, reason: 'not_loaded' }]);
+        const confirm = dry.plan.fingerprint.slice(0, FINGERPRINT_SHOWN);
+        await expect(load({ transfers, apply: true, confirm })).rejects.toMatchObject({
+          code: 'unsettled_transfers',
+          message: expect.stringContaining(`№ ${number} — 1С ещё не загрузила`) as string,
+        });
+        expect(await uploadsOf(molA)).toHaveLength(1);
+        // Остатки на более раннюю дату его и не обязаны учитывать; отмена импорта не проверяет.
+        const day = (n: number) =>
+          new Date(mskDayStart(today).getTime() + n * 86_400_000 + 3_600_000).toLocaleDateString('en-CA', {
+            timeZone: 'Europe/Moscow',
+          });
+        expect((await load({ transfers, asOfDate: day(-1) })).unsettled).toEqual([]);
+        expect((await load({ transfers, mode: 'cancel' })).unsettled).toEqual([]);
+        // Пробный объект и номер до начального — не задерживают.
+        expect((await load({ transfers: { ...transfers, skipSites: [`1са${RUN}`] } })).unsettled).toEqual([]);
+        expect((await load({ transfers: { ...transfers, fromNumber: number + 1 } })).unsettled).toEqual([]);
+      } finally {
+        await sql`DELETE FROM deliveries WHERE id = ${deliveryId}`;
+        await sql`DELETE FROM transfers WHERE id = ${transferId}`;
+      }
+    });
+
     it('apply: загрузка на начало дня, архивный объект, остатки из файла; повтор — 0 изменений', async () => {
       const dry = await load({ actorEmail: `WH1C-${admin}@test` });
       const r = await load({
@@ -347,9 +399,56 @@ suite(
       expect(got.map((r) => r.account_code)).toEqual(['10.08', '10.08', '10.08', '01.08']);
     });
 
+    it('исходное название 1С пишется при импорте как в файле; у ручной загрузки пусто', async () => {
+      const ups = await uploadsOf(molA);
+      const got = await sql<{ name_raw: string; onec_name: string | null }[]>`
+        SELECT name_raw, onec_name FROM warehouse_upload_items WHERE upload_id = ${ups.slice(-1)[0]!.id} ORDER BY row_no`;
+      expect(got.map((r) => ({ ...r }))).toEqual([
+        { name_raw: P('Анкер забивной'), onec_name: P('Анкер забивной (шт)') },
+        { name_raw: P('Анкер забивной'), onec_name: P('Анкер забивной (шт)') },
+        { name_raw: P('Болт М10х40 (см)'), onec_name: P('Болт М10х40 (кг) (см)') },
+        { name_raw: `${RUN} Ноутбук Dell (см)`, onec_name: `${RUN} Ноутбук Dell (см) (93643)` },
+      ]);
+      expect(await sql`SELECT onec_name FROM warehouse_upload_items WHERE upload_id = ${ups[0]!.id}`).toEqual([
+        { onec_name: null },
+      ]);
+    });
+
+    it('дозаполнение исходных названий: dry-run, запись, повтор; остальное не меняется', async () => {
+      const run = (over: Partial<Parameters<typeof runColumnBackfill>[2]> = {}) =>
+        runColumnBackfill(db, file, { asOfDate: today, apply: false, column: 'onec_name', ...over });
+      const all = () => sql`
+        SELECT i.*, u.request_hash FROM warehouse_upload_items i JOIN warehouse_uploads u ON u.id = i.upload_id
+         WHERE u.mol_id IN (${molA}, ${molBLocal}) ORDER BY i.id`;
+      const before = (await all()).map((r) => ({ ...r }));
+      expect((await run()).plan).toMatchObject({ ops: 0, problems: [], uncovered: 0 });
+      const imported = [(await uploadsOf(molA)).slice(-1)[0]!.id, (await uploadsOf(molBLocal))[0]!.id];
+      await sql`UPDATE warehouse_upload_items SET onec_name = NULL WHERE upload_id = ANY(${imported})`;
+
+      const dry = await run();
+      expect(dry.plan).toMatchObject({ ops: 6, rows: 6, problems: [], uncovered: 0 });
+      // Отпечаток счетов к названиям не подходит: перепутать ключи нельзя.
+      const other = (await run({ column: 'account_code' })).plan.fingerprint.slice(0, FINGERPRINT_SHOWN);
+      await expect(run({ apply: true, confirm: other })).rejects.toMatchObject({ code: 'fingerprint' });
+      const done = await run({ apply: true, confirm: dry.plan.fingerprint.slice(0, FINGERPRINT_SHOWN) });
+      expect(done.changed).toBe(6);
+      expect((await all()).map((r) => ({ ...r }))).toEqual(before);
+      const again = await run();
+      expect(again.plan.ops).toBe(0);
+
+      // МОЛ переименовали после загрузки: его строк план не найдёт — это видно в отчёте.
+      await sql`UPDATE responsible_persons SET full_name = full_name || ' новое' WHERE id = ${molBLocal}`;
+      await sql`UPDATE responsible_persons SET full_name = full_name || ' новое' WHERE id = ${molBFot}`;
+      try {
+        expect((await run()).plan.uncovered).toBe(2);
+      } finally {
+        await sql`UPDATE responsible_persons SET full_name = ${nameB} WHERE id IN (${molBLocal}, ${molBFot})`;
+      }
+    });
+
     describe('заполнение счетов у загрузок, записанных без счёта', () => {
-      const run = (over: Partial<Parameters<typeof runAccountBackfill>[2]> = {}) =>
-        runAccountBackfill(db, file, { asOfDate: today, apply: false, ...over });
+      const run = (over: Partial<Parameters<typeof runColumnBackfill>[2]> = {}) =>
+        runColumnBackfill(db, file, { asOfDate: today, apply: false, ...over });
       const fp = async () => (await run()).plan.fingerprint.slice(0, FINGERPRINT_SHOWN);
       const ids = async () =>
         [...(await uploadsOf(molA)).slice(-1), ...(await uploadsOf(molBLocal))].map((u) => u.id);
@@ -417,7 +516,7 @@ suite(
       });
 
       it('другая дата или файл — нечего заполнять, запись невозможна', async () => {
-        const other = await runAccountBackfill(
+        const other = await runColumnBackfill(
           db,
           { ...file, sha256: 'f'.repeat(64) },
           { asOfDate: today, apply: false },

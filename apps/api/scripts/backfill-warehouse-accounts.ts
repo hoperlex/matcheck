@@ -1,9 +1,11 @@
 /**
- * Разово: записать счёт 1С строкам остатков, загруженным скриптом import-warehouse-1c.ts до
- * появления колонки account_code (миграция 0176). По счёту «Склады» показывают «Тип»
- * материала. Файл и дата — те же, что при загрузке: план строится тем же кодом.
+ * Разово: дописать строкам остатков, загруженным скриптом import-warehouse-1c.ts, то, что
+ * загрузка 22.12.2026 не сохранила:
+ *   без ключа — счёт 1С (account_code, 0176): по нему «Склады» показывают «Тип» материала;
+ *   --names   — исходное название из 1С (onec_name, 0178): его получает 1С с перемещениями.
+ * Файл и дата — те же, что при загрузке: план строится тем же кодом.
  *
- * Меняется только account_code. Обновляются только действующие загрузки этого файла; каждая
+ * Меняется только эта колонка. Обновляются только действующие загрузки этого файла; каждая
  * строка сверяется с файлом, любое расхождение — отказ целиком. Логика —
  * src/domain/warehouse/onec-import/backfill-accounts.ts.
  *
@@ -16,7 +18,7 @@
  * (--user — владелец каталога, matcheck: пользователю образа node он закрыт, без ключа — EACCES)
  *   docker compose -f infra/docker-compose.prod.yml run --rm --no-deps -T \
  *     --user 992:986 -v /srv/matcheck/tmp:/data matcheck-api node_modules/.bin/tsx scripts/backfill-warehouse-accounts.ts \
- *     --file /data/ostatki-1c-2026-12-22.xlsx --as-of 2026-12-22
+ *     --file /data/ostatki-1c-2026-12-22.xlsx --as-of 2026-12-22 [--names]
  *
  * Флаги: --lock-timeout-ms <мс> — сколько ждать блокировок (по умолчанию 10000).
  * Имя файла должно быть тем же, что при загрузке: оно входит в сверку загрузок
@@ -33,7 +35,7 @@ import { db, sql } from '../src/db/client.js';
 import { typeOfAccount } from '../src/domain/warehouse/material-type.js';
 import { OnecImportError } from '../src/domain/warehouse/onec-import/apply.js';
 import {
-  runAccountBackfill,
+  runColumnBackfill,
   type BackfillPlan,
 } from '../src/domain/warehouse/onec-import/backfill-accounts.js';
 import { OnecFileError, readOnecSheet } from '../src/domain/warehouse/onec-import/parse.js';
@@ -45,6 +47,7 @@ function argValue(flag: string): string | null {
 }
 
 const SHOWN_PROBLEMS = 50;
+const names = process.argv.includes('--names');
 
 function printPlan(p: BackfillPlan) {
   const byStatus = new Map<string, number>();
@@ -54,11 +57,12 @@ function printPlan(p: BackfillPlan) {
     if (u.status !== 'same') console.info(`  не трогаем (${u.status}): ${u.molName}, строк ${u.rows}`);
   }
   console.info(`Строк в действующих загрузках: ${p.rows}`);
-  for (const a of p.accounts) {
+  if (p.uncovered) console.info(`  без изменений останутся строки загрузок, которых нет в плане: ${p.uncovered}`);
+  for (const a of names ? [] : p.accounts) {
     const type = typeOfAccount(a.account);
     console.info(`  ${a.account.padEnd(8)} ${String(a.rows).padStart(6)}  ${type ? MATERIAL_TYPE_LABELS[type] : 'ТИП НЕ ОПРЕДЕЛЁН'}`);
   }
-  console.info(`Записать счёт строкам: ${p.ops}`);
+  console.info(`Записать ${names ? 'название 1С' : 'счёт'} строкам: ${p.ops}`);
   if (p.problems.length) {
     console.info(`РАСХОЖДЕНИЯ (${p.problems.length}) — запись невозможна:`);
     for (const x of p.problems.slice(0, SHOWN_PROBLEMS)) console.info(`  ${x}`);
@@ -89,8 +93,9 @@ async function main(): Promise<number> {
     };
     console.info(`Файл ${file.name}, sha256 ${file.sha256.slice(0, 16)}…, остатки на начало ${asOf}`);
     const lockTimeout = argValue('--lock-timeout-ms');
-    const res = await runAccountBackfill(db, file, {
+    const res = await runColumnBackfill(db, file, {
       asOfDate: asOf,
+      column: names ? 'onec_name' : 'account_code',
       apply,
       confirm: argValue('--confirm') ?? undefined,
       lockTimeoutMs: lockTimeout ? Number(lockTimeout) : undefined,

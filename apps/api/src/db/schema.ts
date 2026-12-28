@@ -3348,6 +3348,8 @@ export const warehouseUploadItems = pgTable(
     purpose: varchar('purpose', { length: 24 }),
     /** Счёт 1С — только для типа материала (0176); в ответы API не отдаётся. */
     accountCode: varchar('account_code', { length: 16 }),
+    /** Название в 1С как в файле остатков (0178); 1С находит по нему номенклатуру. */
+    onecName: text('onec_name'),
   },
   (t) => [
     index('warehouse_upload_items_upload_idx').on(t.uploadId),
@@ -4481,6 +4483,76 @@ export const deliveryOnecExports = pgTable(
     ),
     check(
       'delivery_onec_exports_hash_version',
+      sql`${t.contentHash} IS NULL OR ${t.contentHash} = 'deleted' OR ${t.hashVersion} IS NOT NULL`,
+    ),
+  ],
+);
+
+/**
+ * Что лежит в 1С по каждому перемещению (0178) — как deliveryOnecExports, плюс версия,
+ * которую 1С прочитала, но не подтвердила: domain/onec/transfers/.
+ */
+export const transferOnecExports = pgTable(
+  'transfer_onec_exports',
+  {
+    transferId: uuid('transfer_id').primaryKey(),
+    displayId: bigint('display_id', { mode: 'number' }),
+    /** NULL — успешного подтверждения ещё не было; 'deleted' — 1С применила удаление. */
+    contentHash: varchar('content_hash', { length: 64 }),
+    hashVersion: integer('hash_version'),
+    exportedAt: timestamp('exported_at', { withTimezone: true }),
+    firstExportedAt: timestamp('first_exported_at', { withTimezone: true }),
+    lastAckAt: timestamp('last_ack_at', { withTimezone: true }),
+    ackCount: integer('ack_count').notNull().default(0),
+    /** Версия, отданная 1С последней и ещё не подтверждённая: 1С могла её загрузить. */
+    servedHash: varchar('served_hash', { length: 64 }),
+    servedAt: timestamp('served_at', { withTimezone: true }),
+    queueReason: text('queue_reason').$type<OnecQueueReason>(),
+    queueSince: timestamp('queue_since', { withTimezone: true }),
+    pendingHash: varchar('pending_hash', { length: 64 }),
+    lastError: text('last_error'),
+    lastErrorAt: timestamp('last_error_at', { withTimezone: true }),
+    serviceAccountId: uuid('service_account_id').references(() => serviceAccounts.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('transfer_onec_exports_queue_idx')
+      .on(t.queueSince, t.transferId)
+      .where(sql`${t.queueReason} IS NOT NULL`),
+    check(
+      'transfer_onec_exports_hash_format',
+      sql`${t.contentHash} IS NULL OR ${t.contentHash} = 'deleted' OR ${t.contentHash} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'transfer_onec_exports_pending_format',
+      sql`${t.pendingHash} IS NULL OR ${t.pendingHash} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'transfer_onec_exports_served_format',
+      sql`${t.servedHash} IS NULL OR ${t.servedHash} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'transfer_onec_exports_reason_check',
+      sql`${t.queueReason} IS NULL OR ${t.queueReason} IN ('changed', 'deleted', 'restored')`,
+    ),
+    check(
+      'transfer_onec_exports_reason_needs_hash',
+      sql`${t.contentHash} IS NOT NULL OR ${t.queueReason} IS NULL
+          OR (${t.queueReason} = 'deleted' AND ${t.servedHash} IS NOT NULL)`,
+    ),
+    check(
+      'transfer_onec_exports_reason_since',
+      sql`(${t.queueReason} IS NULL) = (${t.queueSince} IS NULL)`,
+    ),
+    check(
+      'transfer_onec_exports_hash_exported_at',
+      sql`(${t.contentHash} IS NULL) = (${t.exportedAt} IS NULL)`,
+    ),
+    check(
+      'transfer_onec_exports_hash_version',
       sql`${t.contentHash} IS NULL OR ${t.contentHash} = 'deleted' OR ${t.hashVersion} IS NOT NULL`,
     ),
   ],

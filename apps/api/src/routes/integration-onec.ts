@@ -21,7 +21,7 @@ import {
   OnecDeliveryV3Schema,
 } from '@matcheck/contracts';
 import { SCOPE_ONEC_ACK, SCOPE_ONEC_READ } from '../domain/auth/service-accounts.js';
-import { applyAcks } from '../domain/onec/ack.js';
+import { applyAcks, DELIVERY_ACKS } from '../domain/onec/ack.js';
 import { runDetectionPass } from '../domain/onec/detection.js';
 import { readEdoXml } from '../domain/onec/edo-xml.js';
 import { deliveryIdByDisplayId, readDeliveries } from '../domain/onec/export-read.js';
@@ -298,7 +298,7 @@ export async function integrationOnecRoutes(
       },
     },
     async (req) => {
-      const results = await applyAcks(app.db, req.body.items, req.serviceAccount?.id ?? null);
+      const results = await applyAcks(app.db, req.body.items, req.serviceAccount?.id ?? null, DELIVERY_ACKS);
       return { results };
     },
   );

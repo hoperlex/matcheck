@@ -1,11 +1,11 @@
-// Разовое заполнение счетов 1С у уже загруженных остатков (scripts/backfill-warehouse-accounts.ts,
-// план temp/transfers-v2/plan-2026-12-23.md, «Тип материала»).
+// Разовое заполнение колонки 1С у уже загруженных остатков (scripts/backfill-warehouse-accounts.ts):
+// счёта (0176, «Тип материала») или исходного названия (0178, перемещения для 1С).
 //
-// Импорт 22.12.2026 счёт прочитал, но не сохранил. План строится тем же кодом из того же
+// Импорт 22.12.2026 их прочитал, но не сохранил. План строится тем же кодом из того же
 // файла; трогаем только загрузки со статусом «same» (уже записаны, не отменены). Каждая
 // строка базы сверяется с файлом по номеру, объекту, виду, названию, единице, количеству и
 // инв. №. Любое расхождение — отказ целиком: половина типов хуже, чем ни одного.
-// Меняется только account_code; остатки, загрузки и их request_hash остаются прежними.
+// Меняется только эта колонка; остатки, загрузки и их request_hash остаются прежними.
 
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
@@ -15,6 +15,12 @@ import { canonQty } from '../../transfers/service.js';
 import { typeOfAccount } from '../material-type.js';
 import { ONEC_IMPORT_LOCK_KEY, OnecImportError } from './apply.js';
 import { FINGERPRINT_SHOWN, planOnecImport, type OnecFile, type PlannedUpload } from './plan.js';
+
+/** Что дозаполняется: колонка и её значения в плане импорта. */
+export type BackfillColumn = 'account_code' | 'onec_name';
+const LABEL: Record<BackfillColumn, string> = { account_code: 'счёт', onec_name: 'название 1С' };
+const valuesOf = (u: Pick<PlannedUpload, 'accounts' | 'onecNames'>, column: BackfillColumn) =>
+  column === 'account_code' ? u.accounts : u.onecNames;
 
 type StoredRow = {
   id: string;
@@ -26,21 +32,22 @@ type StoredRow = {
   qty: string;
   inventory_number: string | null;
   account_code: string | null;
+  onec_name: string | null;
 };
 
-export type AccountUpdate = { id: string; account: string };
+export type ColumnUpdate = { id: string; value: string };
 
 export type BackfillUpload = {
   id: string;
   molName: string;
   status: PlannedUpload['status'];
   rows: number;
-  updates: AccountUpdate[];
+  updates: ColumnUpdate[];
 };
 
 export type BackfillPlan = {
   uploads: BackfillUpload[];
-  /** Строк в загрузках «same» — у них счёт будет записан или уже записан. */
+  /** Строк в загрузках «same» — у них значение будет записано или уже записано. */
   rows: number;
   /** Сколько строк изменит запись. */
   ops: number;
@@ -48,6 +55,8 @@ export type BackfillPlan = {
   accounts: { account: string; typed: boolean; rows: number }[];
   /** Расхождения: запись невозможна. */
   problems: string[];
+  /** Строк действующих загрузок этого файла, которые план не нашёл: значения не получат. */
+  uncovered: number;
   fingerprint: string;
 };
 
@@ -57,10 +66,11 @@ async function rows<T>(ex: Pick<DbOrTx, 'execute'>, q: ReturnType<typeof sql>): 
 
 /** Сверка строк одной загрузки с файлом: что записать и что не сошлось. */
 export function matchUploadRows(
-  u: Pick<PlannedUpload, 'input' | 'accounts'>,
+  u: Pick<PlannedUpload, 'input' | 'accounts' | 'onecNames'>,
   stored: StoredRow[],
-): { updates: AccountUpdate[]; problems: string[] } {
-  const updates: AccountUpdate[] = [];
+  column: BackfillColumn = 'account_code',
+): { updates: ColumnUpdate[]; problems: string[] } {
+  const updates: ColumnUpdate[] = [];
   const problems: string[] = [];
   if (stored.length !== u.input.rows.length) {
     problems.push(`строк в базе ${stored.length}, в файле ${u.input.rows.length}`);
@@ -85,22 +95,23 @@ export function matchUploadRows(
       problems.push(`строка ${i + 1} «${got.name_raw}»: не совпадает ${diff.join(', ')}`);
       return;
     }
-    const account = u.accounts[i] ?? null;
-    if (got.account_code === account) return;
-    if (got.account_code !== null || account === null) {
-      problems.push(`строка ${i + 1} «${got.name_raw}»: счёт уже записан и другой`);
+    const value = valuesOf(u, column)[i] ?? null;
+    if (got[column] === value) return;
+    if (got[column] !== null || value === null) {
+      problems.push(`строка ${i + 1} «${got.name_raw}»: ${LABEL[column]} уже записан и другой`);
       return;
     }
-    updates.push({ id: got.id, account });
+    updates.push({ id: got.id, value });
   });
   return { updates, problems };
 }
 
-export async function planAccountBackfill(
+export async function planColumnBackfill(
   ex: DbOrTx,
   file: OnecFile,
-  opts: { asOfDate: string },
+  opts: { asOfDate: string; column?: BackfillColumn },
 ): Promise<BackfillPlan> {
+  const column = opts.column ?? 'account_code';
   const { plan } = await planOnecImport(ex, file, { mode: 'load', asOfDate: opts.asOfDate });
   const problems = [...plan.fatal];
   const same = plan.uploads.filter((u) => u.status === 'same');
@@ -110,7 +121,7 @@ export async function planAccountBackfill(
     const found = await rows<StoredRow & { upload_id: string }>(
       ex,
       sql`SELECT id, upload_id, row_no, site_id, item_kind::text AS item_kind, name_raw, unit,
-                 qty::text AS qty, inventory_number, account_code
+                 qty::text AS qty, inventory_number, account_code, onec_name
             FROM warehouse_upload_items
            WHERE upload_id = ANY(${sql.param(same.map((u) => u.input.id))}::uuid[])
            ORDER BY upload_id, row_no`,
@@ -126,17 +137,24 @@ export async function planAccountBackfill(
     const base = { id: u.input.id, molName: u.mol.fullName, status: u.status, rows: u.input.rows.length };
     if (u.status !== 'same') return { ...base, updates: [] };
     for (const a of u.accounts) byAccount.set(a ?? '—', (byAccount.get(a ?? '—') ?? 0) + 1);
-    const res = matchUploadRows(u, stored.get(u.input.id) ?? []);
+    const res = matchUploadRows(u, stored.get(u.input.id) ?? [], column);
     problems.push(...res.problems.map((p) => `${u.mol.fullName}: ${p}`));
     return { ...base, updates: res.updates };
   });
+  // МОЛ переименовали или убрали из справочника — его загрузки в плане нет, строки остались.
+  const [other] = await rows<{ n: string }>(
+    ex,
+    sql`SELECT count(*)::text AS n FROM warehouse_upload_items i JOIN warehouse_uploads u ON u.id = i.upload_id
+         WHERE u.sha256 = ${file.sha256} AND u.cancelled_at IS NULL
+           AND u.id <> ALL(${sql.param(same.map((u) => u.input.id))}::uuid[])`,
+  );
   const fingerprint = createHash('sha256')
     .update(
       JSON.stringify({
-        kind: 'warehouse-accounts',
+        kind: column === 'account_code' ? 'warehouse-accounts' : 'warehouse-onec-names',
         file: file.sha256,
         asOfDate: opts.asOfDate,
-        uploads: uploads.map((u) => [u.id, u.status, u.updates.map((x) => [x.id, x.account])]),
+        uploads: uploads.map((u) => [u.id, u.status, u.updates.map((x) => [x.id, x.value])]),
         problems,
       }),
     )
@@ -149,29 +167,30 @@ export async function planAccountBackfill(
       .map(([account, n]) => ({ account, typed: typeOfAccount(account) !== null, rows: n }))
       .sort((a, b) => a.account.localeCompare(b.account)),
     problems,
+    uncovered: Number(other!.n),
     fingerprint,
   };
 }
 
-/** Отпечаток всего, кроме account_code: до и после записи обязан совпасть. */
-async function contentChecksum(ex: DbOrTx): Promise<string> {
+/** Отпечаток всего, кроме заполняемой колонки: до и после записи обязан совпасть. */
+async function contentChecksum(ex: DbOrTx, column: BackfillColumn): Promise<string> {
   const [r] = await rows<{ sum: string }>(
     ex,
     sql`SELECT count(*) || ':' || COALESCE(sum(qty), 0) || ':' ||
-               md5(COALESCE(string_agg(md5((to_jsonb(i) - 'account_code')::text), '' ORDER BY i.id), '')) AS sum
+               md5(COALESCE(string_agg(md5((to_jsonb(i) - ${column}::text)::text), '' ORDER BY i.id), '')) AS sum
           FROM warehouse_upload_items i`,
   );
   return r!.sum;
 }
 
-export async function runAccountBackfill(
+export async function runColumnBackfill(
   db: Db,
   file: OnecFile,
-  opts: { asOfDate: string; apply: boolean; confirm?: string; lockTimeoutMs?: number },
+  opts: { asOfDate: string; apply: boolean; confirm?: string; lockTimeoutMs?: number; column?: BackfillColumn },
 ): Promise<{ applied: boolean; plan: BackfillPlan; changed: number }> {
   if (!opts.apply) {
     return db.transaction(
-      async (tx) => ({ applied: false, plan: await planAccountBackfill(tx, file, opts), changed: 0 }),
+      async (tx) => ({ applied: false, plan: await planColumnBackfill(tx, file, opts), changed: 0 }),
       { isolationLevel: 'repeatable read', accessMode: 'read only' },
     );
   }
@@ -186,6 +205,7 @@ export async function runAccountBackfill(
   if (!Number.isInteger(lockTimeoutMs) || lockTimeoutMs <= 0) {
     throw new OnecImportError('bad_option', `lock timeout должен быть целым > 0, получено ${lockTimeoutMs}`);
   }
+  const column = opts.column ?? 'account_code';
   // repeatable read: контрольная сумма до и после не видит чужих загрузок, записанных рядом.
   return db.transaction(
     async (tx) => {
@@ -197,7 +217,7 @@ export async function runAccountBackfill(
       );
       if (!lock?.ok) throw new OnecImportError('busy', 'импорт остатков из 1С уже идёт в другой сессии');
 
-      const plan = await planAccountBackfill(tx, file, opts);
+      const plan = await planColumnBackfill(tx, file, opts);
       if (plan.problems.length) {
         throw new OnecImportError(
           'plan_fatal',
@@ -211,23 +231,23 @@ export async function runAccountBackfill(
             `подтверждён ${confirm.slice(0, FINGERPRINT_SHOWN)} — запустите dry-run заново`,
         );
       }
-      const before = await contentChecksum(tx);
+      const before = await contentChecksum(tx, column);
       let changed = 0;
       const updates = plan.uploads.flatMap((u) => u.updates);
       for (let i = 0; i < updates.length; i += 5000) {
         const chunk = updates.slice(i, i + 5000);
         const done = await rows<{ id: string }>(
           tx,
-          sql`UPDATE warehouse_upload_items w SET account_code = v.account
+          sql`UPDATE warehouse_upload_items w SET ${sql.raw(column)} = v.value
                 FROM unnest(${sql.param(chunk.map((x) => x.id))}::uuid[],
-                            ${sql.param(chunk.map((x) => x.account))}::text[]) AS v(id, account)
-               WHERE w.id = v.id AND w.account_code IS NULL
+                            ${sql.param(chunk.map((x) => x.value))}::text[]) AS v(id, value)
+               WHERE w.id = v.id AND w.${sql.raw(column)} IS NULL
            RETURNING w.id`,
         );
         changed += done.length;
       }
-      const after = await contentChecksum(tx);
-      const replan = await planAccountBackfill(tx, file, opts);
+      const after = await contentChecksum(tx, column);
+      const replan = await planColumnBackfill(tx, file, opts);
       if (changed !== plan.ops || replan.ops > 0 || replan.problems.length || before !== after) {
         throw new OnecImportError(
           'plan_not_empty',

@@ -236,6 +236,8 @@ export type PlannedUpload = {
   input: WarehouseUploadCreate;
   /** Счёт 1С каждой строки input.rows (для типа материала); в requestHash не входит. */
   accounts: (string | null)[];
+  /** Название каждой строки input.rows как в файле 1С; в requestHash не входит. */
+  onecNames: string[];
   requestHash: string;
   status: UploadStatus;
   assets: number;
@@ -319,6 +321,7 @@ export function buildOnecPlan(
     fileNames: Set<string>;
     rows: WarehouseUploadCreate['rows'];
     accounts: (string | null)[];
+    onecNames: string[];
     assets: number;
     sites: Map<string, { site: SiteRow; rows: number }>;
   };
@@ -394,6 +397,7 @@ export function buildOnecPlan(
       fileNames: new Set(),
       rows: [],
       accounts: [],
+      onecNames: [],
       assets: 0,
       sites: new Map(),
     };
@@ -409,6 +413,7 @@ export function buildOnecPlan(
       purpose: null,
     });
     acc.accounts.push(normalizeAccount(row.account));
+    acc.onecNames.push(row.name);
     if (!typeOfAccount(row.account)) untyped.set(row.account, (untyped.get(row.account) ?? 0) + 1);
     if (it.itemKind === 'asset') acc.assets++;
     const ss = acc.sites.get(om.site.id) ?? { site: om.site, rows: 0 };
@@ -447,6 +452,7 @@ export function buildOnecPlan(
         fileNames: [...a.fileNames],
         input,
         accounts: a.accounts,
+        onecNames: a.onecNames,
         requestHash,
         status,
         assets: a.assets,

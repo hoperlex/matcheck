@@ -32,6 +32,7 @@ const base = {
   description: null,
   scopes: ['onec.deliveries:read'],
   allowAck: false,
+  allowTransfers: false,
   allowedCidrs: null,
   createdAt: '2026-11-24T08:00:00.000Z',
   createdByName: 'Админ',
@@ -86,11 +87,14 @@ const rowOf = (name: string) => screen.getByText(name).closest<HTMLElement>('tr'
 /** Всё, что TanStack держит про мутации, — строкой. */
 const mutationCacheDump = () => JSON.stringify(client.getMutationCache().getAll().map((m) => m.state));
 
+const ACK = /Разрешить подтверждение загрузки/;
+const TRANSFERS = /Отдавать принятые перемещения/;
+
 async function createKey() {
   fireEvent.click(screen.getByRole('button', { name: 'Новый ключ' }));
   const dialog = await screen.findByRole('dialog', { name: 'Новый API-ключ' });
   fireEvent.change(within(dialog).getByLabelText('Название'), { target: { value: '1С бухгалтерия' } });
-  fireEvent.click(within(dialog).getByRole('checkbox'));
+  fireEvent.click(within(dialog).getByRole('checkbox', { name: ACK }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Создать ключ' }));
 }
 
@@ -118,6 +122,7 @@ describe('секрет — один раз и нигде не остаётся',
         name: '1С бухгалтерия',
         description: undefined,
         allowAck: true,
+        allowTransfers: false,
         expiresAt: null,
       }),
     );
@@ -176,13 +181,41 @@ describe('доступы и отзыв', () => {
     fireEvent.click(within(rowOf('api_1C')).getByRole('button', { name: 'Доступы' }));
     const dialog = await screen.findByRole('dialog', { name: 'Доступы: api_1C' });
     expect(within(dialog).getByText(/когда 1С получит новый токен/)).toBeTruthy();
-    fireEvent.click(within(dialog).getByRole('checkbox'));
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: ACK }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
     await waitFor(() =>
       expect(apiPatch).toHaveBeenCalledWith(`/admin/api-keys/${active.id}`, {
         name: 'api_1C',
         description: '',
         allowAck: true,
+        allowTransfers: false,
+        expiresAt: null,
+      }),
+    );
+  });
+
+  it('«Перемещения»: метка в списке, галочка в «Доступах» показывает и меняет право', async () => {
+    const withTransfers = { ...active, allowAck: true, allowTransfers: true };
+    apiGet.mockResolvedValue([withTransfers, expired]);
+    renderPage();
+    await screen.findByText('api_1C');
+    expect(within(rowOf('api_1C')).getByText('Перемещения')).toBeTruthy();
+    expect(within(rowOf('api_1C_test')).queryByText('Перемещения')).toBeNull();
+
+    fireEvent.click(within(rowOf('api_1C')).getByRole('button', { name: 'Доступы' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Доступы: api_1C' });
+    const box = within(dialog).getByRole<HTMLInputElement>('checkbox', { name: TRANSFERS });
+    expect(box.checked).toBe(true);
+    // Все права уже есть — подсказка про новый токен не нужна.
+    expect(within(dialog).queryByText(/когда 1С получит новый токен/)).toBeNull();
+    fireEvent.click(box);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Сохранить' }));
+    await waitFor(() =>
+      expect(apiPatch).toHaveBeenCalledWith(`/admin/api-keys/${active.id}`, {
+        name: 'api_1C',
+        description: '',
+        allowAck: true,
+        allowTransfers: false,
         expiresAt: null,
       }),
     );

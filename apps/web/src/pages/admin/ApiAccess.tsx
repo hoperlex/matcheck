@@ -39,12 +39,14 @@ const STATUS: Record<ApiKeyStatus, { label: string; color: string }> = {
 };
 
 const ACK_LABEL =
-  'Разрешить подтверждение загрузки (POST /deliveries/ack) — единственный метод API, который меняет данные в портале';
+  'Разрешить подтверждение загрузки (POST /ack) — единственный метод API, который меняет данные в портале';
+const TRANSFERS_LABEL = 'Отдавать принятые перемещения между МОЛ, подрядчиками и объектами';
 
 type FormValues = {
   name: string;
   description?: string;
   allowAck: boolean;
+  allowTransfers: boolean;
   expiresAt?: Dayjs | null;
 };
 
@@ -142,6 +144,7 @@ export default function AdminApiAccessPage() {
       name: key.name,
       description: key.description ?? '',
       allowAck: key.allowAck,
+      allowTransfers: key.allowTransfers,
       expiresAt: key.expiresAt ? dayjs(key.expiresAt) : null,
     });
   };
@@ -186,6 +189,7 @@ export default function AdminApiAccessPage() {
   const scopeTags = (k: ApiKeyDto) => (
     <Space size={4} wrap>
       <Tag>Чтение</Tag>
+      {k.allowTransfers && <Tag>Перемещения</Tag>}
       {k.allowAck && <Tag color="blue">Подтверждение загрузки</Tag>}
     </Space>
   );
@@ -241,7 +245,10 @@ export default function AdminApiAccessPage() {
             key: 'scopes',
             width: 200,
             render: (_: unknown, k: ApiKeyDto) => scopeTags(k),
-            tools: { text: (k) => (k.allowAck ? 'Чтение, подтверждение' : 'Чтение') },
+            tools: {
+              text: (k) =>
+                ['Чтение', k.allowTransfers && 'перемещения', k.allowAck && 'подтверждение'].filter(Boolean).join(', '),
+            },
           },
           {
             title: 'Создан',
@@ -330,12 +337,13 @@ export default function AdminApiAccessPage() {
         <Form<FormValues>
           form={createForm}
           layout="vertical"
-          initialValues={{ allowAck: false }}
+          initialValues={{ allowAck: false, allowTransfers: false }}
           onFinish={(v) =>
             create.mutate({
               name: v.name,
               description: v.description || undefined,
               allowAck: v.allowAck,
+              allowTransfers: v.allowTransfers,
               expiresAt: toIso(v.expiresAt),
             })
           }
@@ -366,6 +374,7 @@ export default function AdminApiAccessPage() {
                   name: v.name,
                   description: v.description ?? '',
                   allowAck: v.allowAck,
+                  allowTransfers: v.allowTransfers,
                   expiresAt: toIso(v.expiresAt),
                 },
               })
@@ -383,11 +392,11 @@ export default function AdminApiAccessPage() {
               )}
             </Space>
             <KeyFormFields />
-            {!editing.allowAck && (
+            {(!editing.allowAck || !editing.allowTransfers) && (
               <Alert
                 type="info"
                 showIcon
-                message="Разрешение подтверждения начнёт действовать, когда 1С получит новый токен — в течение 10 минут. Снятие действует сразу."
+                message="Новое право начнёт действовать, когда 1С получит новый токен — в течение 10 минут. Снятие действует сразу."
               />
             )}
           </Form>
@@ -411,6 +420,9 @@ function KeyFormFields() {
       </Form.Item>
       <Form.Item name="description" label="Описание">
         <Input.TextArea placeholder="Кому выдан и зачем" rows={3} maxLength={1000} />
+      </Form.Item>
+      <Form.Item name="allowTransfers" label="Перемещения" valuePropName="checked">
+        <Checkbox>{TRANSFERS_LABEL}</Checkbox>
       </Form.Item>
       <Form.Item name="allowAck" label="Подтверждение загрузки" valuePropName="checked">
         <Checkbox>{ACK_LABEL}</Checkbox>

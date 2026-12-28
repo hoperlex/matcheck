@@ -125,7 +125,8 @@ describe('пустая таблица overrides ≡ система без мат
     expect(authenticated.map((r) => routeKey(r.method, r.url)).sort()).toEqual([]);
     // +5 с единым входом su10: навигации /api/auth/oidc/{login,callback,end-session},
     // /api/v1/public/auth-config и выход (сам опознаёт сессию по cookie).
-    expect(skipped.length).toBeLessThan(25);
+    // +5 перемещений для 1С: канал со своим токеном учётки, ролей портала в нём нет.
+    expect(skipped.length).toBeLessThan(30);
   });
 
   it('гард на пустой таблице повторяет прежний хардкод', async () => {

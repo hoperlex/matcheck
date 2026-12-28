@@ -1273,6 +1273,14 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
     always(ONEC_CHANNEL, { matrixOnly: NO }),
   ],
   ['POST /api/v1/integration/1c/deliveries/ack', always(ONEC_CHANNEL, { matrixOnly: NO })],
+  ['GET /api/v1/integration/1c/transfers/queue', always(ONEC_CHANNEL, { matrixOnly: NO })],
+  ['GET /api/v1/integration/1c/transfers', always(ONEC_CHANNEL, { matrixOnly: NO })],
+  ['GET /api/v1/integration/1c/transfers/:id', always(ONEC_CHANNEL, { matrixOnly: NO })],
+  [
+    'GET /api/v1/integration/1c/transfers/by-number/:displayId',
+    always(ONEC_CHANNEL, { matrixOnly: NO }),
+  ],
+  ['POST /api/v1/integration/1c/transfers/ack', always(ONEC_CHANNEL, { matrixOnly: NO })],
 ]);
 
 /**

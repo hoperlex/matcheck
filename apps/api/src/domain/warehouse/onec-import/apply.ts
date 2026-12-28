@@ -5,6 +5,8 @@
 //   1. lock_timeout/statement_timeout (на бою lock_timeout=0 — ждали бы вечно);
 //   2. try-lock на импорт целиком — второй параллельный запуск выходит (код 2);
 //   3. состояние → план → сверка отпечатка с подтверждённым dry-run;
+//      load: все перемещения до даты остатков уже должны быть в 1С (unsettledTransfers) —
+//      загрузка заменяет остатки МОЛ целиком, и непроведённое в 1С исчезло бы из «Складов»;
 //   4. load: по каждому МОЛ со статусом «new» — validateUpload (архивные объекты и любые единицы можно) +
 //      writeUploadTx (своя блокировка держателя, как у ручной загрузки);
 //      cancel: по каждой действующей загрузке плана — cancelUpload;
@@ -12,6 +14,9 @@
 
 import { sql } from 'drizzle-orm';
 import type { Db } from '../../../db/client.js';
+import type { TransferScope } from '../../onec/transfers/eligible.js';
+import { unsettledTransfers, type UnsettledTransfer } from '../../onec/transfers/queue.js';
+import { mskDayStart } from '../key.js';
 import { cancelUpload, validateUpload, writeUploadTx } from '../upload.js';
 import {
   FINGERPRINT_SHOWN,
@@ -29,6 +34,7 @@ export type OnecImportErrorCode =
   | 'fingerprint'
   | 'plan_fatal'
   | 'plan_not_empty'
+  | 'unsettled_transfers'
   | 'bad_option';
 
 export class OnecImportError extends Error {
@@ -48,6 +54,10 @@ export type OnecImportOptions = {
   confirm?: string;
   lockTimeoutMs?: number;
   actorEmail?: string | null;
+  /** Какие перемещения уходят в 1С (настройки очереди). */
+  transfers: TransferScope;
+  /** Загрузить, даже если 1С провела не все перемещения: их строки пропадут из остатков. */
+  ignoreUnsettled?: boolean;
 };
 
 export type OnecImportResult = {
@@ -55,8 +65,25 @@ export type OnecImportResult = {
   plan: OnecPlan;
   /** Сколько загрузок записано (load) или отменено (cancel). */
   changed: number;
+  /** Перемещения до даты остатков, которых в 1С ещё нет (load). */
+  unsettled: UnsettledTransfer[];
   timings: { lockWaitMs: number; lockHeldMs: number } | null;
 };
+
+const UNSETTLED_LABELS: Record<UnsettledTransfer['reason'], string> = {
+  not_loaded: '1С ещё не загрузила',
+  changed: 'исправлено, 1С ещё не загрузила правку',
+  not_removed: 'отменено, 1С ещё не удалила',
+};
+
+export function unsettledMessage(list: readonly UnsettledTransfer[]): string {
+  const shown = list.slice(0, 50).map((u) => `№ ${u.displayId} — ${UNSETTLED_LABELS[u.reason]}`);
+  if (list.length > shown.length) shown.push(`… ещё ${list.length - shown.length}`);
+  return (
+    `в 1С нет перемещений, принятых до даты остатков (${list.length}): загрузка стёрла бы их из «Складов»\n  ` +
+    `${shown.join('\n  ')}\nДождитесь, пока 1С их загрузит и подтвердит, и выгрузите остатки заново`
+  );
+}
 
 export async function runOnecImport(
   db: Db,
@@ -64,11 +91,15 @@ export async function runOnecImport(
   opts: OnecImportOptions,
 ): Promise<OnecImportResult> {
   const planOpts = { mode: opts.mode, asOfDate: opts.asOfDate, actorEmail: opts.actorEmail };
+  const findUnsettled = (tx: Parameters<typeof unsettledTransfers>[0]) =>
+    opts.mode === 'load'
+      ? unsettledTransfers(tx, { scope: opts.transfers, before: mskDayStart(opts.asOfDate) })
+      : Promise.resolve([]);
   if (!opts.apply) {
     return db.transaction(
       async (tx) => {
         const { plan } = await planOnecImport(tx, file, planOpts);
-        return { applied: false, plan, changed: 0, timings: null };
+        return { applied: false, plan, changed: 0, unsettled: await findUnsettled(tx), timings: null };
       },
       { isolationLevel: 'repeatable read', accessMode: 'read only' },
     );
@@ -116,13 +147,21 @@ export async function runOnecImport(
       );
     }
 
+    const unsettled = await findUnsettled(tx);
+    if (unsettled.length && !opts.ignoreUnsettled) {
+      throw new OnecImportError('unsettled_transfers', unsettledMessage(unsettled));
+    }
+
     let changed = 0;
     const actorId = state.actor?.id ?? null;
     if (opts.mode === 'load') {
       for (const u of plan.uploads) {
         if (u.status !== 'new') continue;
         await validateUpload(tx, u.holder, u.input, state.start, { asInOnec: true });
-        const res = await writeUploadTx(tx, u.holder, u.input, actorId, u.accounts);
+        const res = await writeUploadTx(tx, u.holder, u.input, actorId, {
+          accounts: u.accounts,
+          names: u.onecNames,
+        });
         if (res.changed) changed++;
       }
     } else {
@@ -144,6 +183,7 @@ export async function runOnecImport(
       applied: true,
       plan,
       changed,
+      unsettled,
       timings: { lockWaitMs: locked - started, lockHeldMs: Date.now() - locked },
     };
   });
