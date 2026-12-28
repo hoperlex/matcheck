@@ -254,7 +254,79 @@ describe('«Подтвердить передачу» на одном объек
   });
 });
 
-describe('«Согласовать»: МОЛ склада оставлен согласующему', () => {
+describe('«Подтвердить передачу» одной кнопкой (kind = confirm)', () => {
+  const waiting = (patch: Partial<Transfer> = {}) => handover({ state: 'requested', approvedAt: null, approvedBy: null, ...patch });
+  const ok = () => screen.getByRole('button', { name: /Подтвердить$/ }) as HTMLButtonElement;
+  const line = (lineNo: number, status: string, available: string | null) => ({
+    lineNo, status, available, sourceKey: null, purpose: null, types: [], candidates: [],
+  });
+
+  it('уходит одним запросом: приёмка, версия, количество; повтор после отказа — с тем же id приёмки', async () => {
+    state.reject = { path: '/confirm', code: 'version_conflict', message: 'version_conflict' };
+    const onDone = vi.fn();
+    client2(<TransferFactModal kind="confirm" transfer={waiting()} onClose={noop} onDone={onDone} />);
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Передать: Труба' }), { target: { value: '9' } });
+    fireEvent.click(ok());
+    expect(await screen.findByText(/Заявку изменили, пока окно было открыто/)).toBeTruthy();
+    // Введённое осталось: человек видит новые данные и подтверждает ещё раз.
+    expect((screen.getByRole('spinbutton', { name: 'Передать: Труба' }) as HTMLInputElement).value).toBe('9');
+    state.reject = null;
+    await waitFor(() => expect(ok().className).not.toContain('loading'));
+    fireEvent.click(ok());
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    expect(state.posts.map((p) => p.path)).toEqual([`/transfers/${TID}/confirm`, `/transfers/${TID}/confirm`]);
+    expect(state.posts[1]).toEqual(state.posts[0]);
+    expect(state.posts[0]!.body).toEqual({
+      deliveryId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      version: 2,
+      comment: null,
+      items: [{ transferItemId: cardItem().id, qty: '9' }],
+    });
+  });
+
+  it('ноль по всем строкам или пустое количество — подтвердить нельзя, подсказка про «Отклонить»', () => {
+    client2(<TransferFactModal kind="confirm" transfer={waiting()} onClose={noop} onDone={noop} />);
+    const qty = screen.getByRole('spinbutton', { name: 'Передать: Труба' });
+    expect(ok().disabled).toBe(false);
+    fireEvent.change(qty, { target: { value: '0' } });
+    expect(ok().disabled).toBe(true);
+    expect(screen.getByText(/Чтобы ничего не принимать, закройте окно и нажмите «Отклонить»/)).toBeTruthy();
+    fireEvent.change(qty, { target: { value: '' } });
+    expect(ok().disabled).toBe(true);
+  });
+
+  it('получателю — предупреждение без чисел; тому, кому остаток открыт, — с числом', async () => {
+    const change = (holder: string, qty: object) => ({
+      holder: { kind: 'mol', id: holder, name: holder }, site: { id: 's', code: 'САД', name: 'Сад' },
+      name: 'Труба', unit: 'м', purpose: null, stored: null, qty,
+    });
+    state.preview = {
+      sameSite: true,
+      changes: [
+        change('Бегас', { before: null, after: null, delta: '-1207' }),
+        change('Асроров', { before: '3', after: '1210', delta: '1207' }),
+      ],
+      lines: [line(1, 'not_enough', null), line(2, 'unknown', null)],
+    };
+    client2(<TransferFactModal kind="confirm" transfer={waiting()} onClose={noop} onDone={noop} />);
+    const short = (await screen.findByText(/У отправителя числится меньше, чем указано/)).closest('.ant-alert')!;
+    expect(short.textContent).toBe('У отправителя числится меньше, чем указано — столько передать нельзястрока 1');
+    const absent = screen.getByText('У отправителя эта позиция не числится').closest('.ant-alert')!;
+    expect(absent.textContent).toContain('строка 2');
+    // Остаток отправителя скрыт: «−1 207» в столбце остатков читалось бы как минус.
+    const changes = screen.getByTestId('transfer-changes').textContent!.replace(/\s/g, ' ');
+    expect(changes).toContain('МОЛ Бегас: спишется 1 207');
+    expect(changes).toContain('МОЛ Асроров: 3 → 1 210');
+    cleanup();
+
+    state.preview = { sameSite: false, changes: [], lines: [line(1, 'not_enough', '60')] };
+    client2(<ApproveModal transfer={card()} onClose={noop} onDone={noop} />);
+    const between = (await screen.findByText(/после приёмки у него может остаться минус/)).closest('.ant-alert')!;
+    expect(between.textContent).toContain('доступно 60');
+  });
+});
+
+describe('«Подтвердить»: МОЛ склада оставлен подтверждающему', () => {
   it('без выбора МОЛ кнопка закрыта; отправителя в списке нет; выбор уходит в toMolId', async () => {
     const site = FX.siteA;
     const holderOf = (m: { id: string; name: string }) => ({
@@ -273,7 +345,7 @@ describe('«Согласовать»: МОЛ склада оставлен со�
       ] as unknown as Transfer['movements'],
     });
     client2(<ApproveModal transfer={t} onClose={noop} onDone={noop} />);
-    const ok = () => screen.getByRole('button', { name: 'Согласовать' }) as HTMLButtonElement;
+    const ok = () => screen.getByRole('button', { name: 'Подтвердить' }) as HTMLButtonElement;
     expect(ok().disabled).toBe(true);
     await waitFor(() => expect(state.gets.some((p) => p.startsWith(`/warehouses/sites/${site.id}`))).toBe(true));
     fireEvent.mouseDown(screen.getByRole('combobox', { name: 'МОЛ склада' }));

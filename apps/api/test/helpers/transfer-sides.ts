@@ -259,10 +259,17 @@ export async function sidesBench(url: string) {
   const stored = async (holder: string, name: string, siteId: string = ids.siteA) =>
     (await position(holder, name, siteId))?.stored?.qty ?? '0';
 
-  /** Учётка «Пользователь»: одна на МОЛ — повторный вызов возвращает ту же. */
+  /**
+   * Учётка «Пользователь»: одна на МОЛ — повторный вызов возвращает ту же. У подрядчика
+   * учёток бывает несколько: вторую даёт другой tag.
+   */
   const members = new Map<string, () => void>();
-  const user = async (role: 'member', bind: { molId?: string; contractorId?: string }) => {
-    const ref = `${bind.molId}|${bind.contractorId}`;
+  const user = async (
+    role: 'member' | 'manager' | 'monitor',
+    bind: { molId?: string; contractorId?: string } = {},
+    tag = '',
+  ) => {
+    const ref = `${role}|${bind.molId}|${bind.contractorId}|${tag}`;
     if (members.has(ref)) return members.get(ref)!;
     const id = randomUUID();
     extraUsers.push(id);

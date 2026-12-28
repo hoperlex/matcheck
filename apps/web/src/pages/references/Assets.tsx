@@ -21,6 +21,7 @@ import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { stringSorter } from '../../shared/ui/tableSorters';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
+import { UnitSelect } from '../../shared/ui/UnitSelect';
 import { useUrlParam } from '../../shared/hooks/useUrlParam';
 
 type List = { items: Asset[]; total: number };
@@ -210,8 +211,8 @@ export default function AssetsPage() {
           <Form.Item name="name" label="Название" rules={[{ required: true }]}>
             <Input />
           </Form.Item>
-          <Form.Item name="unit" label="Единица">
-            <Input />
+          <Form.Item name="unit" label="Единица" rules={[{ required: true }]}>
+            <UnitSelect size="middle" />
           </Form.Item>
           <Form.Item name="isActive" label="Активный" valuePropName="checked">
             <Switch />

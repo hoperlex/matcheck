@@ -29,7 +29,9 @@ import { DeliveriesHistory } from '../kpp/DeliveriesHistory';
 import { ShipmentsHistory } from '../shipments/ShipmentsHistory';
 import { operationsListQuery, readOperationsFilters } from './operationsQuery';
 import { OPERATIONS_TAB_KEYS, applyOperationsTabMemory, pageUrl } from '../../shared/listMemory';
-import { TransfersSection, useAwaitingMyApproval } from '../transfers/TransfersSection';
+import { TransfersSection } from '../transfers/TransfersSection';
+import { TRANSFER_FILTER_KEYS, TRANSFER_TAB_KEYS } from '../transfers/listFilters';
+import { useAwaitingMyApproval } from '../../shared/hooks/useAwaitingMyApproval';
 import { IncomingTransfersBlock } from '../transfers/IncomingTransfersBlock';
 
 // KppPage и ShipmentPage — крупные модули с собственными зависимостями
@@ -131,12 +133,13 @@ export default function OperationsPage() {
       if (v) next.set(k, v);
     }
     for (const key of ['delivery', 'shipment', 'new', 'manual', 'upd', 'from']) next.delete(key);
-    // Карточка и форма перемещения и фильтры списка перемещений (t*) — свои у вкладки.
-    for (const key of ['transfer', 'newTransfer', 'tpage']) next.delete(key);
+    // Карточка и форма перемещения, страница и статус списка (t*) — свои у подвкладки;
+    // остальные его фильтры действуют на обеих, а при уходе с «Перемещений» снимаются.
+    for (const key of ['transfer', 'newTransfer', ...TRANSFER_TAB_KEYS]) next.delete(key);
     if (next.get('type') === 'transfer') {
       for (const key of OPERATIONS_TAB_KEYS) next.delete(key);
     } else {
-      for (const key of ['tsite', 'tdir', 'tq']) next.delete(key);
+      for (const key of TRANSFER_FILTER_KEYS) next.delete(key);
       applyOperationsTabMemory(next, {
         type: next.get('type') === 'shipment' ? 'shipment' : 'delivery',
         tab: next.get('tab') === 'accepted' ? 'accepted' : 'expected',
@@ -496,7 +499,7 @@ export default function OperationsPage() {
                   isTransfer ? (
                     awaitingApproval > 0 ? (
                       <Tag color="gold" style={{ marginInlineEnd: 0, marginLeft: 40 }}>
-                        Ждут вашего согласования: {awaitingApproval}
+                        Ждут вашего подтверждения: {awaitingApproval}
                       </Tag>
                     ) : null
                   ) : counters.data &&

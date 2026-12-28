@@ -623,7 +623,7 @@ export async function warehouseRoutes(rawApp: FastifyInstance): Promise<void> {
           'content-disposition',
           `attachment; filename="warehouse-balances.xlsx"; filename*=UTF-8''${encodeURIComponent('Шаблон остатков.xlsx')}`,
         )
-        .send(await uploadTemplate()),
+        .send(await uploadTemplate(app.db)),
   );
 
   /** Держатель для загрузки: МОЛ или подрядчик справочника, существует. */

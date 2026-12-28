@@ -8,6 +8,7 @@ import type { TransferCreate } from '@matcheck/contracts';
 import { customerCounterparties, responsiblePersons } from '../../db/schema.js';
 import type { transferItems, transfers } from '../../db/schema.js';
 import type { Db } from '../../db/client.js';
+import { holderRef } from '../warehouse/key.js';
 import { TransferError } from './errors.js';
 import { loadDraftMovements, type DraftLine, type DraftSides, type MovementRow } from './movements.js';
 
@@ -46,6 +47,23 @@ export function sidesOf(t: TransferRow): Sides {
     viaMolId: t.viaMolId,
     centralCustody: t.centralCustody,
   };
+}
+
+/** Держатель стороны — «mol:<id>» или «contractor:<id>»; у Центрального склада — null. */
+export function sideHolderOf(s: Sides, end: 'from' | 'to'): string | null {
+  const [kind, molId, contractorId] =
+    end === 'from'
+      ? [s.fromKind, s.fromMolId, s.fromContractorId]
+      : [s.toKind, s.toMolId, s.toContractorId];
+  if (kind === 'mol') return molId && holderRef({ kind, id: molId });
+  if (kind === 'contractor') return contractorId && holderRef({ kind, id: contractorId });
+  return null;
+}
+
+/** «Самому себе»: в «От кого» и «Кому» — один и тот же МОЛ или подрядчик. */
+export function isSelfTransfer(s: Sides): boolean {
+  const from = sideHolderOf(s, 'from');
+  return from !== null && from === sideHolderOf(s, 'to');
 }
 
 export const isSameSite = (s: { fromSiteId: string; toSiteId: string }): boolean =>

@@ -28,6 +28,12 @@ export const MEMBER_ROUTES: ReadonlySet<string> = new Set<string>([
   'POST /api/v1/transfers/preview',
   'PATCH /api/v1/transfers/:id',
   'POST /api/v1/transfers/:id/cancel',
+  // Направленные ему: подтвердить и отклонить (кто вправе — decisionRefusal в сервисе);
+  // чужой остаток в предпросмотре скрыт (preview.ts).
+  'POST /api/v1/transfers/:id/preview',
+  'POST /api/v1/transfers/:id/approve',
+  'POST /api/v1/transfers/:id/confirm',
+  'POST /api/v1/transfers/:id/reject',
   'POST /api/v1/transfers/:id/attachments',
   'DELETE /api/v1/transfers/:id/attachments/:attachmentId',
   'GET /api/v1/transfers/:id/attachments/:attachmentId/file',

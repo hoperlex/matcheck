@@ -274,6 +274,7 @@ suite('заявки «Пользователя» (реальный PostgreSQL)',
     expect(view.allowedActions).toEqual({
       edit: false,
       approve: false,
+      confirm: false,
       reject: false,
       cancel: false,
       correct: false,

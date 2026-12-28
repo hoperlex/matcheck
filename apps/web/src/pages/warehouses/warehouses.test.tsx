@@ -656,7 +656,7 @@ describe('строка со склада → тело заявки', () => {
       changes: [],
       lines: [{ lineNo: 1, status: 'not_enough', available: '236', sourceKey: profile.key, purpose: 'tolling_act', types: [], candidates: [] }],
     };
-    const send = () => screen.getByRole('button', { name: 'Отправить на согласование' }) as HTMLButtonElement;
+    const send = () => screen.getByRole('button', { name: 'Отправить' }) as HTMLButtonElement;
     show(true);
     expect(await screen.findByText('Доступно 236, указано 300')).toBeTruthy();
     expect(send().disabled).toBe(true);
@@ -683,7 +683,7 @@ describe('строка со склада → тело заявки', () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Отправить на согласование' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Отправить' }));
     await waitFor(() => expect(state.posts.some((p) => p.path === '/transfers')).toBe(true));
     const body = state.posts.find((p) => p.path === '/transfers')!.body as { items: Record<string, unknown>[] };
     expect(body.items[0]).toMatchObject({

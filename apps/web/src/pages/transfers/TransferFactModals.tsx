@@ -1,6 +1,6 @@
-// Окна действий по заявке на перемещение: «Согласовать», «Отметить отгрузку», «Отметить
-// прибытие», «Подтвердить приёмку» (на одном объекте — «Подтвердить передачу»),
-// «Привязать существующую», «Исправить количество», причина отклонения или отмены. id операции
+// Окна действий по заявке на перемещение: «Подтвердить» (на одном объекте — «Подтвердить
+// передачу», сразу с количеством), «Отметить отгрузку», «Отметить прибытие», «Подтвердить
+// приёмку», «Привязать существующую», «Исправить количество», причина отклонения или отмены. id операции
 // создаётся при открытии окна: повтор того же запроса (двойное нажатие, обрыв связи) не заводит
 // вторую отгрузку или приёмку.
 
@@ -18,7 +18,7 @@ import { TransferRoute, holderTitle } from './sides';
 import { likelyTripShipments, qtyDiff, transferNoDate } from './transferLabels';
 import { molGroups, useSideOptions } from './useSideOptions';
 
-export type FactKind = 'ship' | 'arrive' | 'receive' | 'link-shipment' | 'link-delivery';
+export type FactKind = 'ship' | 'arrive' | 'receive' | 'confirm' | 'link-shipment' | 'link-delivery';
 
 type QtyMap = Record<string, string | null>;
 
@@ -58,7 +58,10 @@ function CardChanges({ transfer, body }: { transfer: Transfer; body: TransferCar
     placeholderData: keepPreviousData,
   });
   const failure = previewFailure(q);
-  const short = (q.data?.lines ?? []).filter((l) => l.status === 'not_enough');
+  const lines = q.data?.lines ?? [];
+  const short = lines.filter((l) => l.status === 'not_enough');
+  const absent = lines.filter((l) => l.status === 'unknown');
+  const numbers = (list: typeof lines) => `${list.length > 1 ? 'строки' : 'строка'} ${list.map((l) => l.lineNo).join(', ')}`;
   return (
     <div style={{ marginTop: 16 }}>
       <Typography.Title level={5} style={{ marginTop: 0 }}>
@@ -69,14 +72,24 @@ function CardChanges({ transfer, body }: { transfer: Transfer; body: TransferCar
           type={transfer.sameSite ? 'error' : 'warning'}
           showIcon
           style={{ marginBottom: 8 }}
-          message={
-            transfer.sameSite
-              ? 'У отправителя не хватает материала — передать нельзя'
-              : 'У отправителя числится меньше — после приёмки у него останется минус'
+          message={`У отправителя числится меньше, чем указано — ${
+            transfer.sameSite ? 'столько передать нельзя' : 'после приёмки у него может остаться минус'
+          }`}
+          // Сколько именно, видит тот, кому открыты его остатки: получателю сервер число не отдаёт.
+          description={
+            short.every((l) => l.available === null)
+              ? numbers(short)
+              : short.map((l) => `строка ${l.lineNo}: доступно ${qtyRu(l.available ?? '0')}`).join('; ')
           }
-          description={short
-            .map((l) => `строка ${l.lineNo}: доступно ${qtyRu(l.available ?? '0')}`)
-            .join('; ')}
+        />
+      ) : null}
+      {absent.length ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 8 }}
+          message={absent.length > 1 ? 'У отправителя эти позиции не числятся' : 'У отправителя эта позиция не числится'}
+          description={numbers(absent)}
         />
       ) : null}
       <ChangesPreview
@@ -89,9 +102,44 @@ function CardChanges({ transfer, body }: { transfer: Transfer; body: TransferCar
   );
 }
 
+/** Держатель не известен только у МОЛ склада, которого автор оставил выбрать подтверждающему. */
+const needsMol = (t: Transfer) => t.movements.some((m) => m.to.holder === null || m.from.holder === null);
+
+function WarehouseMolField({
+  transfer: t,
+  value,
+  onChange,
+}: {
+  transfer: Transfer;
+  value: string | null;
+  onChange: (molId: string | null) => void;
+}) {
+  const site = t.to.site;
+  const options = useSideOptions(site.id);
+  const exclude = [t.from.mol && t.from.site.id === site.id ? `mol:${t.from.mol.id}` : null];
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <Typography.Text strong>МОЛ склада {site.code}</Typography.Text>
+      <SideSelect
+        ariaLabel="МОЛ склада"
+        placeholder="Кто принимает материал на склад"
+        style={{ maxWidth: 520, marginTop: 4, display: 'block' }}
+        value={value ? `mol:${value}` : null}
+        groups={molGroups(options.groups, exclude)}
+        loading={options.loading}
+        failed={options.failed}
+        onChange={(ref) => onChange(ref ? ref.slice(4) : null)}
+      />
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        Автор оставил выбор вам: на этого МОЛ запишется материал, пришедший на склад.
+      </Typography.Text>
+    </div>
+  );
+}
+
 /**
- * «Согласовать»: согласующий видит, что изменится и за кем останется материал. Если автор
- * оставил ему выбор МОЛ склада — без него согласовать нельзя.
+ * «Подтвердить» между объектами: видно, что изменится и за кем останется материал; дальше —
+ * отгрузка и приёмка. Если автор оставил выбор МОЛ склада — без него подтвердить нельзя.
  */
 export function ApproveModal({
   transfer: t,
@@ -106,11 +154,7 @@ export function ApproveModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const commandError = useCommandError(t.id);
-  // Держатель не известен только у МОЛ склада, которого не выбрали.
-  const needMol = t.movements.some((m) => m.to.holder === null || m.from.holder === null);
-  const site = t.to.site;
-  const options = useSideOptions(needMol ? site.id : undefined);
-  const exclude = [t.from.mol && t.from.site.id === site.id ? `mol:${t.from.mol.id}` : null];
+  const needMol = needsMol(t);
   const choice = molId ? { toMolId: molId } : {};
 
   const submit = async () => {
@@ -118,7 +162,7 @@ export function ApproveModal({
     setError(null);
     try {
       onDone(await transfersApi.approve(t.id, { ...choice, version: t.version }));
-      message.success('Заявка согласована');
+      message.success('Подтверждено — заявка согласована');
     } catch (err) {
       setError(commandError(err));
     } finally {
@@ -130,9 +174,9 @@ export function ApproveModal({
     <Modal
       open
       {...WORK_MODAL}
-      title={`Согласовать перемещение ${transferNoDate(t)}`}
+      title={`Подтвердить перемещение ${transferNoDate(t)}`}
       footer={footerWithError(error)}
-      okText="Согласовать"
+      okText="Подтвердить"
       okButtonProps={{ disabled: needMol && !molId }}
       cancelText="Отмена"
       confirmLoading={busy}
@@ -147,30 +191,13 @@ export function ApproveModal({
       {t.centralCustody ? (
         <Typography.Paragraph style={{ marginBottom: 8 }}>{custodyText(t)}</Typography.Paragraph>
       ) : null}
-      {needMol ? (
-        <div style={{ marginBottom: 8 }}>
-          <Typography.Text strong>МОЛ склада {site.code}</Typography.Text>
-          <SideSelect
-            ariaLabel="МОЛ склада"
-            placeholder="Кто принимает материал на склад"
-            style={{ maxWidth: 520, marginTop: 4, display: 'block' }}
-            value={molId ? `mol:${molId}` : null}
-            groups={molGroups(options.groups, exclude)}
-            loading={options.loading}
-            failed={options.failed}
-            onChange={(ref) => setMolId(ref ? ref.slice(4) : null)}
-          />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            Автор оставил выбор вам: на этого МОЛ запишется материал, пришедший на склад.
-          </Typography.Text>
-        </div>
-      ) : null}
+      {needMol ? <WarehouseMolField transfer={t} value={molId} onChange={setMolId} /> : null}
       <CardChanges transfer={t} body={choice} />
     </Modal>
   );
 }
 
-/** «Остаётся за ООО "КС"…» / «Передаётся СУ-10…» — в карточке и окне согласования. */
+/** «Остаётся за ООО "КС"…» / «Передаётся СУ-10…» — в карточке и окне подтверждения. */
 export function custodyText(t: Transfer): string {
   const owners = [
     ...new Set(
@@ -266,7 +293,7 @@ function QtyTable({
   onChange: (next: QtyMap) => void;
   reference?: (i: TransferItem) => string | null;
   factTitle?: string;
-  /** Не больше заявленного: на одном объекте согласовали именно столько. */
+  /** Не больше заявленного: на одном объекте просили именно столько. */
   capped?: boolean;
 }) {
   return (
@@ -378,8 +405,11 @@ export function TransferFactModal({
   onLinkShipment?: (shipmentId: string | null) => void;
 }) {
   const opId = useMemo(() => crypto.randomUUID(), []);
-  // На одном объекте передают то, что согласовали, — заявленное уже подставлено.
-  const handover = kind === 'receive' && transfer.sameSite;
+  // На одном объекте передают то, что заявлено, — количество уже подставлено.
+  const handover = kind === 'confirm' || (kind === 'receive' && transfer.sameSite);
+  const needMol = kind === 'confirm' && needsMol(transfer);
+  const [molId, setMolId] = useState<string | null>(null);
+  const choice = molId ? { toMolId: molId } : {};
   const [qty, setQty] = useState<QtyMap>(() =>
     handover ? Object.fromEntries(transfer.items.map((i) => [i.id, i.qty])) : {},
   );
@@ -431,6 +461,14 @@ export function TransferFactModal({
         card = await transfersApi.ship(transfer.id, { shipmentId: opId, ...header, items: linesOf(transfer.items, qty) });
       } else if (kind === 'arrive') {
         card = await transfersApi.arrive(transfer.id, { deliveryId: opId, ...header });
+      } else if (kind === 'confirm') {
+        card = await transfersApi.confirm(transfer.id, {
+          deliveryId: opId,
+          version: transfer.version,
+          ...choice,
+          comment: header.comment,
+          items: linesOf(transfer.items, qty),
+        });
       } else if (kind === 'receive') {
         card = await transfersApi.receive(transfer.id, {
           deliveryId: opId,
@@ -446,7 +484,7 @@ export function TransferFactModal({
         }
         card = await transfersApi.link(transfer.id, { side: linkSide!, operationId: picked });
       }
-      message.success('Сохранено');
+      message.success(handover ? 'Передача подтверждена' : 'Сохранено');
       onDone(card);
     } catch (err) {
       setError(commandError(err));
@@ -459,9 +497,14 @@ export function TransferFactModal({
     ship: 'Отметить отгрузку',
     arrive: 'Отметить прибытие',
     receive: handover ? 'Подтвердить передачу' : 'Подтвердить приёмку',
+    confirm: 'Подтвердить передачу',
     'link-shipment': 'Привязать оформленную отгрузку',
     'link-delivery': 'Привязать оформленную приёмку',
   }[kind];
+
+  const receiving = kind === 'receive' || kind === 'confirm';
+  const unchecked = transfer.items.some((i) => qty[i.id] == null);
+  const nothing = !unchecked && transfer.items.every((i) => Number(qty[i.id]) === 0);
 
   const allByRequest = () => setQty(Object.fromEntries(transfer.items.map((i) => [i.id, i.qty])));
   const allByShipment = () =>
@@ -484,7 +527,8 @@ export function TransferFactModal({
         ) : null,
       )}
       onCancel={onClose}
-      okText={kind === 'receive' ? 'Подтвердить' : kind.startsWith('link') ? 'Привязать' : 'Сохранить'}
+      okButtonProps={{ disabled: handover && (unchecked || nothing || (needMol && !molId)) }}
+      okText={receiving ? 'Подтвердить' : kind.startsWith('link') ? 'Привязать' : 'Сохранить'}
       cancelText="Отмена"
       confirmLoading={busy}
       onOk={() => void submit()}
@@ -526,10 +570,14 @@ export function TransferFactModal({
       ) : (
         <>
           {handover ? (
-            <Typography.Paragraph>
+            <Typography.Paragraph style={{ marginBottom: 8 }}>
               <TransferRoute t={transfer} />
             </Typography.Paragraph>
           ) : null}
+          {kind === 'confirm' && transfer.centralCustody ? (
+            <Typography.Paragraph style={{ marginBottom: 8 }}>{custodyText(transfer)}</Typography.Paragraph>
+          ) : null}
+          {needMol ? <WarehouseMolField transfer={transfer} value={molId} onChange={setMolId} /> : null}
           {/* Одной строкой; на узком экране поля переносятся. */}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
             {handover ? null : (
@@ -559,7 +607,9 @@ export function TransferFactModal({
                   </Button>
                 ) : null}
                 <Typography.Text type="secondary">
-                  {handover
+                  {nothing && handover
+                    ? `Чтобы ничего не принимать, ${kind === 'confirm' ? 'закройте окно и нажмите «Отклонить»' : 'отмените заявку'}`
+                    : handover
                     ? 'Передали меньше — исправьте количество: остаток снова будет доступен отправителю'
                     : `Пусто — не сверено${kind === 'receive' ? ' (подтвердить нельзя)' : ''}, 0 — позиции нет`}
                 </Typography.Text>
@@ -572,7 +622,7 @@ export function TransferFactModal({
                 factTitle={handover ? 'Передать' : undefined}
                 capped={handover}
               />
-              {kind === 'receive' && changes.length ? (
+              {receiving && changes.length ? (
                 <Alert
                   type="warning"
                   showIcon
@@ -581,8 +631,8 @@ export function TransferFactModal({
                   description={changes.map(({ i, diff }) => `${i.nameRaw}: ${i.qty} → ${qty[i.id]} (${diff})`).join('; ')}
                 />
               ) : null}
-              {kind === 'receive' ? (
-                <CardChanges transfer={transfer} body={{ items: linesOf(transfer.items, qty) }} />
+              {receiving ? (
+                <CardChanges transfer={transfer} body={{ ...choice, items: linesOf(transfer.items, qty) }} />
               ) : null}
             </>
           ) : (

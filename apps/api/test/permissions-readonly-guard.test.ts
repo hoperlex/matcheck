@@ -25,6 +25,10 @@ type OverrideRow = {
   canReview: boolean;
 };
 
+/** Решения по заявке открыты «Мониторингу» (25.12.2026), остальное — нет. */
+const TRANSFER_DECISIONS = ['preview', 'approve', 'confirm', 'reject'];
+const TRANSFER_CLOSED = ['correct', 'revoke', 'cancel'];
+
 const ORIGINAL_ENV = { ...process.env };
 let app: FastifyInstance | undefined;
 
@@ -89,6 +93,9 @@ async function buildApp(opts: {
   }));
   instance.post('/api/v1/delivery-groups', async () => ({ ok: 'group-compose' }));
   instance.post('/api/v1/delivery-groups/leave', async () => ({ ok: 'group-leave' }));
+  for (const action of [...TRANSFER_DECISIONS, ...TRANSFER_CLOSED]) {
+    instance.post(`/api/v1/transfers/:id/${action}`, async () => ({ ok: action }));
+  }
   instance.delete('/api/v1/delivery-groups/:id', async () => ({ ok: 'group-dissolve' }));
   instance.patch('/api/v1/deliveries/:id/flags', async () => ({ ok: 'flags' }));
   instance.post('/api/v1/deliveries', async () => ({ ok: 'upsert' }));
@@ -119,6 +126,18 @@ const send = (
   method: 'POST' | 'PATCH' | 'GET' | 'DELETE',
   url: string,
 ) => instance.inject({ method, url, payload: method === 'GET' ? undefined : {} });
+
+describe.each(['0', '1'] as const)('перемещения и «Мониторинг», PERMISSIONS_ENFORCE=%s', (enforce) => {
+  it('подтверждает и отклоняет; не создаёт, не правит, не исправляет и не отменяет', async () => {
+    app = await buildApp({ role: 'monitor', enforce });
+    for (const a of TRANSFER_DECISIONS) {
+      expect((await send(app, 'POST', `/api/v1/transfers/1/${a}`)).statusCode, a).toBe(200);
+    }
+    for (const a of TRANSFER_CLOSED) {
+      expect((await send(app, 'POST', `/api/v1/transfers/1/${a}`)).statusCode, a).toBe(403);
+    }
+  });
+});
 
 describe('при выключенном флаге гард ведёт себя ровно как прежде', () => {
   it('монитору разрешены проверка, «Диспетчер» и признак приёмки', async () => {

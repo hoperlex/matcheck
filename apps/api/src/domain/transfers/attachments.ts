@@ -22,6 +22,7 @@ import { appendTransferEvent } from './events.js';
 import {
   DECIDERS,
   TransferError,
+  isSelfApproved,
   lockTransfer,
   type CommandResult,
   type DbOrTx,
@@ -215,7 +216,7 @@ export async function removeAttachment(
       if (a.uploadedByUserId !== actor.id) {
         throw new TransferError(403, 'forbidden', 'Удалить можно только свой файл');
       }
-      if (t.approvedAt !== null) {
+      if (t.approvedAt !== null && !isSelfApproved(t)) {
         throw new TransferError(409, 'transfer_approved', 'Заявку уже согласовали — файл не удалить');
       }
     }

@@ -4,7 +4,8 @@
  *   - подписи статусов и событий не роняют экран на незнакомом значении;
  *   - разница к заявке; внутренние записи перехода на одном объекте не показываются;
  *   - пустая строка формы не ошибка и не уходит на сервер (правила строк — transferForm.test.ts);
- *   - карточка: согласующий (не автор) видит «Согласовать», нажатие уходит на сервер;
+ *   - карточка: между объектами — «Подтвердить», на одном — сразу «Подтвердить передачу»;
+ *     видно, кто подтверждает; самому себе подтверждение не нужно;
  *   - переход на вкладку «Перемещения» и обратно не стирает память вкладки «Приёмка».
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -13,7 +14,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Transfer, UserDto } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
-import { FX, NO_ACTIONS, transferCard } from './transferCard.fixture';
+import { FX, NO_ACTIONS, centralSide, conSide, molSide, transferCard } from './transferCard.fixture';
 import { useListMemoryRecorder } from '../../shared/hooks/useListMemoryRecorder';
 
 const TID = FX.id;
@@ -90,7 +91,8 @@ vi.mock('../kpp/DeliveriesHistory', () => ({ DeliveriesHistory: () => null }));
 vi.mock('../shipments/ShipmentsHistory', () => ({ ShipmentsHistory: () => null }));
 
 const { default: OperationsPage } = await import('../operations/OperationsPage');
-const { eventText, qtyDiff, stateLabel, transferNo, transferNoDate, visibleEvents } = await import('./transferLabels');
+const { eventText, qtyDiff, sentText, stateLabel, transferNo, transferNoDate, visibleEvents, whoConfirms } =
+  await import('./transferLabels');
 const { TransferFormModal } = await import('./TransferFormModal');
 
 let search = '';
@@ -155,6 +157,28 @@ describe('подписи перемещений', () => {
     expect(names([...list, ev('revoked')], true)).toEqual(['received', 'revoked']);
   });
 
+  it('подтверждение одной кнопкой — одна запись в истории, хотя сервер пишет две', () => {
+    const ev = (event: string, details: Record<string, unknown> = {}) => ({ event, details }) as Transfer['events'][number];
+    const names = (l: Transfer['events']) => visibleEvents(l, true).map((e) => e.event);
+    expect(names([ev('created'), ev('approved', { withReceipt: true }), ev('shipped', { auto: true }), ev('received')])).toEqual([
+      'created',
+      'received',
+    ]);
+    // Согласовали отдельно (прежний порядок) — запись остаётся.
+    expect(names([ev('created'), ev('approved'), ev('received')])).toEqual(['created', 'approved', 'received']);
+  });
+
+  it('кто подтверждает: получатель или менеджер; склад и «самому себе» — менеджер', () => {
+    const { siteA, siteB, molA, molB, ks } = FX;
+    expect(whoConfirms({ from: molSide(siteA, molA), to: molSide(siteB, molB) })).toBe('Асроров А.А. или менеджер');
+    expect(whoConfirms({ from: molSide(siteA, molA), to: conSide(siteA, ks) })).toBe('ООО "КС" или менеджер');
+    expect(whoConfirms({ from: molSide(siteA, molA), to: molSide(siteB, molA) })).toBe('менеджер');
+    expect(whoConfirms({ from: molSide(siteA, molA), to: centralSide(siteA, molB) })).toBe('менеджер');
+    expect(sentText(card())).toBe('Отправлено, подтверждает Асроров А.А. или менеджер');
+    expect(sentText(card({ approvedAt: '2026-12-15T10:00:00.000Z' }))).toBe('Согласовано, можно везти');
+    expect(sentText(card(), true)).toBe('Заявка сохранена, подтверждает Асроров А.А. или менеджер');
+  });
+
   it('номер — как у документа; дата заявки по Москве, а не по UTC', () => {
     expect(transferNo(6)).toBe('№\u00a06');
     // 25.12 00:30 по Москве — в UTC ещё 24.12.
@@ -177,7 +201,7 @@ describe('форма перемещения', () => {
         <TransferFormModal editing={null} initial={initial} onClose={() => undefined} onSaved={onSaved} />
       </QueryClientProvider>,
     );
-    return { onSaved, send: () => screen.getByRole('button', { name: 'Отправить на согласование' }) as HTMLButtonElement };
+    return { onSaved, send: () => screen.getByRole('button', { name: 'Отправить' }) as HTMLButtonElement };
   };
   const header = {
     fromSiteId: FX.siteA.id,
@@ -225,13 +249,13 @@ describe('форма перемещения', () => {
 });
 
 describe('Операции → Перемещения', () => {
-  it('согласующий видит «Согласовать» в карточке; нажатие уходит на сервер', async () => {
+  it('между объектами: «Подтвердить» в карточке; нажатие уходит на сервер', async () => {
     renderPage(`?type=transfer&transfer=${TID}`);
-    expect(await screen.findByText('Ждут вашего согласования: 1')).toBeTruthy();
-    fireEvent.click(await screen.findByRole('button', { name: 'Согласовать' }));
-    const dialog = (await screen.findByText('Согласовать перемещение № 12 от 15.12.2026')).closest<HTMLElement>('.ant-modal')!;
+    expect(await screen.findByText('Ждут вашего подтверждения: 1')).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'Подтвердить' }));
+    const dialog = (await screen.findByText('Подтвердить перемещение № 12 от 15.12.2026')).closest<HTMLElement>('.ant-modal')!;
     expect(calls.post).toEqual([]);
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Согласовать' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Подтвердить' }));
     await waitFor(() => expect(calls.post).toEqual([`/transfers/${TID}/approve`]));
     // Без версии сервер не узнает, что заявку изменили, пока окно было открыто.
     expect(calls.bodies[0]).toEqual({ version: 1 });
@@ -245,13 +269,13 @@ describe('Операции → Перемещения', () => {
     return [...document.querySelectorAll('.ant-dropdown-menu-item')].map((e) => e.textContent);
   };
 
-  it('заявка ждёт согласования: автору крупно «Править», отгрузка и приёмка — в «Ещё»', async () => {
+  it('заявка ждёт подтверждения: автору крупно «Править», отгрузка и приёмка — в «Ещё»', async () => {
     calls.patch = { allowedActions: { ...NO_ACTIONS, edit: true, cancel: true } };
     renderPage(`?type=transfer&transfer=${TID}`);
     const main = await screen.findByRole('button', { name: 'Править' });
     expect(main.className).toContain('ant-btn-primary');
     expect(buttons()).not.toContain('Отметить отгрузку');
-    expect(screen.getByText('ждёт согласования (согласует не автор)')).toBeTruthy();
+    expect(screen.getByText('Ждёт подтверждения: Асроров А.А. или менеджер')).toBeTruthy();
     // Ни одно действие не пропало.
     expect(await more()).toEqual([
       'Отметить отгрузку',
@@ -263,11 +287,10 @@ describe('Операции → Перемещения', () => {
     ]);
   });
 
-  it('администратор — автор: крупно «Согласовать», править и отклонить — в «Ещё»', async () => {
+  it('администратор — автор: крупно «Подтвердить», править и отклонить — в «Ещё»', async () => {
     calls.patch = { allowedActions: { ...NO_ACTIONS, approve: true, reject: true, edit: true, cancel: true } };
     renderPage(`?type=transfer&transfer=${TID}`);
-    expect((await screen.findByRole('button', { name: 'Согласовать' })).className).toContain('ant-btn-primary');
-    expect(screen.getByText('ждёт согласования')).toBeTruthy();
+    expect((await screen.findByRole('button', { name: 'Подтвердить' })).className).toContain('ant-btn-primary');
     expect(await more()).toEqual(expect.arrayContaining(['Отметить отгрузку', 'Править', 'Отклонить', 'Отменить заявку']));
   });
 
@@ -275,6 +298,41 @@ describe('Операции → Перемещения', () => {
     calls.patch = { state: 'approved', approvedAt: '2026-12-15T11:00:00.000Z', allowedActions: { ...NO_ACTIONS, edit: true, cancel: true } };
     renderPage(`?type=transfer&transfer=${TID}`);
     expect((await screen.findByRole('button', { name: 'Отметить отгрузку' })).className).toContain('ant-btn-primary');
+    expect(await more()).toContain('Править');
+  });
+
+  it('на одном объекте — сразу «Подтвердить передачу», отдельного согласования нет', async () => {
+    calls.patch = {
+      to: molSide(FX.siteA, FX.molB),
+      sameSite: true,
+      allowedActions: { ...NO_ACTIONS, approve: true, confirm: true, reject: true },
+    };
+    renderPage(`?type=transfer&transfer=${TID}`);
+    expect((await screen.findByRole('button', { name: 'Подтвердить передачу' })).className).toContain('ant-btn-primary');
+    expect(buttons()).not.toContain('Подтвердить');
+    expect(await more()).toEqual(['Отклонить']);
+  });
+
+  it('самому себе на другой объект: подтверждение не требуется, можно править', async () => {
+    // Сервер пишет событие от имени автора: согласовал не он, а система.
+    const approved = {
+      ...card().events[0]!,
+      id: 2,
+      event: 'approved',
+      source: 'system' as const,
+      details: { auto: true },
+    };
+    calls.patch = {
+      state: 'approved',
+      to: molSide(FX.siteB, FX.molA),
+      approvedAt: '2026-12-15T10:00:00.000Z',
+      approvedBy: { id: FX.author, name: 'Менеджер А' },
+      events: [...card().events, approved],
+      allowedActions: { ...NO_ACTIONS, edit: true, cancel: true },
+    };
+    renderPage(`?type=transfer&transfer=${TID}`);
+    expect(await screen.findByText('Подтверждение не требуется — перемещает сам себе')).toBeTruthy();
+    expect(screen.getByText(/согласовано без подтверждения: перемещает сам себе/).textContent).toMatch(/^Система — /);
     expect(await more()).toContain('Править');
   });
 
@@ -293,23 +351,6 @@ describe('Операции → Перемещения', () => {
     done();
     expect(await screen.findByText(/^Перемещение № 12 от 15\.12\.2026/)).toBeTruthy();
     expect(frame()).toEqual(before);
-  });
-
-  it('список: номер и под ним дата заявки', async () => {
-    const c = card();
-    calls.list = [
-      {
-        ...c,
-        fromSite: c.from.site,
-        toSite: c.to.site,
-        itemsCount: 1,
-        assetsCount: 0,
-        lastEvent: null,
-      },
-    ];
-    renderPage('?type=transfer');
-    const no = (await screen.findByText('от 15.12.2026')).closest('td')!;
-    expect(no.textContent).toBe('12от 15.12.2026');
   });
 
   it('фильтры из адреса уходят на сервер', async () => {

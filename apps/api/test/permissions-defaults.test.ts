@@ -106,7 +106,11 @@ describe('дефолтная матрица == сегодняшние права
         // legacy-для-своей-роли даёт пустой список: для неё этот маршрут тоже
         // выведен из-под матрицы. static/dynamic/in-handler дают все пары,
         // которые маршрут может потребовать.
-        for (const { page, action } of coveredCells(r, role)) {
+        const cells = coveredCells(r, role);
+        // anyOf: маршрут пускает с любой ячейкой — доступ цел, если есть хотя бы одна.
+        const anyOf = rule.kind === 'in-handler' && rule.anyOf;
+        if (anyOf && cells.some((c) => DEFAULT_MATRIX[role][c.page][c.action])) continue;
+        for (const { page, action } of cells) {
           if (!DEFAULT_MATRIX[role][page][action]) {
             lost.push(`${role} теряет ${page}:${action} (${routeKey(r.method, r.url)})`);
           }

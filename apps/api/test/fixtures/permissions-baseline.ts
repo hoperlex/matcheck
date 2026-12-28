@@ -251,6 +251,11 @@ export const RUNTIME_RULE_COVERAGE: Record<string, { page: PageId; action: PageA
     { page: 'operations.shipments', action: 'view' },
     { page: 'operations.deliveries', action: 'view' },
   ],
+  // «Что изменится» — любому из двух прав: подтвердить заявку или принять груз.
+  'POST /api/v1/transfers/:id/preview': [
+    { page: 'operations.transfers', action: 'review' },
+    { page: 'operations.deliveries', action: 'create' },
+  ],
   'POST /api/v1/transfers/:id/link': [
     { page: 'operations.shipments', action: 'edit' },
     { page: 'operations.deliveries', action: 'edit' },

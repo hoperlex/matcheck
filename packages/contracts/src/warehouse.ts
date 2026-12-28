@@ -587,16 +587,19 @@ export const WarehouseUploadParseRowSchema = z.object({
   siteId: z.string().uuid().nullable(),
   siteCode: z.string(),
   nameRaw: z.string(),
+  /** Код из справочника; не нашлась (unitError) — как написана в файле. */
   unit: z.string(),
-  /** Единица нашлась в справочнике (иначе — как в файле, с предупреждением). */
-  unitKnown: z.boolean(),
+  /**
+   * Что не так с единицей; null — нашлась в справочнике. Та же строка есть и в errors:
+   * форма снимает её, когда единицу выбрали, а остальные ошибки строки оставляет.
+   */
+  unitError: z.string().nullable(),
   qty: z.string().nullable(),
   itemKind: ItemKindSchema,
   inventoryNumber: z.string().nullable(),
   serialNumber: z.string().nullable(),
   purpose: DeliveryPurposeSchema.nullable(),
   errors: z.array(z.string()),
-  warnings: z.array(z.string()),
 });
 export type WarehouseUploadParseRow = z.infer<typeof WarehouseUploadParseRowSchema>;
 

@@ -2,8 +2,10 @@
 // функциями, что потом проводят передачу (movements.ts, stock.ts и книга «Складов»), и
 // ничего не пишет.
 //
-// Чужой остаток показывается только тем, кому открыты «Склады» (админ, менеджер):
-// «Пользователь» видит свой, инспектор — только сколько прибавится и убавится.
+// Чужой остаток показывается только тем, кому открыты «Склады» (админ, менеджер,
+// «Мониторинг»): «Пользователь» видит свой, инспектор — только сколько прибавится и
+// убавится. То же и по строкам: получателю уходит «не хватает» или «не числится», но не
+// сколько есть у отправителя.
 
 import type {
   TransferCardPreview,
@@ -23,8 +25,8 @@ import {
   bodyOfRow,
   loadFacts,
   normalizeBody,
+  seesStockOf,
   stockLines,
-  transferHolderScope,
   transferRowFor,
   validateBody,
   type NormalizedBody,
@@ -155,23 +157,19 @@ async function build(
       : Promise.resolve([]),
   ]);
 
-  const scope = transferHolderScope(actor);
-  const own = scope && scope !== 'none' ? `${scope.kind}:${scope.id}` : null;
   const seesBalance = (holder: string | null) =>
-    start !== null &&
-    holder !== null &&
-    (actor.role === 'admin' || actor.role === 'manager' || holder === own);
+    start !== null && holder !== null && seesStockOf(actor, holder);
 
   return {
     sameSite: isSameSite(body.sides),
     lines: stock.map((s, i) => ({
       lineNo: i + 1,
       status: s.status,
-      available: s.available,
+      available: seesBalance(lines[i]!.holder) ? s.available : null,
       sourceKey: s.bound?.sourceKey ?? null,
       purpose: s.bound?.purpose ?? null,
       types: s.types,
-      candidates: s.candidates,
+      candidates: seesBalance(lines[i]!.holder) ? s.candidates : [],
     })),
     changes: list
       .sort((a, b) => a.lineNo - b.lineNo || a.qty - b.qty)

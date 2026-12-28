@@ -17,8 +17,8 @@ import {
 } from '@matcheck/contracts';
 import type { Db } from '../../db/client.js';
 import type { DbOrTx } from '../transfers/service.js';
-import { canonQty } from '../transfers/service.js';
-import { cellText, norm, parseKind, parseQty, unitResolver } from '../transfers/items-import.js';
+import { canonQty, unknownUnits } from '../transfers/service.js';
+import { addUnitList, cellText, norm, parseKind, parseQty, unitResolver } from '../transfers/items-import.js';
 import { holderRef, mskDayEnd, mskDayOf, mskDayStart, mskToday, type HolderRef } from './key.js';
 import { loadHolderNames, loadPositions } from './ledger.js';
 
@@ -51,11 +51,12 @@ const COLUMNS = [
 ] as const;
 type ColKey = (typeof COLUMNS)[number]['key'];
 
-export async function uploadTemplate(): Promise<Buffer> {
+export async function uploadTemplate(db: Db): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Остатки', { views: [{ state: 'frozen', ySplit: 1 }] });
   ws.columns = COLUMNS.map((c) => ({ header: c.header, key: c.key, width: c.width }));
   ws.getRow(1).font = { bold: true };
+  await addUnitList(db, wb, ws, 'unit', WAREHOUSE_UPLOAD_MAX_ROWS);
   const help = wb.addWorksheet('Как заполнить');
   help.columns = [{ header: 'Правило', key: 'r', width: 110 }];
   help.getRow(1).font = { bold: true };
@@ -64,7 +65,7 @@ export async function uploadTemplate(): Promise<Buffer> {
     'Загрузка заменяет все его остатки целиком: объекты и позиции, которых нет в файле, станут нулём.',
     'Одна строка — одна позиция. Пустые строки пропускаются. Не больше 5000 строк.',
     'Объект — код объекта, как в справочнике (Д56, ПРИМ14…). Наименование, Ед. и Кол-во обязательны.',
-    'Единица — лучше как в справочнике (шт, м, м², т, пог.м…); другая сохранится как написана.',
+    'Единица — из списка в столбце «Ед.». Нужной нет — её добавляют в «Справочники → Ед-ы изм.».',
     'Тип: «материал» (по умолчанию) или «ОС» — оборудование: одна строка на экземпляр, количество 1.',
     `Признак (необязательно): ${Object.values(DELIVERY_PURPOSE_LABELS).join(', ')}.`,
   ]) {
@@ -156,15 +157,17 @@ export async function parseUploadXlsx(
       throw new WarehouseError(400, 'too_many_rows', `Не больше ${WAREHOUSE_UPLOAD_MAX_ROWS} строк в одной загрузке`);
     }
     const errors: string[] = [];
-    const warnings: string[] = [];
     const site = siteColumn ? (siteRaw ? siteByCode.get(norm(siteRaw)) : defaultSite) : defaultSite;
     if (!site) errors.push(siteRaw ? `Объект «${siteRaw}» не найден` : 'Нет объекта');
     if (!name) errors.push('Нет наименования');
     if (name.length > 500) errors.push('Наименование длиннее 500 символов');
     const unitCode = resolveUnit(unitRaw);
-    if (!unitRaw) errors.push('Нет единицы');
-    else if (unitRaw.length > 16) errors.push('Единица длиннее 16 символов');
-    else if (!unitCode) warnings.push(`Единица «${unitRaw}» не из справочника — сохранится как написана`);
+    const unitError = !unitRaw
+      ? 'Нет единицы'
+      : unitCode
+        ? null
+        : `Единица «${unitRaw}» не из справочника — выберите из списка`;
+    if (unitError) errors.push(unitError);
     const kind = parseKind(kindRaw);
     if (!kind) errors.push(`Тип «${kindRaw}»: укажите «материал» или «ОС»`);
     let qty: string | null;
@@ -186,14 +189,13 @@ export async function parseUploadXlsx(
       siteCode: site?.code ?? siteRaw,
       nameRaw: name,
       unit: unitCode ?? unitRaw,
-      unitKnown: unitCode !== null,
+      unitError,
       qty,
       itemKind: kind ?? 'material',
       inventoryNumber: inv || null,
       serialNumber: serial || null,
       purpose,
       errors,
-      warnings,
     });
   }
 
@@ -266,16 +268,17 @@ export function uploadRequestHash(h: HolderRef, input: WarehouseUploadCreate): s
 }
 
 /**
- * Проверки загрузки до записи: держатель, начало учёта, дата, ОС = 1, объекты.
- * allowArchivedSites — только для разового импорта из 1С (решение владельца 22.12.2026:
- * остатки на архивных объектах грузятся, как в 1С); ручная загрузка — только активные.
+ * Проверки загрузки до записи: держатель, начало учёта, дата, ОС = 1, объекты, единицы.
+ * asInOnec — только для разового импорта из 1С (решение владельца 22.12.2026: остатки
+ * грузятся, как в 1С): объекты и в архиве, единицы и не из справочника («набор»). Ручная
+ * загрузка — только действующие объекты и единицы.
  */
 export async function validateUpload(
-  ex: Exec,
+  ex: DbOrTx,
   h: HolderRef,
   input: WarehouseUploadCreate,
   start: Date | null,
-  opts: { allowArchivedSites?: boolean } = {},
+  opts: { asInOnec?: boolean } = {},
 ): Promise<void> {
   holderColumns(h);
   if (!start) throw new WarehouseError(409, 'not_started', 'Учёт ещё не начат — сначала задайте дату начала учёта');
@@ -295,11 +298,15 @@ export async function validateUpload(
     const found = await rows<{ id: string }>(
       ex,
       sql`SELECT id FROM sites WHERE id = ANY(${sql.param(siteIds)}::uuid[])
-            ${opts.allowArchivedSites ? sql`` : sql`AND is_active`}`,
+            ${opts.asInOnec ? sql`` : sql`AND is_active`}`,
     );
     if (found.length !== siteIds.length) {
       throw new WarehouseError(400, 'site_not_found', 'Объект строки не найден или в архиве');
     }
+  }
+  const unknown = opts.asInOnec ? [] : await unknownUnits(ex, input.rows.map((r) => r.unit));
+  if (unknown.length) {
+    throw new WarehouseError(400, 'unknown_unit', `Единица не из справочника: ${unknown.join(', ')}`);
   }
 }
 
@@ -358,6 +365,13 @@ export async function saveUpload(
   actorId: string,
   start: Date | null,
 ): Promise<{ id: string; changed: boolean }> {
+  // Повтор уже сохранённой загрузки (ответ не дошёл) — та же загрузка, даже если с тех пор
+  // объект ушёл в архив или единицу выключили: проверяется только новое.
+  const [saved] = await rows<{ request_hash: string }>(
+    db,
+    sql`SELECT request_hash FROM warehouse_uploads WHERE id = ${input.id}`,
+  );
+  if (saved && saved.request_hash === uploadRequestHash(h, input)) return { id: input.id, changed: false };
   await validateUpload(db, h, input, start);
   return db.transaction((tx) => writeUploadTx(tx, h, input, actorId));
 }

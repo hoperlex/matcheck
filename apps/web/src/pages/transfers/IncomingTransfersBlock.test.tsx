@@ -53,7 +53,7 @@ describe('блок входящих перемещений', () => {
     expect(await screen.findByText('Ожидаемые перемещения')).toBeTruthy();
     const nums = screen.getAllByText(/^№\s\d+$/).map((e) => e.textContent);
     expect(nums).toEqual(['№\u00a011', '№\u00a012']);
-    expect(screen.getByText('не согласовано — принять можно')).toBeTruthy();
+    expect(screen.getByText('не подтверждено — принять можно')).toBeTruthy();
     expect(state.queries[0]).toMatchObject({ siteId: 'b', direction: 'incoming', bucket: 'active' });
   });
 

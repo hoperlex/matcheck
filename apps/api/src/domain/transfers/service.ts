@@ -7,6 +7,8 @@
 // события: создание — по id заявки и хешу исходного запроса, решения — по уже
 // стоящей отметке, правка — по совпадению содержимого.
 //
+// Кто подтверждает и отклоняет — decisionRefusal; «самому себе» — needsNoDecision.
+//
 // Скоуп: инспектор видит заявки своего объекта (откуда или куда), наблюдатель —
 // своих объектов, остальные роли — все. Чужая заявка выглядит как несуществующая.
 
@@ -62,6 +64,8 @@ import {
   legacyOwnerOf,
   lineOf,
   resolveSides,
+  isSelfTransfer,
+  sideHolderOf,
   sidesFromInput,
   sidesOf,
   type ResolvedSides,
@@ -72,11 +76,12 @@ import {
   assertUnambiguous,
   evaluateStock,
   lockStock,
+  type SeesHolder,
   type StockLine,
   type StockResult,
 } from './stock.js';
 import { loadHolderNames } from '../warehouse/ledger.js';
-import { parseHolder } from '../warehouse/key.js';
+import { holderRef, parseHolder } from '../warehouse/key.js';
 import { LINKED_KIND } from '../warehouse/member-options.js';
 
 export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -171,12 +176,92 @@ async function accessTo(db: DbOrTx, actor: TransferActor, t: TransferRow): Promi
 
 export const DECIDERS: ReadonlySet<AuthUser['role']> = new Set(['admin', 'manager']);
 
+/** Подтверждают и отклоняют любую чужую заявку; исправить и отменить передачу — DECIDERS. */
+const APPROVER_ROLES: ReadonlySet<AuthUser['role']> = new Set([...DECIDERS, 'monitor']);
+
+/** Держатель «Пользователя»; у остальных ролей — null: они заявкой не ограничены. */
+function memberHolder(actor: TransferActor): string | null {
+  const scope = transferHolderScope(actor);
+  return scope && scope !== 'none' ? holderRef(scope) : null;
+}
+
 /**
- * Согласует и отклоняет не автор; администратор — и свои заявки (решение владельца 25.12.2026).
- * Одно правило для кнопок карточки и для самих действий, чтобы они не разошлись.
+ * Почему этому пользователю нельзя подтвердить или отклонить заявку; null — можно
+ * (решения владельца 25.12.2026). Администратор — любую, в том числе свою. Менеджер и
+ * «Мониторинг» — не свою. «Пользователь» — направленную ему: его МОЛ или подрядчик стоит в
+ * «Кому». Перемещение самому себе он не подтверждает и со второй учётки того же
+ * подрядчика; за Центральный склад — тоже: своей учётки у склада нет.
+ *
+ * Одно правило для кнопок карточки, самих действий и счётчика (awaitingDecisionSql).
  */
-export function mayDecide(actor: TransferActor, t: Pick<TransferRow, 'createdByUserId'>): boolean {
-  return DECIDERS.has(actor.role) && (actor.role === 'admin' || t.createdByUserId !== actor.id);
+export function decisionRefusal(actor: TransferActor, t: TransferRow): TransferError | null {
+  if (actor.role === 'admin') return null;
+  if (t.createdByUserId === actor.id) {
+    return new TransferError(403, 'self_approval', 'Свою заявку подтверждает другой сотрудник');
+  }
+  if (APPROVER_ROLES.has(actor.role)) return null;
+  const own = memberHolder(actor);
+  const sides = sidesOf(t);
+  if (own === null || sideHolderOf(sides, 'to') !== own) {
+    return new TransferError(
+      403,
+      'not_recipient',
+      'Подтвердить или отклонить может получатель, менеджер или администратор',
+    );
+  }
+  return isSelfTransfer(sides)
+    ? new TransferError(
+        403,
+        'self_transfer',
+        'Перемещение самому себе подтверждает менеджер или администратор',
+      )
+    : null;
+}
+
+export function assertMayDecide(actor: TransferActor, t: TransferRow): void {
+  const refusal = decisionRefusal(actor, t);
+  if (refusal) throw refusal;
+}
+
+/** Тот же отбор, что decisionRefusal и allowedActionsFor, — для счётчика и фильтра списка. */
+function awaitingDecisionSql(actor: TransferActor): SQL {
+  const open = sql`t.rejected_at IS NULL AND t.cancelled_at IS NULL AND t.state <> 'received'
+    AND (t.approved_at IS NULL OR t.from_site_id = t.to_site_id)`;
+  if (actor.role === 'admin') return sql`(${open})`;
+  const foreign = sql`${open} AND t.created_by_user_id IS DISTINCT FROM ${actor.id}`;
+  if (APPROVER_ROLES.has(actor.role)) return sql`(${foreign})`;
+  const scope = transferHolderScope(actor);
+  if (!scope || scope === 'none') return sql`false`;
+  const [to, from] =
+    scope.kind === 'mol'
+      ? [
+          sql`${SIDE.toKind} = 'mol' AND t.to_mol_id = ${scope.id}`,
+          sql`${SIDE.fromKind} = 'mol' AND t.from_mol_id = ${scope.id}`,
+        ]
+      : [
+          sql`${SIDE.toKind} = 'contractor' AND ${SIDE.toContractorId} = ${scope.id}`,
+          sql`${SIDE.fromKind} = 'contractor' AND ${SIDE.fromContractorId} = ${scope.id}`,
+        ];
+  return sql`(${foreign} AND ${to} AND NOT COALESCE(${from}, false))`;
+}
+
+/**
+ * Виден ли пользователю остаток держателя: админ, менеджер и «Мониторинг» видят любой
+ * (им открыты «Склады»), «Пользователь» — только свой, инспектор — никакой.
+ */
+export function seesStockOf(actor: TransferActor, holder: string): boolean {
+  return APPROVER_ROLES.has(actor.role) || memberHolder(actor) === holder;
+}
+
+/** Согласовано системой: автор перемещает сам себе на другой объект. */
+export function isSelfApproved(t: TransferRow): boolean {
+  return (
+    t.approvedAt !== null &&
+    t.approvedByUserId !== null &&
+    t.approvedByUserId === t.createdByUserId &&
+    !isSameSite(t) &&
+    isSelfTransfer(sidesOf(t))
+  );
 }
 
 // ─── Нормализация и проверка тела ───────────────────────────────────────────
@@ -303,6 +388,18 @@ function requestHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
 }
 
+/** Каких кодов нет среди действующих единиц справочника: в запросах единица — только код. */
+export async function unknownUnits(db: DbOrTx, codes: readonly string[]): Promise<string[]> {
+  const wanted = [...new Set(codes)];
+  if (!wanted.length) return [];
+  const known = await db
+    .select({ code: units.code })
+    .from(units)
+    .where(and(inArray(units.code, wanted), eq(units.isActive, true)));
+  const have = new Set(known.map((u) => u.code));
+  return wanted.filter((c) => !have.has(c));
+}
+
 /** Проверить тело и привести стороны к применимому виду (sides.ts). */
 export async function validateBody(db: DbOrTx, body: NormalizedBody): Promise<ResolvedSides> {
   const b = { ...body.sides, items: body.items };
@@ -347,15 +444,7 @@ export async function validateBody(db: DbOrTx, body: NormalizedBody): Promise<Re
 
   // Строка со склада (sourceKey) несёт единицу источника — приёмки и загрузки хранят её
   // как есть («пог. м», «пачки»); справочником проверяются только введённые вручную.
-  const codes = [...new Set(b.items.filter((i) => i.sourceKey === null).map((i) => i.unit))];
-  const known = codes.length
-    ? await db
-        .select({ code: units.code })
-        .from(units)
-        .where(and(inArray(units.code, codes), eq(units.isActive, true)))
-    : [];
-  const knownSet = new Set(known.map((u) => u.code));
-  const unknown = codes.filter((c) => !knownSet.has(c));
+  const unknown = await unknownUnits(db, b.items.filter((i) => i.sourceKey === null).map((i) => i.unit));
   if (unknown.length) {
     throw new TransferError(
       400,
@@ -419,13 +508,14 @@ async function applyStock(
   body: NormalizedBody,
   movements: MovementRow[],
   exceptTransferId: string,
+  sees: SeesHolder,
 ): Promise<StockCheck> {
   const { fromSiteId } = body.sides;
   const lines = stockLines(body.items, movements);
   await lockStock(tx, lines.map((l) => l.holder), fromSiteId);
   const stock = await evaluateStock(tx, { siteId: fromSiteId, lines, exceptTransferId });
   const bind = !body.legacy || isSameSite(body.sides);
-  if (bind) assertUnambiguous(lines, stock);
+  if (bind) assertUnambiguous(lines, stock, sees);
   await assertContractorsOnSite(tx, body, stock);
   body.items = body.items.map((i, idx) => {
     const r = stock[idx]!;
@@ -592,8 +682,8 @@ export async function lockTransfer(tx: Tx, id: string, actor: TransferActor): Pr
 }
 
 /**
- * Пользователь правит и отменяет только свою заявку и только пока она ждёт
- * согласования: без согласования и без фактов. Проверка — под блокировкой строки
+ * Пользователь правит и отменяет только свою заявку и только пока её никто не согласовал
+ * (согласованную системой «самому себе» — пока нет отгрузки). Проверка — под блокировкой строки
  * (lockTransfer), поэтому согласование, пришедшее одновременно, либо уже видно,
  * либо дождётся конца этой транзакции.
  */
@@ -606,7 +696,7 @@ function assertMemberMayChange(t: TransferRow, actor: TransferActor, what: 'edit
       what === 'edit' ? 'Править заявку может только её автор' : 'Отменить заявку может только её автор',
     );
   }
-  if (t.approvedAt !== null) {
+  if (t.approvedAt !== null && !isSelfApproved(t)) {
     throw new TransferError(
       409,
       'transfer_approved',
@@ -755,7 +845,9 @@ export async function checkStockAtReceipt(
   t: TransferRow,
   items: ItemRow[],
   received: Map<string, string | null>,
+  actor: TransferActor,
 ): Promise<void> {
+  const sees = (h: string) => seesStockOf(actor, h);
   const body = bodyOfRow(t, items);
   const taken = body.items.filter((i) => Number(received.get(i.id!) ?? 0) > 0);
   if (!taken.length) return;
@@ -765,8 +857,8 @@ export async function checkStockAtReceipt(
     items: taken.map((i) => ({ ...i, qty: received.get(i.id!)! })),
   };
   const movements = await loadDraftMovements(tx, body.sides, check.items);
-  const { lines, stock } = await applyStock(tx, check, movements, t.id);
-  assertEnough(lines, stock);
+  const { lines, stock } = await applyStock(tx, check, movements, t.id, sees);
+  assertEnough(lines, stock, sees);
   await storeStock(tx, check.items);
 }
 
@@ -777,6 +869,7 @@ export async function assertStockForMore(
   items: ItemRow[],
   current: Map<string, string | null>,
   next: Map<string, string | null>,
+  actor: TransferActor,
 ): Promise<void> {
   const extra = (id: string) => Number(next.get(id) ?? 0) - Number(current.get(id) ?? 0);
   const body = bodyOfRow(t, items);
@@ -785,7 +878,9 @@ export async function assertStockForMore(
     .map((i) => ({ ...i, qty: canonQty(extra(i.id!).toFixed(4)) }));
   if (!more.length) return;
   const lines = stockLines(more, await loadDraftMovements(tx, body.sides, more));
-  assertEnough(lines, await evaluateStock(tx, { siteId: t.fromSiteId, lines }));
+  assertEnough(lines, await evaluateStock(tx, { siteId: t.fromSiteId, lines }), (h) =>
+    seesStockOf(actor, h),
+  );
 }
 
 function isUniqueViolation(err: unknown): boolean {
@@ -835,6 +930,7 @@ export async function createTransfer(
 ): Promise<CommandResult> {
   const body = normalizeBody(input);
   const hash = requestHash({ id: input.id, ...hashView(body) });
+  const sees = (h: string) => seesStockOf(actor, h);
   const { movements } = await validateBody(db, body);
   try {
     return await db.transaction(async (tx) => {
@@ -863,8 +959,8 @@ export async function createTransfer(
           'Перемещение с этим id уже создано с другим содержимым',
         );
       }
-      const check = await applyStock(tx, body, movements, input.id);
-      if (isSameSite(body.sides)) assertEnough(check.lines, check.stock);
+      const check = await applyStock(tx, body, movements, input.id, sees);
+      if (isSameSite(body.sides)) assertEnough(check.lines, check.stock, sees);
       await insertItems(tx, input.id, body.items);
       await appendTransferEvent(tx, {
         transferId: input.id,
@@ -875,6 +971,13 @@ export async function createTransfer(
         molId: body.sides.fromMolId,
         details: { items: body.items.length },
       });
+      if (await needsNoDecision(tx, actor.id, body.sides, check)) {
+        await tx
+          .update(transfers)
+          .set({ approvedAt: new Date(), approvedByUserId: actor.id, state: 'approved' })
+          .where(eq(transfers.id, input.id));
+        await appendSelfApproval(tx, input.id, 1, actor.id, body.sides);
+      }
       return { id: input.id, changed: true };
     });
   } catch (err) {
@@ -885,6 +988,51 @@ export async function createTransfer(
   }
 }
 
+/**
+ * Перемещение самому себе на другой объект никто не подтверждает (решение владельца
+ * 25.12.2026): держатель автора стоит и в «От кого», и в «Кому», и вся заявка есть в его
+ * остатках. Не хватает или позиция не числится — решает менеджер, иначе лишнее ушло бы
+ * без чьей-либо проверки. На одном объекте такая заявка подтверждается как обычная.
+ */
+async function needsNoDecision(
+  tx: Tx,
+  authorId: string | null,
+  sides: Sides,
+  check: StockCheck,
+): Promise<boolean> {
+  if (!authorId || isSameSite(sides) || !isSelfTransfer(sides)) return false;
+  if (!check.stock.length || check.stock.some((s) => s.status !== 'ok')) return false;
+  const [author] = await tx
+    .select({ molId: users.responsiblePersonId, contractorId: users.contractorCustomerId })
+    .from(users)
+    .where(eq(users.id, authorId))
+    .limit(1);
+  const holder = author?.molId
+    ? holderRef({ kind: 'mol', id: author.molId })
+    : author?.contractorId
+      ? holderRef({ kind: 'contractor', id: author.contractorId })
+      : null;
+  return holder !== null && holder === sideHolderOf(sides, 'from');
+}
+
+async function appendSelfApproval(
+  tx: Tx,
+  transferId: string,
+  version: number,
+  authorId: string | null,
+  sides: Sides,
+): Promise<void> {
+  await appendTransferEvent(tx, {
+    transferId,
+    eventKey: `approved:v${version}`,
+    event: 'approved',
+    source: 'system',
+    actorUserId: authorId,
+    molId: sides.toMolId,
+    details: { auto: true },
+  });
+}
+
 export async function updateTransfer(
   db: Db,
   id: string,
@@ -892,6 +1040,7 @@ export async function updateTransfer(
   actor: TransferActor,
 ): Promise<CommandResult> {
   const body = normalizeBody(input);
+  const sees = (h: string) => seesStockOf(actor, h);
   const { movements } = await validateBody(db, body);
   try {
     return await db.transaction(async (tx) => {
@@ -923,14 +1072,19 @@ export async function updateTransfer(
         .from(transferItems)
         .where(eq(transferItems.transferId, id))
         .orderBy(asc(transferItems.lineNo));
-      const check = await applyStock(tx, body, movements, id);
+      const check = await applyStock(tx, body, movements, id, sees);
       const diff = diffBody(t, current, body);
       // Повтор уже применённой правки — не правка, даже со старой версией.
       if (!diff.changed) return { id, changed: false };
       assertVersion(t, input.baseVersion);
-      if (isSameSite(t)) assertEnough(check.lines, check.stock);
+      if (isSameSite(t)) assertEnough(check.lines, check.stock, sees);
       const version = t.version + 1;
-      const resetApproval = t.approvedAt !== null;
+      // «Самому себе» считается заново — по держателю автора, даже если правит админ.
+      const selfApproved = await needsNoDecision(tx, t.createdByUserId, body.sides, check);
+      const wasSelfApproved = isSelfApproved(t);
+      const resetApproval = t.approvedAt !== null && !selfApproved;
+      const now = new Date();
+      const approvedAt = selfApproved ? (wasSelfApproved ? t.approvedAt : now) : null;
       await tx.delete(transferItems).where(eq(transferItems.transferId, id));
       await insertItems(tx, id, diff.items);
       await tx
@@ -938,9 +1092,10 @@ export async function updateTransfer(
         .set({
           ...sideColumns(body.sides),
           comment: body.comment,
-          ...(resetApproval && { approvedAt: null, approvedByUserId: null }),
+          approvedAt,
+          approvedByUserId: selfApproved ? t.createdByUserId : null,
           version,
-          updatedAt: new Date(),
+          updatedAt: now,
         })
         .where(eq(transfers.id, id));
       if (resetApproval) {
@@ -961,11 +1116,10 @@ export async function updateTransfer(
         actorUserId: actor.id,
         details: diff.details,
       });
-      await storeState(
-        tx,
-        t,
-        stateOf({ ...t, approvedAt: resetApproval ? null : t.approvedAt }, facts),
-      );
+      if (selfApproved && !wasSelfApproved) {
+        await appendSelfApproval(tx, id, version, t.createdByUserId, body.sides);
+      }
+      await storeState(tx, t, stateOf({ ...t, approvedAt }, facts));
       return { id, changed: true };
     });
   } catch (err) {
@@ -987,96 +1141,122 @@ export async function approveTransfer(
     if (t.rejectedAt || t.cancelledAt) {
       throw new TransferError(409, 'transfer_closed', 'Заявка отклонена или отменена');
     }
+    // Уже согласовано — тихий повтор для любого, кому видна карточка: ничего не меняется.
     if (t.approvedAt) return { id, changed: false };
-    if (!mayDecide(actor, t)) {
-      throw new TransferError(403, 'self_approval', 'Свою заявку согласует другой сотрудник');
-    }
+    assertMayDecide(actor, t);
     const facts = await loadFacts(tx, id);
     if (facts.delivery?.statusCode === 'confirmed_mol') {
       throw new TransferError(409, 'already_received', 'Перемещение уже принято');
     }
     assertFreshVersion(t, input.version);
-
-    const present = factsPresent(facts);
-    const body = bodyOfRow(t, await itemsOf(tx, id));
-    const was = body.sides;
-    const next: Sides = { ...was };
-    if (input.toMolId) {
-      if (was.toKind === 'contractor') {
-        throw new TransferError(400, 'mol_not_applicable', 'У материалов подрядчика МОЛ не указывается');
-      }
-      next.toMolId = input.toMolId;
-    }
-    if (input.centralCustody && was.centralCustody && input.centralCustody !== was.centralCustody) {
-      if (present) {
-        throw new TransferError(
-          409,
-          'transfer_has_facts',
-          'Груз уже в пути — изменить, за кем он числится, нельзя',
-        );
-      }
-      next.centralCustody = input.centralCustody;
-    }
-    const sidesChanged = (Object.keys(was) as (keyof Sides)[]).some((k) => was[k] !== next[k]);
-    // Стороны проверяются заново, когда их меняют или когда по ним пойдут движения: у
-    // заявки прежнего вида без уточнений согласование работает как раньше.
-    if (sidesChanged || !body.legacy) {
-      const resolved = await resolveSides(tx, {
-        sides: next,
-        lines: body.items,
-        legacy: body.legacy,
-      });
-      if (resolved.molMissing) {
-        throw new TransferError(
-          400,
-          'warehouse_mol_required',
-          'Укажите МОЛ, который принимает материал на Центральный склад',
-          { field: 'toMolId' },
-        );
-      }
-      body.sides = resolved.sides;
-    }
-    const movements = await loadDraftMovements(tx, body.sides, body.items);
-    // Типы — на момент согласования; по уже уехавшему грузу они не меняются.
-    if (!present && body.items.length) {
-      const legacyBody = { ...body, legacy: !isSameSite(t) };
-      const check = await applyStock(tx, legacyBody, movements, id);
-      if (isSameSite(t)) assertEnough(check.lines, check.stock);
-      await storeStock(tx, legacyBody.items);
-    }
-    const change = (k: 'toMolId' | 'viaMolId' | 'centralCustody') =>
-      was[k] !== body.sides[k] ? { from: was[k], to: body.sides[k] } : null;
-    const now = new Date();
-    const version = t.version + 1;
-    await tx
-      .update(transfers)
-      .set({
-        approvedAt: now,
-        approvedByUserId: actor.id,
-        toMolId: body.sides.toMolId,
-        viaMolId: body.sides.viaMolId,
-        centralCustody: body.sides.centralCustody,
-        version,
-        updatedAt: now,
-      })
-      .where(eq(transfers.id, id));
-    await appendTransferEvent(tx, {
-      transferId: id,
-      eventKey: `approved:v${version}`,
-      event: 'approved',
-      source: 'portal',
-      actorUserId: actor.id,
-      molId: body.sides.toMolId,
-      details: {
-        toMolChanged: change('toMolId'),
-        ...(change('viaMolId') && { viaMolChanged: change('viaMolId') }),
-        ...(change('centralCustody') && { custodyChanged: change('centralCustody') }),
-        afterFacts: present,
-      },
-    });
-    await storeState(tx, t, stateOf({ ...t, approvedAt: now }, facts));
+    await approveLocked(tx, t, facts, input, actor, { withReceipt: false });
     return { id, changed: true };
   });
+}
+
+/**
+ * Согласование заблокированной заявки; право, версию и факты проверил вызывающий.
+ * withReceipt — вместе с передачей на одном объекте (confirmTransfer): остаток проверяет
+ * она, по подтверждённому количеству, а в истории остаётся одна запись — о передаче.
+ */
+export async function approveLocked(
+  tx: Tx,
+  t: TransferRow,
+  facts: Facts,
+  input: Pick<TransferApprove, 'toMolId' | 'centralCustody'>,
+  actor: TransferActor,
+  opts: { withReceipt: boolean },
+): Promise<TransferRow> {
+  const { id } = t;
+  const sees = (h: string) => seesStockOf(actor, h);
+  const present = factsPresent(facts);
+  const body = bodyOfRow(t, await itemsOf(tx, id));
+  const was = body.sides;
+  const next: Sides = { ...was };
+  if (
+    actor.role === 'member' &&
+    ((input.toMolId && input.toMolId !== was.toMolId) ||
+      (input.centralCustody && input.centralCustody !== was.centralCustody))
+  ) {
+    throw new TransferError(403, 'quantity_only', 'Получатель меняет только количество');
+  }
+  if (input.toMolId) {
+    if (was.toKind === 'contractor') {
+      throw new TransferError(400, 'mol_not_applicable', 'У материалов подрядчика МОЛ не указывается');
+    }
+    next.toMolId = input.toMolId;
+  }
+  if (input.centralCustody && was.centralCustody && input.centralCustody !== was.centralCustody) {
+    if (present) {
+      throw new TransferError(
+        409,
+        'transfer_has_facts',
+        'Груз уже в пути — изменить, за кем он числится, нельзя',
+      );
+    }
+    next.centralCustody = input.centralCustody;
+  }
+  const sidesChanged = (Object.keys(was) as (keyof Sides)[]).some((k) => was[k] !== next[k]);
+  // Стороны проверяются заново, когда их меняют или когда по ним пойдут движения: у
+  // заявки прежнего вида без уточнений согласование работает как раньше.
+  if (sidesChanged || !body.legacy) {
+    const resolved = await resolveSides(tx, {
+      sides: next,
+      lines: body.items,
+      legacy: body.legacy,
+    });
+    if (resolved.molMissing) {
+      throw new TransferError(
+        400,
+        'warehouse_mol_required',
+        'Укажите МОЛ, который принимает материал на Центральный склад',
+        { field: 'toMolId' },
+      );
+    }
+    body.sides = resolved.sides;
+  }
+  const movements = await loadDraftMovements(tx, body.sides, body.items);
+  // Типы — на момент согласования; по уже уехавшему грузу они не меняются.
+  if (!present && body.items.length) {
+    const legacyBody = { ...body, legacy: !isSameSite(t) };
+    const check = await applyStock(tx, legacyBody, movements, id, sees);
+    if (isSameSite(t) && !opts.withReceipt) assertEnough(check.lines, check.stock, sees);
+    await storeStock(tx, legacyBody.items);
+  }
+  const change = (k: 'toMolId' | 'viaMolId' | 'centralCustody') =>
+    was[k] !== body.sides[k] ? { from: was[k], to: body.sides[k] } : null;
+  const now = new Date();
+  const version = t.version + 1;
+  await tx
+    .update(transfers)
+    .set({
+      approvedAt: now,
+      approvedByUserId: actor.id,
+      toMolId: body.sides.toMolId,
+      viaMolId: body.sides.viaMolId,
+      centralCustody: body.sides.centralCustody,
+      version,
+      updatedAt: now,
+    })
+    .where(eq(transfers.id, id));
+  await appendTransferEvent(tx, {
+    transferId: id,
+    eventKey: `approved:v${version}`,
+    event: 'approved',
+    source: 'portal',
+    actorUserId: actor.id,
+    molId: body.sides.toMolId,
+    details: {
+      toMolChanged: change('toMolId'),
+      ...(change('viaMolId') && { viaMolChanged: change('viaMolId') }),
+      ...(change('centralCustody') && { custodyChanged: change('centralCustody') }),
+      afterFacts: present,
+      ...(opts.withReceipt && { withReceipt: true }),
+    },
+  });
+  await storeState(tx, t, stateOf({ ...t, approvedAt: now }, facts));
+  const [approved] = await tx.select().from(transfers).where(eq(transfers.id, id));
+  return approved!;
 }
 
 export async function rejectTransfer(
@@ -1094,12 +1274,10 @@ export async function rejectTransfer(
       throw new TransferError(
         409,
         'not_rejectable',
-        'Отклонить можно только заявку, которая ждёт согласования',
+        'Отклонить можно только заявку, которая ждёт подтверждения',
       );
     }
-    if (!mayDecide(actor, t)) {
-      throw new TransferError(403, 'self_approval', 'Свою заявку согласует другой сотрудник');
-    }
+    assertMayDecide(actor, t);
     const now = new Date();
     await tx
       .update(transfers)
@@ -1272,12 +1450,13 @@ function allowedActionsFor(
   const present = factsPresent(facts);
   const author = t.createdByUserId === actor.id;
   const decider = DECIDERS.has(actor.role);
-  const decides = mayDecide(actor, t);
+  const decides = decisionRefusal(actor, t) === null;
   // Пользователь — только своя заявка и только до согласования (assertMemberMayChange).
-  const memberOk = actor.role !== 'member' || t.approvedAt === null;
+  const memberOk = actor.role !== 'member' || t.approvedAt === null || isSelfApproved(t);
   return {
     edit: !closed && !present && (author || actor.role === 'admin') && memberOk,
     approve: !closed && t.approvedAt === null && state !== 'received' && decides,
+    confirm: !closed && isSameSite(t) && !present && decides,
     reject: state === 'requested' && decides,
     cancel: !closed && !present && (author || decider) && memberOk,
     correct: !closed && decider && isSameSite(t) && state === 'received',
@@ -1553,7 +1732,16 @@ function memberView(c: Transfer): Transfer {
     items: c.items,
     movements: c.movements,
     attachments: c.attachments,
-    events: c.events.map((e) => ({ ...e, shipmentId: null, deliveryId: null, details: {} })),
+    events: c.events.map((e) => ({
+      ...e,
+      shipmentId: null,
+      deliveryId: null,
+      // Служебные пометки, по которым карточка прячет записи системы, — без остального.
+      details: {
+        ...(e.details.auto === true && { auto: true }),
+        ...(e.details.withReceipt === true && { withReceipt: true }),
+      },
+    })),
     allowedActions: c.allowedActions,
   };
 }
@@ -1604,6 +1792,7 @@ type ListRow = {
   assets_count: string | number;
   last_event: string | null;
   last_event_at: Date | null;
+  last_event_auto: boolean | null;
   last_actor_id: string | null;
   last_actor_name: string | null;
 };
@@ -1685,6 +1874,10 @@ function listWhere(q: TransferListQuery, actor: TransferActor): SQL {
     else if (q.direction === 'outgoing') conds.push(sql`t.from_site_id = ${q.siteId}`);
     else conds.push(sql`(t.from_site_id = ${q.siteId} OR t.to_site_id = ${q.siteId})`);
   }
+  if (q.fromSiteId) conds.push(sql`t.from_site_id = ${q.fromSiteId}`);
+  if (q.toSiteId) conds.push(sql`t.to_site_id = ${q.toSiteId}`);
+  if (q.number) conds.push(sql`t.display_id = ${q.number}`);
+  if (q.awaiting) conds.push(awaitingDecisionSql(actor));
   const active = sql.join(
     TRANSFER_ACTIVE_STATES.map((s) => sql`${s}`),
     sql`, `,
@@ -1767,7 +1960,7 @@ export async function listTransfers(
       (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id AND ${visibleLine}) AS items_count,
       (SELECT count(*) FROM transfer_items i WHERE i.transfer_id = t.id AND ${visibleLine}
          AND i.item_kind = 'asset') AS assets_count,
-      le.event AS last_event, le.occurred_at AS last_event_at,
+      le.event AS last_event, le.occurred_at AS last_event_at, le.auto AS last_event_auto,
       le.actor_id AS last_actor_id, le.actor_name AS last_actor_name
     FROM transfers t
     JOIN sites fs ON fs.id = t.from_site_id
@@ -1780,7 +1973,7 @@ export async function listTransfers(
     LEFT JOIN responsible_persons vm ON vm.id = t.via_mol_id
     LEFT JOIN users cu ON cu.id = t.created_by_user_id
     LEFT JOIN LATERAL (
-      SELECT e.event, e.occurred_at, u.id AS actor_id,
+      SELECT e.event, e.occurred_at, e.details->>'auto' = 'true' AS auto, u.id AS actor_id,
              coalesce(nullif(btrim(u.full_name), ''), ${emailOr(sql`u.email`)}) AS actor_name
       FROM transfer_events e LEFT JOIN users u ON u.id = e.actor_user_id
       WHERE e.transfer_id = t.id
@@ -1792,15 +1985,11 @@ export async function listTransfers(
     ORDER BY t.updated_at DESC, t.display_id DESC
     LIMIT ${q.limit} OFFSET ${q.offset}`);
 
-  let awaitingMyApproval = 0;
-  if (DECIDERS.has(actor.role)) {
-    const scopeWhere = listWhere({ ...q, bucket: 'all', state: undefined, q: undefined, siteId: undefined }, actor);
-    const r = await db.execute<{ n: string }>(sql`
-      SELECT count(*)::text AS n FROM transfers t
-      WHERE ${scopeWhere} AND t.state = 'requested'
-        ${actor.role === 'admin' ? sql`` : sql`AND t.created_by_user_id IS DISTINCT FROM ${actor.id}`}`);
-    awaitingMyApproval = Number([...r][0]?.n ?? 0);
-  }
+  // Счётчик — по всем видимым заявкам: фильтры списка его не меняют.
+  const scopeWhere = listWhere({ bucket: 'all', direction: 'any', limit: 1, offset: 0 }, actor);
+  const awaitingRows = await db.execute<{ n: string }>(sql`
+    SELECT count(*)::text AS n FROM transfers t WHERE ${scopeWhere} AND ${awaitingDecisionSql(actor)}`);
+  const awaitingMyApproval = Number([...awaitingRows][0]?.n ?? 0);
 
   const items: TransferListItem[] = [...rows].map((r) => ({
     id: r.id,
@@ -1858,6 +2047,7 @@ export async function listTransfers(
         ? {
             event: r.last_event,
             at: iso(r.last_event_at)!,
+            auto: r.last_event_auto === true,
             actor: r.last_actor_id ? { id: r.last_actor_id, name: r.last_actor_name ?? '—' } : null,
           }
         : null,

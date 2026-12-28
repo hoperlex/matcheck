@@ -4,28 +4,17 @@
 
 import { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Button } from 'antd';
+import { Button, message } from 'antd';
 import { PlusOutlined } from '@ant-design/icons';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import type { Transfer } from '@matcheck/contracts';
 import { usePermissions } from '../../shared/hooks/usePermissions';
-import { transfersApi, transfersKeys } from '../../services/transfers';
+import { transfersKeys } from '../../services/transfers';
 import { warehousesKeys } from '../../services/warehouses';
 import { TransfersList } from './TransfersList';
 import { TransferCardModal } from './TransferCardModal';
 import { TransferFormModal } from './TransferFormModal';
 import type { TransferFormInitial } from './transferForm';
-
-/** Сколько заявок ждут согласования этим пользователем — для чипа в шапке. */
-export function useAwaitingMyApproval(enabled: boolean): number {
-  const q = useQuery({
-    queryKey: transfersKeys.list({ bucket: 'active', limit: 1 }),
-    queryFn: () => transfersApi.list({ bucket: 'active', limit: 1 }),
-    enabled,
-    staleTime: 30_000,
-  });
-  return q.data?.awaitingMyApproval ?? 0;
-}
 
 export function TransfersSection({ bucket }: { bucket: 'active' | 'closed' }) {
   const [params, setParams] = useSearchParams();
@@ -46,7 +35,8 @@ export function TransfersSection({ bucket }: { bucket: 'active' | 'closed' }) {
     setParams(next, { replace: false });
   };
 
-  const afterSave = (card: Transfer) => {
+  const afterSave = (card: Transfer, text: string) => {
+    message.success(text);
     qc.setQueryData(transfersKeys.card(card.id), card);
     void qc.invalidateQueries({ queryKey: [...transfersKeys.all, 'list'] });
     void qc.invalidateQueries({ queryKey: warehousesKeys.all });

@@ -750,13 +750,13 @@ export default function WarehousesPage() {
             editing={null}
             initial={form}
             onClose={() => setForm(null)}
-            onSaved={(card) => {
+            onSaved={(card, text) => {
               setForm(null);
               void qc.invalidateQueries({ queryKey: warehousesKeys.all });
               void qc.invalidateQueries({ queryKey: transfersKeys.all });
               message.success(
                 <span>
-                  Заявка {transferNo(card.displayId)} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+                  {text} · <a onClick={() => openTransfer(card.id)}>открыть</a>
                 </span>,
               );
             }}

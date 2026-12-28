@@ -13,11 +13,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WarehouseTransferOptions } from '@matcheck/contracts';
+import { transferCard } from './transferCard.fixture';
 
 const calls = vi.hoisted(() => ({
   get: [] as string[],
   post: [] as { path: string; body: unknown }[],
   failNextPost: false,
+  /** Чем ответ сервера отличается от обычной заявки между объектами. */
+  card: {} as Record<string, unknown>,
 }));
 
 vi.mock('../../services/api', () => {
@@ -44,7 +47,7 @@ vi.mock('../../services/api', () => {
           calls.failNextPost = false;
           throw new ApiError(0, 'timeout', 'Превышено время ожидания запроса');
         }
-        return { id: (body as { id: string }).id, displayId: 7, version: 1 };
+        return transferCard({ id: (body as { id: string }).id, displayId: 7, version: 1, ...calls.card });
       },
       patch: async () => ({}),
       delete: async () => ({}),
@@ -91,7 +94,7 @@ function renderForm(member: WarehouseTransferOptions, initial: Parameters<typeof
       <TransferFormModal editing={null} initial={initial} lockFrom member={member} onClose={() => undefined} onSaved={onSaved} />
     </QueryClientProvider>,
   );
-  const send = () => screen.getByRole('button', { name: 'Отправить на согласование' }) as HTMLButtonElement;
+  const send = () => screen.getByRole('button', { name: 'Отправить' }) as HTMLButtonElement;
   return { onSaved, send };
 }
 
@@ -99,6 +102,7 @@ beforeEach(() => {
   calls.get.length = 0;
   calls.post.length = 0;
   calls.failNextPost = false;
+  calls.card = {};
 });
 afterEach(() => cleanup());
 
@@ -123,6 +127,24 @@ describe('форма «Пользователя»', () => {
       viaCentral: false,
     });
     expect(calls.get.filter((p) => /^\/(sites|responsible-persons|units)\b/.test(p))).toEqual([]);
+    // Что стало с заявкой — по ответу сервера: здесь её подтверждает получатель.
+    expect(onSaved.mock.calls[0]![1]).toBe('Отправлено, подтверждает Асроров А.А. или менеджер');
+  });
+
+  it('самому себе на другой объект: сразу «Согласовано, можно везти»', async () => {
+    calls.card = { state: 'approved', approvedAt: '2026-12-15T10:00:00.000Z' };
+    const { send, onSaved } = renderForm(molOptions, {
+      fromSiteId: SITE_A.id,
+      toSiteId: SITE_B.id,
+      sameSite: false,
+      from: `mol:${ME}`,
+      to: `mol:${ME}`,
+      items: [line],
+    });
+    fireEvent.click(send());
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(calls.post[0]!.body).toMatchObject({ from: { molId: ME }, to: { siteId: SITE_B.id, molId: ME } });
+    expect(onSaved.mock.calls[0]![1]).toBe('Согласовано, можно везти');
   });
 
   it('«Кому» — только люди и подрядчики; «через склад» ничего не спрашивает и уходит пометкой', async () => {

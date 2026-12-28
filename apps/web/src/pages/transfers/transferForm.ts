@@ -122,7 +122,7 @@ export type SideQuestions = {
   askCustody: boolean;
   /** Материал переходит на МОЛ склада. */
   askMol: boolean;
-  /** Без МОЛ не отправить: рейс могут принять до согласования. */
+  /** Без МОЛ не отправить: рейс могут принять до подтверждения. */
   molRequired: boolean;
   /** Объект, на чей склад приходит материал. */
   warehouseSiteId?: string;

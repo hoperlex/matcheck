@@ -4,6 +4,8 @@
  *   - новая строка — не ошибка: серым «Заполните: …», сохранить нельзя; красным — только неверное;
  *   - сохранение: тело запроса; отказ не теряет строки, повтор идёт с тем же id;
  *   - ошибка файла — на месте подсказки;
+ *   - единица — только из справочника: печатать нельзя, незнакомая из файла не сохраняется;
+ *     выбор ставится строкам с тем же написанием и не снимает у них другие ошибки;
  *   - «было» — настоящее, в том числе по объектам, которые загрузка обнулит; пока не пришло — «…».
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -22,6 +24,7 @@ const m = vi.hoisted(() => ({
   sites: [] as unknown[],
   wait: null as Promise<void> | null,
   fail: null as string | null,
+  parsed: null as unknown,
 }));
 vi.mock('../../services/api', () => ({
   api: {
@@ -30,6 +33,7 @@ vi.mock('../../services/api', () => ({
       if (path.startsWith('/sites')) {
         return { items: [{ id: D56, code: 'Д56', name: 'Дом 56' }, { id: ZIL, code: 'ЗИЛ18', name: 'Зиларт' }], total: 2 };
       }
+      if (path.startsWith('/units')) return { items: ['комп', 'м', 'упак', 'шт'].map((code) => ({ id: code, code, name: code })), total: 4 };
       if (path.endsWith('/uploads')) return { items: m.uploads };
       await m.wait;
       return { sites: m.sites };
@@ -41,6 +45,7 @@ vi.mock('../../services/api', () => ({
     },
   },
   apiUploadFile: async () => {
+    if (m.parsed) return m.parsed;
     throw new Error('Нет обязательных колонок «Наименование», «Ед.», «Кол-во» — скачайте шаблон');
   },
   apiDownload: async () => ({ blob: new Blob(), filename: '' }),
@@ -70,16 +75,24 @@ function open(startDate = '2026-01-01') {
 }
 const addRow = () => fireEvent.click(screen.getByRole('button', { name: /Строка/ }));
 const saveButton = () => screen.getByRole<HTMLButtonElement>('button', { name: /^Сохранить/ });
-const fill = async (n: number, name: string, qty: string, site = 'Д56 · Дом 56') => {
-  const row = document.querySelectorAll<HTMLElement>('.ant-table-tbody tr.ant-table-row')[n]!;
-  fireEvent.mouseDown(row.querySelector('.ant-select-selector')!);
+const tableRow = (n: number) => document.querySelectorAll<HTMLElement>('.ant-table-tbody tr.ant-table-row')[n]!;
+const options = () => [
+  ...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option'),
+];
+const pick = async (select: Element, text: string) => {
+  fireEvent.mouseDown(select.querySelector('.ant-select-selector')!);
   const option = await waitFor(() => {
-    const all = [...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')];
-    const found = all.find((o) => o.textContent === site);
+    const found = options().find((o) => o.textContent === text);
     expect(found).toBeTruthy();
     return found!;
   });
   fireEvent.click(option);
+};
+const unitSelect = (n: number) => tableRow(n).querySelector('input[aria-label="Единица"]')!.closest('.ant-select')!;
+const unitShown = (n: number) => unitSelect(n).querySelector('.ant-select-selection-item')?.textContent ?? null;
+const fill = async (n: number, name: string, qty: string, site = 'Д56 · Дом 56') => {
+  const row = tableRow(n);
+  await pick(row.querySelector('.ant-select')!, site);
   fireEvent.change(row.querySelector('input[aria-label="Наименование"]')!, { target: { value: name } });
   const q = row.querySelector('input[aria-label="Количество"]')!;
   fireEvent.change(q, { target: { value: qty } });
@@ -88,7 +101,7 @@ const fill = async (n: number, name: string, qty: string, site = 'Д56 · Дом
 const check = () => screen.getByText('Проверка:').closest('.ant-space')!.textContent;
 
 beforeEach(() => {
-  Object.assign(m, { gets: [], posts: [], uploads: [], sites: [], wait: null, fail: null });
+  Object.assign(m, { gets: [], posts: [], uploads: [], sites: [], wait: null, fail: null, parsed: null });
 });
 afterEach(cleanup);
 
@@ -138,6 +151,90 @@ describe('«Загрузить остатки»', () => {
         { ...row, nameRaw: 'Труба', qty: '50' },
       ],
     });
+  });
+
+  it('единица — список из справочника, в новой строке сразу «шт»', async () => {
+    open();
+    addRow();
+    await fill(0, 'Кабель', '5');
+    expect(unitShown(0)).toBe('шт');
+    fireEvent.mouseDown(unitSelect(0).querySelector('.ant-select-selector')!);
+    const input = tableRow(0).querySelector<HTMLInputElement>('input[aria-label="Единица"]')!;
+    await waitFor(() => expect(options().map((o) => o.textContent)).toEqual(['комп', 'м', 'упак', 'шт']));
+    // Напечатанное только ищет в списке: своей единицы из него не получится.
+    fireEvent.change(input, { target: { value: 'набор' } });
+    await waitFor(() => expect(options()).toHaveLength(0));
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 });
+    fireEvent.blur(input);
+    expect(unitShown(0)).toBe('шт');
+
+    await pick(unitSelect(0), 'м');
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(m.posts).toHaveLength(1));
+    expect(m.posts[0]!.body).toMatchObject({ rows: [{ nameRaw: 'Кабель', unit: 'м', qty: '5' }] });
+  });
+
+  it('незнакомая единица файла: сохранить нельзя; выбор — всем таким же строкам, другие ошибки остаются', async () => {
+    const unknown = (u: string) => `Единица «${u}» не из справочника — выберите из списка`;
+    const line = (rowNo: number, nameRaw: string, unit: string, unitError: string | null, more: string[] = []) => ({
+      rowNo,
+      siteId: D56,
+      siteCode: 'Д56',
+      nameRaw,
+      unit,
+      unitError,
+      qty: '2',
+      itemKind: 'material',
+      inventoryNumber: null,
+      serialNumber: null,
+      purpose: null,
+      errors: [...(unitError ? [unitError] : []), ...more],
+    });
+    m.parsed = {
+      rows: [
+        line(2, 'Биты', 'набор', unknown('набор')),
+        line(3, 'Труба', 'м', null),
+        line(4, 'Свёрла', 'Набор', unknown('Набор'), ['Признак «Свой» не распознан']),
+        line(5, 'Краска', 'бочка', unknown('бочка')),
+        line(6, 'Ключи', 'набор', unknown('набор')),
+      ],
+      withErrors: 4,
+      sha256: 'a'.repeat(64),
+      preview: [],
+    };
+    open();
+    fireEvent.change(document.querySelector('input[type=file]')!, { target: { files: [new File(['x'], 'остатки.xlsx')] } });
+    expect(await screen.findByText(`Строка 2: ${unknown('набор')}`)).toBeTruthy();
+    expect(screen.getByText('Строк с ошибками: 4')).toBeTruthy();
+    // Строки видны раньше, чем кнопка выходит из «загрузки».
+    await waitFor(() => expect(saveButton().disabled).toBe(true));
+    expect([0, 1, 2, 3, 4].map(unitShown)).toEqual([null, 'м', null, null, null]);
+
+    await pick(unitSelect(0), 'комп');
+    await waitFor(() => expect([0, 1, 2, 3, 4].map(unitShown)).toEqual(['комп', 'м', 'комп', null, 'комп']));
+    // У «Свёрл» снята только единица: признак из файла человек ещё не исправил.
+    expect(tableRow(2).textContent).toContain('Строка 4: Признак «Свой» не распознан');
+    expect(tableRow(2).textContent).not.toContain('не из справочника');
+    expect(tableRow(4).textContent).toContain('Единица в файле: «набор»');
+    expect(screen.getByText('Строк с ошибками: 2')).toBeTruthy();
+    expect(saveButton().disabled).toBe(true);
+
+    // Уже выбранные не меняются: «Ключам» — своя единица, «Биты» остаются.
+    await pick(unitSelect(4), 'упак');
+    await waitFor(() => expect([0, 2, 4].map(unitShown)).toEqual(['комп', 'комп', 'упак']));
+    await pick(unitSelect(3), 'шт');
+    fireEvent.change(tableRow(2).querySelector('input[aria-label="Наименование"]')!, { target: { value: 'Свёрла' + ' 6 мм' } });
+    await waitFor(() => expect(saveButton().disabled).toBe(false));
+
+    m.fail = 'Нет связи с сервером';
+    fireEvent.click(saveButton());
+    expect(await screen.findByText('Нет связи с сервером')).toBeTruthy();
+    m.fail = null;
+    await waitFor(() => expect(saveButton().className).not.toContain('loading'));
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(m.posts).toHaveLength(2));
+    expect(m.posts[1]).toEqual(m.posts[0]);
+    expect((m.posts[0]!.body.rows as { unit: string }[]).map((r) => r.unit)).toEqual(['комп', 'м', 'комп', 'шт', 'упак']);
   });
 
   it('файл не разобрался — причина красным на месте подсказки', async () => {

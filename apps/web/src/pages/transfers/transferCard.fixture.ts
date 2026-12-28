@@ -59,6 +59,7 @@ export const cardItem = (patch: Partial<Item> = {}): Item => ({
 export const NO_ACTIONS: Card['allowedActions'] = {
   edit: false,
   approve: false,
+  confirm: false,
   reject: false,
   cancel: false,
   correct: false,

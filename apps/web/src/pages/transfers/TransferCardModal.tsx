@@ -54,11 +54,13 @@ import {
   SOURCE_LABELS,
   eventText,
   flagLabels,
+  isSelfApproved,
   visibleEvents,
   opStatusLabel,
   qtyDiff,
   stateLabel,
   transferNoDate,
+  whoConfirms,
 } from './transferLabels';
 
 const ACCEPT = TRANSFER_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(',');
@@ -180,15 +182,18 @@ export function TransferCardModal({
     !closed && t.state !== 'received' && can('operations.shipments', 'edit') && onFrom && !t.shipment;
 
   const actions: { key: string; label: string; primary?: boolean; danger?: boolean; onClick: () => void }[] = [];
-  if (t.allowedActions.approve) {
-    actions.push({ key: 'approve', label: 'Согласовать', onClick: () => setApproving(true) });
-  }
-  // На одном объекте рейса нет: после согласования — одно действие «Подтвердить передачу».
+  // На одном объекте рейса нет: согласование и передача — одно действие «Подтвердить передачу».
   if (t.sameSite) {
-    if (!closed && t.state === 'approved' && canReceive) {
+    if (t.allowedActions.confirm) {
+      actions.push({ key: 'confirm', label: 'Подтвердить передачу', onClick: () => setFact('confirm') });
+    } else if (!closed && t.state === 'approved' && canReceive) {
+      // Заявку согласовали ещё двумя шагами; решать здесь не может, а принять — вправе.
       actions.push({ key: 'receive', label: 'Подтвердить передачу', onClick: () => setFact('receive') });
     }
-  } else if (!closed && t.state !== 'received') {
+  } else if (t.allowedActions.approve) {
+    actions.push({ key: 'approve', label: 'Подтвердить', onClick: () => setApproving(true) });
+  }
+  if (!t.sameSite && !closed && t.state !== 'received') {
     if (canReceive && t.state !== 'requested' && t.state !== 'approved') {
       actions.push({ key: 'receive', label: 'Подтвердить приёмку', onClick: () => setFact('receive') });
     }
@@ -235,11 +240,11 @@ export function TransferCardModal({
   }
   // Подтверждённую передачу правят редко: оба действия — в меню, крупной кнопки нет.
   const menuOnly = t.sameSite && t.state === 'received';
-  // Пока заявка ждёт согласования, рейс ещё не начинают: крупная кнопка — «Согласовать», автору —
+  // Пока заявка ждёт подтверждения, рейс ещё не начинают: крупная кнопка — «Подтвердить», автору —
   // «Править». Отгрузка, прибытие и приёмка остаются в «Ещё»: машина могла уехать раньше решения.
   const next =
     t.state === 'requested'
-      ? (actions.find((a) => a.key === 'approve') ?? actions.find((a) => a.key === 'edit'))
+      ? (actions.find((a) => a.key === 'approve' || a.key === 'confirm') ?? actions.find((a) => a.key === 'edit'))
       : actions[0];
   const main = menuOnly ? undefined : next;
   const rest = actions.filter((a) => a !== main);
@@ -403,7 +408,7 @@ export function TransferCardModal({
             ) : null}
             {t.centralCustody ? <div>{custodyText(t)}</div> : null}
             {t.movements.some((m) => m.to.holder === null) ? (
-              <Typography.Text type="warning">МОЛ склада выберет согласующий</Typography.Text>
+              <Typography.Text type="warning">МОЛ склада выберет тот, кто подтвердит</Typography.Text>
             ) : null}
           </Descriptions.Item>
         ) : null}
@@ -411,13 +416,15 @@ export function TransferCardModal({
           {t.createdBy?.name ?? '—'}, {formatDateTimeRu(t.createdAt)}
         </Descriptions.Item>
         <Descriptions.Item label="Решение">
-          {t.approvedAt
+          {isSelfApproved(t)
+            ? 'Подтверждение не требуется — перемещает сам себе'
+            : t.approvedAt
             ? `Согласовал ${t.approvedBy?.name ?? '—'}, ${formatDateTimeRu(t.approvedAt)}`
             : t.rejectedAt
               ? `Отклонил ${t.rejectedBy?.name ?? '—'}: ${t.rejectedReason ?? ''}`
               : t.cancelledAt
                 ? `Отменил ${t.cancelledBy?.name ?? '—'}${t.cancelledReason ? `: ${t.cancelledReason}` : ''}`
-                : `ждёт согласования${t.allowedActions.approve ? '' : ' (согласует не автор)'}`}
+                : `Ждёт подтверждения: ${whoConfirms(t)}`}
         </Descriptions.Item>
         {t.sameSite ? null : (
           <Descriptions.Item label="Операции" span="filled">
@@ -547,14 +554,18 @@ export function TransferCardModal({
             {
               title: 'Что',
               key: 'what',
-              render: (_, e) => (
-                <span>
-                  {e.actor ? <b>{e.actor.name}</b> : e.source === 'system' ? <b>Система</b> : null}
-                  {e.actor || e.source === 'system' ? ' — ' : ''}
-                  {eventText(e, t.sameSite)}
-                  {e.mol ? <Typography.Text type="secondary"> · МОЛ по заявке: {e.mol.name}</Typography.Text> : null}
-                </span>
-              ),
+              render: (_, e) => {
+                // «Самому себе» согласовала система, хотя запись сделана от имени автора.
+                const bySystem = e.event === 'approved' && e.details?.auto === true;
+                const who = (bySystem ? null : e.actor?.name) ?? (e.source === 'system' ? 'Система' : null);
+                return (
+                  <span>
+                    {who ? <><b>{who}</b> — </> : null}
+                    {eventText(e, t.sameSite)}
+                    {e.mol ? <Typography.Text type="secondary"> · МОЛ по заявке: {e.mol.name}</Typography.Text> : null}
+                  </span>
+                );
+              },
             },
             { title: 'Факт', key: 'at', width: 140, render: (_, e) => formatDateTimeRu(e.occurredAt) },
             {

@@ -7,6 +7,7 @@ import type {
   TransferApprove,
   TransferArrive,
   TransferCardPreview,
+  TransferConfirm,
   TransferCorrect,
   TransferCreate,
   TransferItemsImportResponse,
@@ -61,6 +62,8 @@ export const transfersApi = {
   cardPreview: (id: string, body: TransferCardPreview) =>
     api.post<TransferPreviewResponse>(`/transfers/${id}/preview`, body),
   approve: (id: string, body: TransferApprove) => api.post<Transfer>(`/transfers/${id}/approve`, body),
+  /** На одном объекте: согласование и передача одной командой. */
+  confirm: (id: string, body: TransferConfirm) => api.post<Transfer>(`/transfers/${id}/confirm`, body),
   correct: (id: string, body: TransferCorrect) => api.post<Transfer>(`/transfers/${id}/correct`, body),
   revoke: (id: string, body: TransferRevoke) => api.post<Transfer>(`/transfers/${id}/revoke`, body),
   reject: (id: string, reason: string) => api.post<Transfer>(`/transfers/${id}/reject`, { reason }),

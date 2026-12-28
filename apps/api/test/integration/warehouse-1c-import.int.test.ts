@@ -120,6 +120,8 @@ suite(
         1,
         12.5,
       ],
+      // Единицы нет в справочнике: импорт пишет её как в 1С, ручная загрузка — нет.
+      ['10.08', P('Биты (набор)'), 'Склад', nameB, 'g-b', tgl, 'o-4', 1, 2],
       ['10.08', P('Профиль (м)'), 'Склад', outsider, 'g-c', objActive, 'o-1', 1, 3],
     ];
     const file = xlsxFile(rows);
@@ -221,12 +223,12 @@ suite(
       expect(r.applied).toBe(false);
       const p = r.plan;
       expect(p.fatal).toEqual([]);
-      expect(p.sheet).toMatchObject({ totalRows: 9, duplicates: 1, uniqueRows: 8 });
+      expect(p.sheet).toMatchObject({ totalRows: 10, duplicates: 1, uniqueRows: 9 });
       const mine = p.uploads.filter((u) => [molA, molBLocal].includes(u.mol.id));
       expect(mine.map((u) => [u.mol.id, u.input.rows.length, u.status])).toEqual(
         expect.arrayContaining([
           [molA, 4, 'new'],
-          [molBLocal, 1, 'new'],
+          [molBLocal, 2, 'new'],
         ]),
       );
       expect(p.outside.map((o) => o.name)).toContain(outsider);
@@ -304,6 +306,10 @@ suite(
       // Дубль ФИО: загрузка — на активную локальную запись, не на неактивную ФОТ.
       expect(await uploadsOf(molBLocal)).toHaveLength(1);
       expect(await uploadsOf(molBFot)).toHaveLength(0);
+      expect((await positions(molBLocal)).map((p) => [p[1], p[2], p[3]])).toEqual([
+        [P('Биты'), 'набор', '2'],
+        [P('Профиль'), 'м', '12.5'],
+      ]);
 
       expect(await positions(molA)).toEqual([
         ['1СБ' + RUN, `${RUN} Ноутбук Dell (см)`, 'шт', '1', 'asset', '93643'],
@@ -361,10 +367,10 @@ suite(
       it('dry-run не пишет; без confirm — отказ; расхождение хоть в одной строке — отказ целиком', async () => {
         await sql`UPDATE warehouse_upload_items SET account_code = NULL WHERE upload_id = ANY(${await ids()})`;
         const dry = await run();
-        expect(dry.plan).toMatchObject({ ops: 5, rows: 5, problems: [] });
+        expect(dry.plan).toMatchObject({ ops: 6, rows: 6, problems: [] });
         expect(dry.plan.accounts).toEqual([
           { account: '01.08', typed: true, rows: 1 },
-          { account: '10.08', typed: true, rows: 4 },
+          { account: '10.08', typed: true, rows: 5 },
         ]);
         await expect(run({ apply: true })).rejects.toMatchObject({ code: 'fingerprint' });
 
@@ -388,15 +394,15 @@ suite(
                    WHERE upload_id = ${(await ids())[0]!} AND row_no = 1`;
         expect((await run()).plan.problems[0]).toMatch(/счёт уже записан и другой/);
         await sql`UPDATE warehouse_upload_items SET account_code = NULL WHERE upload_id = ANY(${await ids()})`;
-        expect(await accounts()).toEqual([null, null, null, null, null]);
+        expect(await accounts()).toEqual([null, null, null, null, null, null]);
       });
 
       it('запись: меняется только счёт; остатки и хеши прежние; повтор — 0 строк', async () => {
         const before = await snapshot();
         const stock = await positions(molA);
         const r = await run({ apply: true, confirm: await fp() });
-        expect(r.changed).toBe(5);
-        expect(await accounts()).toEqual(['01.08', '10.08', '10.08', '10.08', '10.08']);
+        expect(r.changed).toBe(6);
+        expect(await accounts()).toEqual(['01.08', '10.08', '10.08', '10.08', '10.08', '10.08']);
         expect(await snapshot()).toEqual(before);
         expect(await positions(molA)).toEqual(stock);
         // Прежняя ручная загрузка счёта не получила.
@@ -447,6 +453,24 @@ suite(
       expect(r2.changed).toBe(0);
       // Загрузка после отмены — «записана и отменена», сама не восстанавливается.
       expect((await load()).plan.uploads.find((u) => u.mol.id === molA)!.status).toBe('cancelled');
+    });
+
+    it('ручная загрузка с единицей не из справочника запрещена, хотя импорт её пишет', async () => {
+      await expect(
+        saveUpload(
+          db,
+          { kind: 'mol', id: molBLocal },
+          {
+            id: randomUUID(),
+            asOfDate: today,
+            rows: [
+              { siteId: siteActive, itemKind: 'material', nameRaw: 'X', unit: 'набор', qty: '1' },
+            ],
+          },
+          admin,
+          mskDayStart(START),
+        ),
+      ).rejects.toMatchObject({ code: 'unknown_unit' } satisfies Partial<WarehouseError>);
     });
 
     it('ручная загрузка на архивный объект по-прежнему запрещена', async () => {

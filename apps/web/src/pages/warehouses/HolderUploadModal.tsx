@@ -25,6 +25,7 @@ import type { DeliveryPurpose, Site, WarehouseHolder, WarehouseUploadParseRespon
 import { api } from '../../services/api';
 import { downloadUploadTemplate, mskToday, ruDay, warehousesApi, warehousesKeys } from '../../services/warehouses';
 import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
+import { UnitSelect } from '../../shared/ui/UnitSelect';
 import { CellText, WORK_MODAL, topCell } from '../../shared/ui/workModal';
 import { DELIVERY_PURPOSE_OPTIONS } from '../../shared/utils/deliveryPurpose';
 import { transferErrorText as errorMessage } from '../transfers/TransferFactModals';
@@ -33,14 +34,17 @@ type Draft = {
   key: string;
   siteId: string | null;
   nameRaw: string;
+  /** Код из справочника; '' — не выбрана. */
   unit: string;
   qty: string | null;
   itemKind: 'material' | 'asset';
   inventoryNumber: string | null;
   purpose: DeliveryPurpose | null;
-  /** Ошибки из файла — пока строку не поправили. */
+  /** Ошибки из файла, кроме единицы, — пока строку не поправили. */
   fileErrors?: string[];
-  warnings?: string[];
+  /** Единица из файла не нашлась: как она написана и что показать, пока её не выбрали. */
+  unitRaw?: string;
+  unitError?: string;
 };
 
 const blank = (): Draft => ({
@@ -56,7 +60,8 @@ const blank = (): Draft => ({
 
 /** Чего в строке ещё нет (новая строка — не ошибка) и что в ней неверно. С обоими не сохранить. */
 function draftProblems(d: Draft): { missing: string[]; wrong: string[] } {
-  if (d.fileErrors?.length) return { missing: [], wrong: d.fileErrors };
+  const fromFile = [...(d.fileErrors ?? []), ...(d.unitError ? [d.unitError] : [])];
+  if (fromFile.length) return { missing: [], wrong: fromFile };
   const missing: string[] = [];
   const wrong: string[] = [];
   if (!d.siteId) missing.push('объект');
@@ -137,6 +142,18 @@ export function HolderUploadModal({
   const patch = (key: string, p: Partial<Draft>) =>
     setRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...p, fileErrors: undefined } : r)));
 
+  /**
+   * Единица строки. Выбранная вместо незнакомой ставится и остальным строкам файла с тем же
+   * написанием, где её ещё не выбрали. Снимается только ошибка единицы: другие ошибки этих
+   * строк («Признак не распознан») человек мог и не видеть.
+   */
+  const setUnit = (key: string, unit: string) =>
+    setRows((prev) => {
+      const written = prev.find((r) => r.key === key)?.unitRaw?.toLowerCase();
+      const same = (r: Draft) => !!unit && !!written && !!r.unitError && r.unitRaw?.toLowerCase() === written;
+      return prev.map((r) => (r.key === key || same(r) ? { ...r, unit, unitError: undefined } : r));
+    });
+
   const readFile = async (file: File) => {
     setBusy(true);
     setError(null);
@@ -149,13 +166,14 @@ export function HolderUploadModal({
           key: crypto.randomUUID(),
           siteId: r.siteId,
           nameRaw: r.nameRaw,
-          unit: r.unit,
+          unit: r.unitError ? '' : r.unit,
           qty: r.qty,
           itemKind: r.itemKind,
           inventoryNumber: r.inventoryNumber,
           purpose: r.purpose,
-          fileErrors: r.errors.length ? r.errors.map((e) => `Строка ${r.rowNo}: ${e}`) : undefined,
-          warnings: r.warnings,
+          fileErrors: r.errors.filter((e) => e !== r.unitError).map((e) => `Строка ${r.rowNo}: ${e}`),
+          unitRaw: r.unitError ? r.unit : undefined,
+          unitError: r.unitError ? `Строка ${r.rowNo}: ${r.unitError}` : undefined,
         })),
       );
     } catch (err) {
@@ -197,7 +215,7 @@ export function HolderUploadModal({
           rows: rows.map((r) => ({
             siteId: r.siteId!,
             nameRaw: r.nameRaw.trim(),
-            unit: r.unit.trim(),
+            unit: r.unit,
             qty: r.qty!,
             itemKind: r.itemKind,
             inventoryNumber: r.inventoryNumber?.trim() || null,
@@ -310,7 +328,7 @@ export function HolderUploadModal({
         dataSource={rows}
         tableLayout="fixed"
         // На узком экране поля над таблицей занимают несколько строк — там прокручивается окно.
-        scroll={{ y: narrow ? undefined : TABLE_HEIGHT, x: 1180 }}
+        scroll={{ y: narrow ? undefined : TABLE_HEIGHT, x: 1204 }}
         locale={{ emptyText: 'Выберите файл или добавьте строки вручную' }}
         rowClassName={(_, idx) => (problems[idx]?.wrong.length ? 'matcheck-upload-row-error' : '')}
         columns={[
@@ -352,9 +370,10 @@ export function HolderUploadModal({
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     Заполните: {problems[idx]!.missing.join(', ')}
                   </Typography.Text>
-                ) : r.warnings?.length ? (
-                  <Typography.Text type="warning" style={{ fontSize: 12 }}>
-                    {r.warnings.join('; ')}
+                ) : r.unitRaw ? (
+                  // На месте снятой ошибки: строка не меняет высоту, видно, что заменено.
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    Единица в файле: «{r.unitRaw}»
                   </Typography.Text>
                 ) : null}
               </div>
@@ -363,9 +382,17 @@ export function HolderUploadModal({
           {
             title: 'Ед.',
             key: 'unit',
-            width: 76,
+            width: 100,
             onCell: topCell,
-            render: (_, r) => <Input aria-label="Единица" value={r.unit} maxLength={16} onChange={(e) => patch(r.key, { unit: e.target.value })} />,
+            render: (_, r) => (
+              <UnitSelect
+                aria-label="Единица"
+                size="middle"
+                style={{ width: '100%' }}
+                value={r.unit || null}
+                onChange={(v) => setUnit(r.key, v ?? '')}
+              />
+            ),
           },
           {
             title: 'Кол-во',

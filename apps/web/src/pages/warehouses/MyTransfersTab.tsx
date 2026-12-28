@@ -1,12 +1,12 @@
-import { Segmented, Tag } from 'antd';
+import { Segmented } from 'antd';
 import { useQuery } from '@tanstack/react-query';
 import type { TransferListItem } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
-import { TransferRoute } from '../transfers/sides';
-import { stateLabel } from '../transfers/transferLabels';
-import { formatDateRu } from '../../shared/utils/formatRu';
+import { useAuthStore } from '../../stores/auth';
+import { useTransfersRefetchInterval } from '../../shared/hooks/useAwaitingMyApproval';
 import { ResponsiveTable } from '../../shared/ui/ResponsiveTable';
-import type { ToolColumn } from '../../shared/ui/columnTools';
+import { TransferListCard, transferColumns } from '../transfers/transferColumns';
+import { TransfersStrip } from '../transfers/TransfersStrip';
 import { sideTitle } from '../transfers/sides';
 import { tableWidth } from './positionsTable';
 import { LoadError, busy } from './shared';
@@ -27,65 +27,61 @@ export function MyTransfersBucket({ value, onChange }: { value: TransfersBucket;
   );
 }
 
+/** Сколько ожидающих показать над списком; остальные — в самом списке. */
+const AWAITING_SHOWN = 10;
+
 /**
  * «Мои материалы» → «Перемещения»: заявки своего держателя — исходящие и входящие.
- * Какие именно, решает сервер (скоуп держателя у роли member); здесь только список и
- * переход в карточку.
+ * Какие именно, решает сервер (скоуп держателя у роли member); здесь список и переход в
+ * карточку. Сверху — те, что ждут подтверждения этим человеком: он получатель.
  */
 export function MyTransfersTab({ bucket, onOpen }: { bucket: TransfersBucket; onOpen: (id: string) => void }) {
+  const refetchInterval = useTransfersRefetchInterval();
+  const isMember = useAuthStore((s) => s.user?.role) === 'member';
   const q = { bucket, limit: 200 } as const;
   const list = useQuery({
     queryKey: transfersKeys.list(q),
     queryFn: () => transfersApi.list(q),
+    refetchInterval,
+  });
+  const awaitingQuery = { bucket: 'active', awaiting: true, limit: AWAITING_SHOWN } as const;
+  const awaiting = useQuery({
+    queryKey: transfersKeys.list(awaitingQuery),
+    queryFn: () => transfersApi.list(awaitingQuery),
+    enabled: isMember,
+    refetchInterval,
   });
   const nothing = bucket === 'active' ? 'Текущих заявок нет' : 'Завершённых заявок нет';
-  const columns: ToolColumn<TransferListItem>[] = [
-    {
-      title: '№',
-      key: 'no',
-      width: 110,
-      tools: { text: (r) => String(r.displayId), sortValue: (r) => r.displayId, filter: false },
-      render: (_: unknown, r) => <a onClick={() => onOpen(r.id)}>{r.displayId}</a>,
-    },
-    {
-      title: 'Состояние',
-      key: 'state',
-      width: 190,
-      tools: { text: (r) => stateLabel(r.state, r.sameSite).label },
-      render: (_: unknown, r) => {
-        const s = stateLabel(r.state, r.sameSite);
-        return <Tag color={s.color}>{s.label}</Tag>;
-      },
-    },
-    {
-      title: 'От кого → кому',
-      key: 'route',
-      ellipsis: false,
-      tools: { text: (r) => [sideTitle(r.from), sideTitle(r.to)] },
-      render: (_: unknown, r) => <TransferRoute t={r} />,
-    },
-    {
-      title: 'Создана',
-      key: 'createdAt',
-      width: 140,
-      tools: { date: (r) => r.createdAt, sortValue: (r) => r.createdAt },
-      render: (_: unknown, r) => formatDateRu(r.createdAt),
-    },
-  ];
+  const columns = transferColumns();
   if (list.isError) return <LoadError what="перемещения" onRetry={() => void list.refetch()} />;
   return (
-    <ResponsiveTable<TransferListItem>
-      rowKey="id"
-      loading={busy(list)}
-      items={list.data?.items ?? []}
-      columns={columns}
-      autoColumnTools={{ total: list.data?.total ?? 0 }}
-      mobileTable
-      cardRender={() => null}
-      scrollX={tableWidth(columns, 280)}
-      emptyText={list.data ? nothing : ' '}
-      pagination={{ pageSize: 200, showSizeChanger: false, hideOnSinglePage: true }}
-      onRowClick={(r) => onOpen(r.id)}
-    />
+    // Отступ — чтобы липкая шапка страницы не накрывала верхний край.
+    <div style={{ paddingTop: 8 }}>
+      <TransfersStrip
+        title="Ждут вашего подтверждения"
+        rows={awaiting.data?.items ?? []}
+        total={awaiting.data?.total ?? 0}
+        route={(t) => (
+          <>
+            {t.from.site.code} · {sideTitle(t.from)} → {t.sameSite ? '' : `${t.to.site.code} · `}
+            {sideTitle(t.to)}
+          </>
+        )}
+        onOpen={(t) => onOpen(t.id)}
+      />
+      <ResponsiveTable<TransferListItem>
+        rowKey="id"
+        loading={busy(list)}
+        items={list.data?.items ?? []}
+        columns={columns}
+        numbered
+        autoColumnTools={{ total: list.data?.total ?? 0 }}
+        cardRender={(r) => <TransferListCard row={r} />}
+        scrollX={56 + tableWidth(columns, 210)}
+        emptyText={list.data ? nothing : ' '}
+        pagination={{ pageSize: 200, showSizeChanger: false, hideOnSinglePage: true }}
+        onRowClick={(r) => onOpen(r.id)}
+      />
+    </div>
   );
 }

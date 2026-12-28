@@ -272,6 +272,25 @@ suite('перемещение: вложения и позиции из Excel (р
     });
     expect(empty.statusCode).toBe(400);
     expect(empty.json()).toMatchObject({ error: 'empty_xlsx' });
+    // В столбце «Ед.» — список единиц справочника; заполненный шаблон читается обратно.
+    const form = new ExcelJS.Workbook();
+    await form.xlsx.load(tpl.rawPayload as unknown as ArrayBuffer);
+    const page = form.worksheets[0]!;
+    const codes = (await sql<{ code: string }[]>`SELECT code FROM units WHERE is_active ORDER BY code`).map((u) => u.code);
+    expect(page.getCell('B2').dataValidation).toMatchObject({
+      type: 'list',
+      formulae: [`'Единицы'!$A$2:$A$${codes.length + 1}`],
+    });
+    const listed = form.getWorksheet('Единицы')!.getColumn(1).values.slice(2);
+    expect([...listed].sort()).toEqual([...codes].sort());
+    page.getRow(2).values = ['Труба 32', 'м', 12];
+    const filled = await app.inject({
+      method: 'POST',
+      url: '/api/v1/transfers/items-import',
+      ...multipartBody('заполненный.xlsx', Buffer.from(await form.xlsx.writeBuffer())),
+    });
+    expect(filled.statusCode, filled.body).toBe(200);
+    expect(filled.json()).toMatchObject({ withErrors: 0, rows: [{ nameRaw: 'Труба 32', unit: 'м', qty: '12' }] });
     const notXlsx = await app.inject({
       method: 'POST',
       url: '/api/v1/transfers/items-import',

@@ -86,7 +86,7 @@ export async function correctTransfer(
 
     // Блокирует остаток обеих сторон — до проверки, хватает ли отправителю.
     const watch = await watchDependents(tx, t);
-    await assertStockForMore(tx, t, items, current, next);
+    await assertStockForMore(tx, t, items, current, next, actor);
     const now = new Date();
     const lines = await tx
       .select({ id: deliveryItems.id, itemId: deliveryItems.transferItemId })

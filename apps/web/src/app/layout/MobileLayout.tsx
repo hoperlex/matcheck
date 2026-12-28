@@ -4,12 +4,13 @@ import { MenuOutlined, UserOutlined } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
-import { menuItems } from './navItems';
+import { MY_MATERIALS_PATH, menuItems } from './navItems';
 import { roleLabel } from '../../shared/constants/roleLabels';
 import { UserProfileModal } from '../../components/UserProfileModal';
 import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
 import { NotificationsBell } from '../../components/NotificationsBell';
 import { useOperationsCounters } from '../../shared/hooks/useOperationsCounters';
+import { useAwaitingMyApproval } from '../../shared/hooks/useAwaitingMyApproval';
 import { sectionUrl } from '../../shared/listMemory';
 
 const { Header, Content, Footer } = Layout;
@@ -26,6 +27,7 @@ export function MobileLayout() {
   const [profileOpen, setProfileOpen] = useState(false);
   const counters = useOperationsCounters();
   const operationsCount = counters.data?.completedToday ?? 0;
+  const awaitingCount = useAwaitingMyApproval(user?.role === 'member');
 
   // Мемоизируем меню: без этого label с Tag пересоздаётся на каждом рендере и
   // antd Menu ремонтирует узел label → тег «Сегодня: +N» мигает. useMemo — до
@@ -44,11 +46,18 @@ export function MobileLayout() {
               Сегодня: +{operationsCount}
             </Tag>
           </span>
+        ) : n.path === MY_MATERIALS_PATH && awaitingCount > 0 ? (
+          <span>
+            {n.label}
+            <Tag color="gold" style={{ marginLeft: 16, marginInlineEnd: 0 }}>
+              {awaitingCount}
+            </Tag>
+          </span>
         ) : (
           n.label
         ),
     }));
-  }, [user, perms, operationsCount]);
+  }, [user, perms, operationsCount, awaitingCount]);
   // Footer-табы — короткие label без Tag (узкие тач-цели, +N испортит верстку).
   const tabItems = useMemo(
     () =>
@@ -58,9 +67,11 @@ export function MobileLayout() {
           const orig = user
             ? menuItems(perms, user).find((n) => n.path === it.key)
             : undefined;
-          return { ...it, label: orig?.label ?? it.label };
+          // Единственный раздел «Пользователя» — вкладка внизу: число видно без открытия меню.
+          const label = orig?.label ?? it.label;
+          return { ...it, label: it.key === MY_MATERIALS_PATH && awaitingCount > 0 ? `${String(label)} (${awaitingCount})` : label };
         }),
-    [allItems, user, perms],
+    [allItems, user, perms, awaitingCount],
   );
 
   if (!user) return null;

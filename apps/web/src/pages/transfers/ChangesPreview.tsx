@@ -1,5 +1,5 @@
 // «Что изменится»: было → станет по держателям. Считает сервер той же функцией, что потом
-// проводит передачу; здесь только показ. Общий блок формы, согласования и подтверждения.
+// проводит передачу; здесь только показ. Общий блок формы и окон подтверждения.
 
 import { Alert, Spin, Table, Typography } from 'antd';
 import type { UseQueryResult } from '@tanstack/react-query';
@@ -33,10 +33,11 @@ export function previewFailure(q: Pick<UseQueryResult<TransferPreviewResponse>, 
   return !q.data || refused ? q.error : null;
 }
 
-const signed = (v: string) => (Number(v) > 0 ? `+${qtyRu(v)}` : qtyRu(v).replace('-', '−'));
+/** Остаток скрыт: только изменение, и словами — «−3» в столбце остатков читалось бы как минус. */
+const moveText = (v: string) => `${Number(v) > 0 ? 'добавится' : 'спишется'} ${qtyRu(v.replace('-', ''))}`;
 
 function Balance({ b }: { b: Change['qty'] }) {
-  if (b.before === null || b.after === null) return <b>{signed(b.delta)}</b>;
+  if (b.before === null || b.after === null) return <span>{moveText(b.delta)}</span>;
   return (
     <span>
       {qtyRu(b.before)} → <Typography.Text strong type={Number(b.after) < 0 ? 'danger' : undefined}>{qtyRu(b.after)}</Typography.Text>
@@ -48,7 +49,7 @@ function ChangeLine({ c, withSite }: { c: Change; withSite: boolean }) {
   const moved = Number(c.qty.delta) !== 0;
   return (
     <div>
-      {c.holder ? holderTitle(c.holder) : 'МОЛ склада — выберет согласующий'}
+      {c.holder ? holderTitle(c.holder) : 'МОЛ склада — выберет тот, кто подтвердит'}
       {withSite ? <Typography.Text type="secondary"> · {c.site.code}</Typography.Text> : null}
       {': '}
       {moved ? (
@@ -128,7 +129,7 @@ export function ChangesPreview({
       />
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {data.sameSite
-          ? `Материал остаётся на ${siteCode ?? 'объекте'}: меняется только, за кем он числится. Остатки изменятся после согласования и «Подтвердить передачу».`
+          ? `Материал остаётся на ${siteCode ?? 'объекте'}: меняется только, за кем он числится. Остатки изменятся сразу после «Подтвердить передачу».`
           : 'Остатки изменятся, когда получатель подтвердит приёмку. До этого груз числится за отправителем.'}
       </Typography.Text>
     </div>

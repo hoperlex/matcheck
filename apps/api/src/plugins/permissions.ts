@@ -133,6 +133,11 @@ export default fp(async (app) => {
     '/api/v1/delivery-groups/leave',
     '/api/v1/delivery-groups/:id',
     '/api/v1/shipments/:id/review',
+    // Перемещения: подтвердить или отклонить чужую заявку; предпросмотр ничего не пишет.
+    '/api/v1/transfers/:id/preview',
+    '/api/v1/transfers/:id/approve',
+    '/api/v1/transfers/:id/confirm',
+    '/api/v1/transfers/:id/reject',
   ]);
 
   app.addHook('onRequest', async (req, reply) => {

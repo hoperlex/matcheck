@@ -55,7 +55,7 @@ async function buildApp(opts: {
   process.env.REDIS_URL = 'redis://127.0.0.1:6399';
   vi.resetModules();
   const { default: permissionsPlugin } = await import('../src/plugins/permissions.js');
-  const { assertPermission } = await import('../src/lib/permissions/assert.js');
+  const { assertAnyPermission, assertPermission } = await import('../src/lib/permissions/assert.js');
   const { ALLOWED_ROLES } = await import('../src/plugins/auth.js');
 
   const instance = Fastify({ logger: false });
@@ -178,6 +178,18 @@ async function buildApp(opts: {
     { preHandler: [authorize('admin', 'manager', 'monitor')] as never },
     async () => ({ ok: 'group-members' }),
   );
+  // Предпросмотр перемещения: право подтвердить ИЛИ принять (routes/transfers.ts).
+  instance.post(
+    '/api/v1/transfers/:id/preview',
+    { preHandler: [authorize('admin', 'manager', 'inspector_kpp', 'monitor', 'member')] as never },
+    async (req) => {
+      await assertAnyPermission(req, [
+        { page: 'operations.transfers', action: 'review' },
+        { page: 'operations.deliveries', action: 'create' },
+      ]);
+      return { ok: 'preview' };
+    },
+  );
   instance.post(
     '/api/v1/deliveries/bulk-hard-delete',
     { preHandler: [authorize('admin')] as never },
@@ -230,6 +242,29 @@ const get = (i: FastifyInstance, url: string) => i.inject({ method: 'GET', url }
 const monitorGranted = (patchRow: Partial<Omit<OverrideRow, 'role' | 'pageId'>>) => [
   row('monitor', 'operations.deliveries', { canView: true, canReview: true, ...patchRow }),
 ];
+
+describe('предпросмотр перемещения: подтвердить или принять', () => {
+  const preview = async (role: UserRole, overrides: OverrideRow[] = []) => {
+    app = await buildApp({ role, overrides });
+    return (await post(app, '/api/v1/transfers/1/preview')).statusCode;
+  };
+  const transfers = (canReview: boolean) => row('monitor', 'operations.transfers', { canView: true, canReview });
+  const deliveries = (canCreate: boolean) => row('monitor', 'operations.deliveries', { canView: true, canCreate });
+
+  it.each([
+    ['только подтверждать', true, false, 200],
+    ['только принимать', false, true, 200],
+    ['ни того ни другого', false, false, 403],
+  ])('%s', async (_, review, create, status) => {
+    expect(await preview('monitor', [transfers(review), deliveries(create)])).toBe(status);
+  });
+
+  it('по умолчанию открыт «Мониторингу» и инспектору, наблюдателю — нет', async () => {
+    expect(await preview('monitor')).toBe(200);
+    expect(await preview('inspector_kpp')).toBe(200);
+    expect(await preview('observer', [row('observer', 'operations.transfers', { canView: true })])).toBe(403);
+  });
+});
 
 describe('Мониторинг без выданных прав', () => {
   it('пишет только отметку проверки — как и было', async () => {

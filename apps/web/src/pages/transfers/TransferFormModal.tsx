@@ -42,7 +42,7 @@ import { usePermissions } from '../../shared/hooks/usePermissions';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
 import { CellText, WORK_MODAL, topCell } from '../../shared/ui/workModal';
-import { transferNoDate } from './transferLabels';
+import { isSelfApproved, sentText, transferNoDate } from './transferLabels';
 import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
 import { StockPickerModal, takenKey } from './StockPickerModal';
@@ -149,7 +149,8 @@ export function TransferFormModal({
    */
   member?: WarehouseTransferOptions;
   onClose: () => void;
-  onSaved: (card: Transfer) => void;
+  /** text — что стало с заявкой («Отправлено, подтверждает …»): сообщает тот, кто открыл форму. */
+  onSaved: (card: Transfer, text: string) => void;
 }) {
   const newId = useMemo(() => crypto.randomUUID(), []);
   // «Создать заново»: объекты у созданной заявки не меняются, поэтому при сохранении
@@ -381,8 +382,7 @@ export function TransferFormModal({
           message.error(`Файл «${f.name}» не загружен: ${transferErrorText(err)}. Приложите его в карточке.`);
         }
       }
-      message.success(updating ? 'Заявка сохранена' : 'Заявка создана и отправлена на согласование');
-      onSaved(card);
+      onSaved(card, sentText(card, !!updating));
     } catch (err) {
       setError(transferErrorText(err));
     } finally {
@@ -684,10 +684,10 @@ export function TransferFormModal({
             <Button onClick={onClose}>Отмена</Button>
             <Button type="primary" loading={busy} disabled={!!waiting} onClick={() => void save()}>
               {updating
-                ? updating.approvedAt
-                  ? 'Сохранить и отправить на повторное согласование'
+                ? updating.approvedAt && !isSelfApproved(updating)
+                  ? 'Сохранить и отправить на повторное подтверждение'
                   : 'Сохранить'
-                : 'Отправить на согласование'}
+                : 'Отправить'}
             </Button>
           </Space>
         </>
@@ -837,7 +837,7 @@ export function TransferFormModal({
         <Field label="МОЛ склада">
           <SideSelect
             ariaLabel="МОЛ склада"
-            placeholder={ask.molRequired ? 'Кто принимает на склад' : 'Можно оставить согласующему'}
+            placeholder={ask.molRequired ? 'Кто принимает на склад' : 'Можно оставить тому, кто подтвердит'}
             style={{ maxWidth: 520 }}
             allowClear
             value={molRef}
@@ -848,7 +848,7 @@ export function TransferFormModal({
           />
           <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
             На него запишется материал, пришедший на Центральный склад {warehouseCode ?? ''}
-            {ask.molRequired ? '. Обязательно: рейс могут принять до согласования' : ''}
+            {ask.molRequired ? '. Обязательно: рейс могут принять до подтверждения' : ''}
           </Typography.Text>
         </Field>
       ) : null}

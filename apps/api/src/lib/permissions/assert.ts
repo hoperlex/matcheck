@@ -3,6 +3,8 @@ import type { PageAction, PageId } from '@matcheck/contracts';
 import { isAllowed } from './matrix.js';
 import { PermissionError } from './error.js';
 
+type PermissionCell = { page: PageId; action: PageAction };
+
 /**
  * Проверка права внутри хендлера — для маршрутов класса `in-handler`, где
  * страница или действие неизвестны до обращения к БД:
@@ -21,10 +23,18 @@ import { PermissionError } from './error.js';
  * Бросает PermissionError (403 permission_denied) — его подхватывает общий
  * error-handler.
  */
-export async function assertPermission(
+export function assertPermission(
   req: FastifyRequest,
   page: PageId,
   action: PageAction,
+): Promise<void> {
+  return assertAnyPermission(req, [{ page, action }]);
+}
+
+/** То же, когда маршрут открывает любое из прав. Отказ называет первое. */
+export async function assertAnyPermission(
+  req: FastifyRequest,
+  cells: [PermissionCell, ...PermissionCell[]],
 ): Promise<void> {
   const app = req.server;
   // Плагин прав может быть не зарегистрирован — так собирают Fastify
@@ -44,8 +54,10 @@ export async function assertPermission(
   if (user.role === 'member') return;
 
   const overrides = await app.permissions.get();
-  if (isAllowed(overrides, user.role, page, action)) return;
+  const { role } = user;
+  if (cells.some((c) => isAllowed(overrides, role, c.page, c.action))) return;
 
+  const [{ page, action }] = cells;
   await app.logUnauthorized(req, 403, `permission_denied:${page}:${action}`, user.id);
   throw new PermissionError(page, action);
 }

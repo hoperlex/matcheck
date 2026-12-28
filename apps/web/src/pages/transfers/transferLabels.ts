@@ -2,11 +2,17 @@
 // карточки и журнала. Незнакомое значение (новая сборка API раньше веба) не
 // роняет экран: подпись — само значение, цвет — нейтральный.
 
-import type { Transfer, TransferEvent, TransferLinkCandidate, TransferState } from '@matcheck/contracts';
+import type {
+  Transfer,
+  TransferEvent,
+  TransferLinkCandidate,
+  TransferListItem,
+  TransferState,
+} from '@matcheck/contracts';
 import { mskDate } from '../../shared/utils/formatRu';
 
 export const TRANSFER_STATE_LABELS: Record<TransferState, { label: string; color: string }> = {
-  requested: { label: 'Ждёт согласования', color: 'gold' },
+  requested: { label: 'Ждёт подтверждения', color: 'gold' },
   approved: { label: 'Согласовано', color: 'blue' },
   shipped: { label: 'В пути', color: 'processing' },
   arrived: { label: 'На сверке', color: 'orange' },
@@ -21,8 +27,10 @@ export function stateLabel(state: string, sameSite = false): { label: string; co
   return TRANSFER_STATE_LABELS[state as TransferState] ?? { label: state, color: 'default' };
 }
 
+export type FlagLabel = { key: string; label: string; color: string };
+
 /** Признаки рядом со статусом — в порядке важности. */
-export function flagLabels(flags: Transfer['flags'], sameSite = false): { key: string; label: string; color: string }[] {
+export function flagLabels(flags: Transfer['flags'], sameSite = false): FlagLabel[] {
   const out: { key: string; label: string; color: string }[] = [];
   if (flags.factAfterClose) out.push({ key: 'factAfterClose', label: 'Факт после отмены', color: 'red' });
   if (flags.stockWarning) out.push({ key: 'stockWarning', label: 'Не хватает остатка — исправьте', color: 'red' });
@@ -35,6 +43,31 @@ export function flagLabels(flags: Transfer['flags'], sameSite = false): { key: s
   if (flags.autoShipment && !sameSite) out.push({ key: 'autoShipment', label: 'Отгрузка создана по приёмке', color: 'default' });
   if (flags.hasDuplicate) out.push({ key: 'hasDuplicate', label: 'Есть повторное оформление', color: 'purple' });
   return out;
+}
+
+/** Пометка, которую нельзя пропустить: в списке она красная. */
+export const isAlarm = (f: FlagLabel): boolean => f.color === 'red' || f.color === 'volcano';
+
+/** Согласовано системой: автор перемещает сам себе, подтверждать некому. */
+export function isSelfApproved(t: Pick<Transfer, 'approvedAt' | 'events'>): boolean {
+  const last = [...t.events].reverse().find((e) => e.event === 'approved');
+  return !!t.approvedAt && last?.details?.auto === true;
+}
+
+/**
+ * Кто подтверждает: получатель или менеджер. У Центрального склада своей учётной записи
+ * нет, а самому себе (когда числится меньше указанного) человек не подтверждает.
+ */
+export function whoConfirms(t: Pick<Transfer, 'from' | 'to'>): string {
+  const of = (s: Transfer['from']) => (s.kind === 'mol' ? s.mol : s.kind === 'contractor' ? s.contractor : null);
+  const to = of(t.to);
+  return to && to.id !== of(t.from)?.id ? `${to.name} или менеджер` : 'менеджер';
+}
+
+/** Что стало с заявкой после отправки или правки. */
+export function sentText(t: Transfer, edited = false): string {
+  if (t.approvedAt) return edited ? 'Заявка сохранена, можно везти' : 'Согласовано, можно везти';
+  return `${edited ? 'Заявка сохранена' : 'Отправлено'}, подтверждает ${whoConfirms(t)}`;
 }
 
 const SIDE = { shipment: 'отгрузка', delivery: 'приёмка' } as const;
@@ -54,6 +87,7 @@ function correctedLines(raw: unknown): string {
 /**
  * События для показа. На одном объекте приёмка и отгрузка — внутренние записи: автоотгрузку
  * не показываем никогда, а пометки на удаление — если они часть «Отменить передачу».
+ * Подтверждение одной кнопкой сервер пишет двумя событиями; человек сделал одно действие.
  */
 export function visibleEvents<E extends Pick<TransferEvent, 'event' | 'details'>>(events: E[], sameSite: boolean): E[] {
   if (!sameSite) return events;
@@ -61,6 +95,7 @@ export function visibleEvents<E extends Pick<TransferEvent, 'event' | 'details'>
   return events.filter(
     (e) =>
       !((e.event === 'shipped' || e.event === 'reverted') && e.details?.auto === true) &&
+      !(e.event === 'approved' && e.details?.withReceipt === true) &&
       !(revoked && e.event === 'reverted' && e.details?.action === 'marked'),
   );
 }
@@ -74,7 +109,7 @@ export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>
     case 'edited':
       return 'изменил заявку';
     case 'approved':
-      return 'согласовал';
+      return d.auto ? 'согласовано без подтверждения: перемещает сам себе' : 'согласовал';
     case 'approval_reset':
       return 'заявка изменена — согласование снято';
     case 'rejected':
@@ -120,6 +155,16 @@ export function eventText(e: Pick<TransferEvent, 'event' | 'details' | 'source'>
     default:
       return e.event;
   }
+}
+
+/** «Иванов И. И. — подтвердил приёмку» — последнее действие в списке. */
+export function lastEventText(r: Pick<TransferListItem, 'lastEvent' | 'sameSite'>): string {
+  const e = r.lastEvent;
+  if (!e) return '—';
+  // Почему — видно в самой строке: в «От кого» и «Кому» один и тот же человек.
+  if (e.event === 'approved' && e.auto) return 'Согласовано без подтверждения';
+  const what = eventText({ event: e.event, details: { auto: e.auto }, source: 'portal' }, r.sameSite);
+  return e.actor && !e.auto ? `${e.actor.name} — ${what}` : what.charAt(0).toUpperCase() + what.slice(1);
 }
 
 /** Статус приёмки или отгрузки — для блоков карточки (полная подпись — в самой операции). */

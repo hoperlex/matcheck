@@ -103,8 +103,11 @@ export type RouteRule = RuleMeta &
    * assertPermission(). Хуки такой маршрут пропускают; строка нужна, чтобы
    * тест реестра видел, что маршрут не забыт, а сознательно проверяется
    * внутри.
+   *
+   * anyOf — хендлер пускает с любой из ячеек (assertAnyPermission), а не с той одной, что
+   * определит запись или тело.
    */
-  | { kind: 'in-handler'; note: string }
+  | { kind: 'in-handler'; note: string; anyOf?: true }
   /** Сознательно вне матрицы. */
   | { kind: 'always'; note: string }
   /**
@@ -132,7 +135,7 @@ const always = (note: string, meta?: RuleMeta): RouteRule => ({ kind: 'always', 
 const inHandler = (
   note: string,
   cells: { page: PageId; action: PageAction }[],
-  meta?: Omit<RuleMeta, 'cells'>,
+  meta?: Omit<RuleMeta, 'cells'> & { anyOf?: true },
 ): RouteRule => ({ kind: 'in-handler', note, cells, ...meta });
 
 /** Обе страницы Операций разом — фото и upsert ведут себя одинаково. */
@@ -701,13 +704,25 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['GET /api/v1/transfers/:id', st('operations.transfers', 'view')],
   ['POST /api/v1/transfers', st('operations.transfers', 'create')],
   ['PATCH /api/v1/transfers/:id', st('operations.transfers', 'edit')],
-  // Предпросмотр «Что изменится»: ничего не пишет; права — как у создания и у подтверждения.
+  // Предпросмотр «Что изменится» ничего не пишет: у новой заявки — право создать, у открытой —
+  // подтвердить её или принять. Чужой остаток скрывает сам предпросмотр (seesStockOf).
   ['POST /api/v1/transfers/preview', st('operations.transfers', 'create')],
-  ['POST /api/v1/transfers/:id/preview', st('operations.deliveries', 'create')],
+  [
+    'POST /api/v1/transfers/:id/preview',
+    inHandler(
+      '«Что изменится» есть и в подтверждении, и в приёмке.',
+      [
+        { page: 'operations.transfers', action: 'review' },
+        { page: 'operations.deliveries', action: 'create' },
+      ],
+      { anyOf: true },
+    ),
+  ],
   // Подтверждённая передача на одном объекте: исправить количество, отменить передачу.
-  ['POST /api/v1/transfers/:id/correct', st('operations.transfers', 'review')],
+  ['POST /api/v1/transfers/:id/correct', st('operations.transfers', 'edit')],
   ['POST /api/v1/transfers/:id/revoke', st('operations.transfers', 'delete')],
   ['POST /api/v1/transfers/:id/approve', st('operations.transfers', 'review')],
+  ['POST /api/v1/transfers/:id/confirm', st('operations.transfers', 'review')],
   ['POST /api/v1/transfers/:id/reject', st('operations.transfers', 'review')],
   ['POST /api/v1/transfers/:id/cancel', st('operations.transfers', 'delete')],
   // Факты с портала — права самих операций на объекте отправителя/получателя.

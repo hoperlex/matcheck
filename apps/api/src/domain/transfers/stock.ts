@@ -173,7 +173,10 @@ export async function evaluateStock(
   });
 }
 
-export function assertUnambiguous(lines: StockLine[], stock: StockResult[]): void {
+/** Показывать ли остаток держателя тому, кому уйдёт отказ. */
+export type SeesHolder = (holder: string) => boolean;
+
+export function assertUnambiguous(lines: StockLine[], stock: StockResult[], sees: SeesHolder): void {
   const bad = stock.flatMap((s, i) => (s.status === 'ambiguous' ? [i] : []));
   if (!bad.length) return;
   throw new TransferError(
@@ -182,12 +185,20 @@ export function assertUnambiguous(lines: StockLine[], stock: StockResult[]): voi
     `Уточните позицию — выберите из остатков: ${bad
       .map((i) => `${i + 1}. ${lines[i]!.nameRaw}`)
       .join('; ')}`,
-    { lines: bad.map((i) => ({ lineNo: i + 1, candidates: stock[i]!.candidates })) },
+    {
+      lines: bad.map((i) => ({
+        lineNo: i + 1,
+        candidates: sees(lines[i]!.holder) ? stock[i]!.candidates : [],
+      })),
+    },
   );
 }
 
-/** На одном объекте позицию нельзя передать сверх доступного. */
-export function assertEnough(lines: StockLine[], stock: StockResult[]): void {
+/**
+ * На одном объекте позицию нельзя передать сверх доступного. Количества называются только
+ * тому, кому виден остаток отправителя: получателю — лишь то, что числится меньше.
+ */
+export function assertEnough(lines: StockLine[], stock: StockResult[], sees: SeesHolder): void {
   const bad = stock.flatMap((s, i) => (s.status === 'not_enough' ? [i] : []));
   if (!bad.length) return;
   const total = (i: number) =>
@@ -205,6 +216,9 @@ export function assertEnough(lines: StockLine[], stock: StockResult[]): void {
     'not_enough_stock',
     bad
       .map((i) => {
+        if (!sees(lines[i]!.holder)) {
+          return `${lines[i]!.nameRaw}: у отправителя числится меньше, чем указано`;
+        }
         const where = lines[i]!.fromStorage ? 'на хранении доступно' : 'доступно';
         return `${lines[i]!.nameRaw}: ${where} ${stock[i]!.available}, указано ${text(total(i))}`;
       })
@@ -213,8 +227,10 @@ export function assertEnough(lines: StockLine[], stock: StockResult[]): void {
     {
       lines: bad.map((i) => ({
         lineNo: i + 1,
-        available: stock[i]!.available,
-        requested: text(total(i)),
+        ...(sees(lines[i]!.holder) && {
+          available: stock[i]!.available,
+          requested: text(total(i)),
+        }),
         fromStorage: lines[i]!.fromStorage,
       })),
     },

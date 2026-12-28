@@ -122,7 +122,7 @@ function renderForm(qty = '2') {
 }
 const block = () => screen.queryByTestId('transfer-changes');
 const setQty = (v: string) => fireEvent.change(screen.getByRole('spinbutton', { name: 'Передать' }), { target: { value: v } });
-const send = () => screen.getByRole('button', { name: 'Отправить на согласование' }) as HTMLButtonElement;
+const send = () => screen.getByRole('button', { name: 'Отправить' }) as HTMLButtonElement;
 const available = () => screen.getByRole('spinbutton', { name: 'Передать' }).closest('tr')!.children[4]!.textContent;
 const pause = (ms: number) => act(() => new Promise((r) => setTimeout(r, ms)));
 

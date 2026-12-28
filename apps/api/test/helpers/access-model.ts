@@ -46,6 +46,11 @@ export const MONITOR_WRITE_ROUTES = new Set([
   '/api/v1/delivery-groups/leave',
   '/api/v1/delivery-groups/:id',
   '/api/v1/shipments/:id/review',
+  // Перемещения: подтвердить или отклонить чужую заявку (решение владельца 25.12.2026).
+  '/api/v1/transfers/:id/preview',
+  '/api/v1/transfers/:id/approve',
+  '/api/v1/transfers/:id/confirm',
+  '/api/v1/transfers/:id/reject',
 ]);
 
 /** Отбивает ли read-only-гард этот запрос при выключенной матрице. */

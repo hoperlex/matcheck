@@ -313,6 +313,8 @@ const OperationRefSchema = z.object({
 export const TransferAllowedActionsSchema = z.object({
   edit: z.boolean(),
   approve: z.boolean(),
+  /** На одном объекте: согласование и передача одной кнопкой (POST …/confirm). */
+  confirm: z.boolean(),
   reject: z.boolean(),
   cancel: z.boolean(),
   /** «Исправить количество» и «Отменить передачу» — подтверждённая на одном объекте. */
@@ -411,7 +413,13 @@ export const TransferListItemSchema = z.object({
   itemsCount: z.number().int(),
   assetsCount: z.number().int(),
   lastEvent: z
-    .object({ event: z.string(), at: z.string(), actor: RefSchema.nullable() })
+    .object({
+      event: z.string(),
+      at: z.string(),
+      actor: RefSchema.nullable(),
+      /** Сделала система: согласование перемещения самому себе. */
+      auto: z.boolean(),
+    })
     .nullable(),
 });
 export type TransferListItem = z.infer<typeof TransferListItemSchema>;
@@ -425,6 +433,13 @@ export const TransferListQuerySchema = z.object({
   /** Объект: заявки, где он отправитель или получатель (с direction — одна сторона). */
   siteId: z.string().uuid().optional(),
   direction: z.enum(['incoming', 'outgoing', 'any']).default('any'),
+  /** Объект отправителя и объект получателя — независимо (воронки столбцов). */
+  fromSiteId: z.string().uuid().optional(),
+  toSiteId: z.string().uuid().optional(),
+  /** Номер заявки точно: q ищет ещё и по объектам, людям и подрядчикам. */
+  number: z.coerce.number().int().positive().max(2_147_483_647).optional(),
+  /** Только заявки, которые ждут решения этого пользователя (как awaitingMyApproval). */
+  awaiting: queryBool.optional(),
   /** active — «В работе», closed — «Завершённые», all — все. */
   bucket: z.enum(['active', 'closed', 'all']).default('active'),
   state: TransferStateSchema.optional(),
@@ -451,7 +466,7 @@ export type TransferListQuery = z.infer<typeof TransferListQuerySchema>;
 export const TransferListResponseSchema = z.object({
   items: z.array(TransferListItemSchema),
   total: z.number().int(),
-  /** Заявки, которые текущий пользователь вправе согласовать (не свои). */
+  /** Сколько заявок ждёт решения текущего пользователя — без учёта фильтров списка. */
   awaitingMyApproval: z.number().int(),
 });
 export type TransferListResponse = z.infer<typeof TransferListResponseSchema>;
@@ -511,6 +526,21 @@ export const TransferReceiveSchema = z.object({
   items: z.array(TransferFactLineSchema).min(1).max(500),
 });
 export type TransferReceive = z.infer<typeof TransferReceiveSchema>;
+
+/**
+ * «Подтвердить передачу» на одном объекте: согласование и передача одной записью.
+ * deliveryId создаёт клиент при открытии окна — повтор запроса не заводит вторую.
+ */
+export const TransferConfirmSchema = z.object({
+  deliveryId: z.string().uuid(),
+  version: z.number().int().positive(),
+  /** Уточняют админ, менеджер и «Мониторинг»; получатель меняет только количество. */
+  toMolId: z.string().uuid().nullable().optional(),
+  centralCustody: TransferCustodySchema.nullable().optional(),
+  comment: optionalText(1000),
+  items: z.array(TransferFactLineSchema).min(1).max(500),
+});
+export type TransferConfirm = z.infer<typeof TransferConfirmSchema>;
 
 export const TransferLinkSideSchema = z.enum(['shipment', 'delivery']);
 export type TransferLinkSide = z.infer<typeof TransferLinkSideSchema>;

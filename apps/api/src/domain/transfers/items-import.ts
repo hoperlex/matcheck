@@ -7,7 +7,7 @@
 // количество 1 (пусто → 1).
 
 import ExcelJS from 'exceljs';
-import { eq } from 'drizzle-orm';
+import { asc, eq } from 'drizzle-orm';
 import type { TransferItemsImportResponse, TransferItemsImportRow } from '@matcheck/contracts';
 import { units } from '../../db/schema.js';
 import type { DbOrTx } from './service.js';
@@ -27,18 +27,56 @@ const COLUMNS = [
 
 type ColKey = (typeof COLUMNS)[number]['key'];
 
-/** Шаблон: лист «Позиции» с заголовком и лист «Как заполнить». */
-export async function itemsTemplate(): Promise<Buffer> {
+/**
+ * Выпадающий список единиц в столбце шаблона: коды — на отдельном листе «Единицы» после
+ * листа позиций (разбор берёт первый непустой лист). Список подсказывает, а не запрещает:
+ * «м2» или «компл.» человек допишет сам, и разбор их узнает.
+ */
+export async function addUnitList(
+  db: DbOrTx,
+  wb: ExcelJS.Workbook,
+  ws: ExcelJS.Worksheet,
+  column: string,
+  maxRows: number,
+): Promise<void> {
+  const list = await activeUnits(db);
+  if (!list.length) return;
+  const sheet = wb.addWorksheet('Единицы');
+  sheet.columns = [
+    { header: 'Ед.', key: 'code', width: 12 },
+    { header: 'Название', key: 'name', width: 40 },
+  ];
+  sheet.getRow(1).font = { bold: true };
+  for (const u of list) sheet.addRow(u);
+  const letter = ws.getColumn(column).letter;
+  // Правило одно на весь столбец; в типах exceljs диапазонов нет, в файл они пишутся.
+  (ws as unknown as { dataValidations: { add(range: string, rule: ExcelJS.DataValidation): void } }).dataValidations.add(
+    `${letter}2:${letter}${maxRows + 1}`,
+    {
+      type: 'list',
+      allowBlank: true,
+      formulae: [`'Единицы'!$A$2:$A$${list.length + 1}`],
+      showErrorMessage: true,
+      errorStyle: 'warning',
+      errorTitle: 'Единица',
+      error: 'Такой единицы нет в списке. Выберите из списка — иначе строка не загрузится.',
+    },
+  );
+}
+
+/** Шаблон: лист «Позиции» с заголовком, списком единиц и лист «Как заполнить». */
+export async function itemsTemplate(db: DbOrTx): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Позиции', { views: [{ state: 'frozen', ySplit: 1 }] });
   ws.columns = COLUMNS.map((c) => ({ header: c.header, key: c.key, width: c.width }));
   ws.getRow(1).font = { bold: true };
+  await addUnitList(db, wb, ws, 'unit', ITEMS_IMPORT_MAX_ROWS);
   const help = wb.addWorksheet('Как заполнить');
   help.columns = [{ header: 'Правило', key: 'r', width: 110 }];
   help.getRow(1).font = { bold: true };
   for (const r of [
     'Одна строка — одна позиция. Пустые строки пропускаются. Не больше 500 строк.',
-    'Наименование, Ед. и Кол-во обязательны. Единица — как в справочнике единиц (шт, м, м2, кг…).',
+    'Наименование, Ед. и Кол-во обязательны. Единица — из списка в столбце «Ед.».',
     'Тип: «материал» (по умолчанию) или «ОС» — оборудование. ОС — одна строка на экземпляр, количество 1.',
     'У ОС укажите инвентарный или серийный номер — по нему вторая сторона найдёт ту же единицу.',
     'Количество — число больше нуля, дробная часть через запятую или точку.',
@@ -82,6 +120,16 @@ export const UNIT_ALIASES: Record<string, string> = {
   'п/м': 'пог.м',
   пм: 'пог.м',
   'пог. м': 'пог.м',
+  'м/п': 'пог.м',
+  'м.п': 'пог.м',
+  'м.пог': 'пог.м',
+  компл: 'комп',
+  копмл: 'комп',
+  'к-т': 'комп',
+  комплект: 'комп',
+  тн: 'т',
+  пара: 'пар',
+  уп: 'упак',
   штук: 'шт',
   штука: 'шт',
   штуки: 'шт',
@@ -111,11 +159,15 @@ export function parseKind(raw: string): 'material' | 'asset' | null {
  * Общая для импорта позиций заявки и загрузки остатков склада.
  */
 export async function unitResolver(db: DbOrTx): Promise<(raw: string) => string | null> {
-  const unitRows = await db
+  return buildUnitResolver(await activeUnits(db));
+}
+
+function activeUnits(db: DbOrTx): Promise<{ code: string; name: string }[]> {
+  return db
     .select({ code: units.code, name: units.name })
     .from(units)
-    .where(eq(units.isActive, true));
-  return buildUnitResolver(unitRows);
+    .where(eq(units.isActive, true))
+    .orderBy(asc(units.code));
 }
 
 /** То же по готовому списку единиц (код, название) — без базы, для разборов и тестов. */

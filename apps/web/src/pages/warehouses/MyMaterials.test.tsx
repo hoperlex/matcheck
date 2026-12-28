@@ -11,6 +11,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UserDto, WarehouseHolderResponse, WarehouseTransferOptions } from '@matcheck/contracts';
 import { useAuthStore } from '../../stores/auth';
+import { FX, NO_ACTIONS, conSide, molSide, transferCard } from '../transfers/transferCard.fixture';
 
 const MOL = '11111111-1111-4111-8111-111111111111';
 const SA = { id: '22222222-2222-4222-8222-222222222222', code: 'Д56', name: 'ЖК ДОМ 56' };
@@ -68,7 +69,7 @@ const options: WarehouseTransferOptions = {
 };
 
 const gets = vi.hoisted(() => [] as string[]);
-const flags = vi.hoisted(() => ({ notBound: false }));
+const flags = vi.hoisted(() => ({ notBound: false, awaiting: [] as unknown[] }));
 const ApiErrorMock = vi.hoisted(
   () =>
     class extends Error {
@@ -91,7 +92,12 @@ vi.mock('../../services/api', () => ({
         if (flags.notBound) throw new ApiErrorMock(404, 'not_bound');
         return meResponse();
       }
-      if (path.startsWith('/transfers')) return { items: [], total: 0 };
+      if (path.startsWith('/transfers?')) {
+        const waiting = flags.awaiting;
+        const items = new URLSearchParams(path.split('?')[1]).get('awaiting') === 'true' ? waiting : [];
+        return { items, total: items.length, awaitingMyApproval: waiting.length };
+      }
+      if (path.startsWith('/transfers/')) return waitingCard;
       return { items: [], total: 0 };
     },
     post: async () => ({}),
@@ -107,6 +113,12 @@ vi.mock('../../services/api', () => ({
 vi.mock('../../shared/hooks/usePermissions', () => ({
   usePermissions: () => ({ can: () => false, canView: () => false }),
 }));
+
+const waitingCard = transferCard({
+  from: conSide(SA, FX.ks),
+  to: molSide(SA, { id: MOL, name: 'Кенгашев Улмас' }),
+  allowedActions: { ...NO_ACTIONS, confirm: true, reject: true },
+});
 
 const { default: HolderMaterialsPage } = await import('./HolderMaterialsPage');
 
@@ -136,6 +148,7 @@ function renderMe() {
 beforeEach(() => {
   gets.length = 0;
   flags.notBound = false;
+  flags.awaiting = [];
   useAuthStore.setState({ user: member } as never);
 });
 afterEach(() => cleanup());
@@ -164,6 +177,18 @@ describe('«Мои материалы» под «Пользователем»', 
     fireEvent.click(screen.getByRole('tab', { name: 'Перемещения' }));
     await waitFor(() => expect(gets.some((p) => p.startsWith('/transfers?'))).toBe(true));
     expect(await screen.findByText('Текущих заявок нет')).toBeTruthy();
+    expect(screen.queryByText('Ждут вашего подтверждения')).toBeNull();
+  });
+
+  it('получатель: число на вкладке, блок «Ждут вашего подтверждения», из него — карточка с кнопкой', async () => {
+    flags.awaiting = [{ ...waitingCard, itemsCount: 2, assetsCount: 0, lastEvent: null }];
+    renderMe();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Перемещения (1)' }));
+    expect(await screen.findByText('Ждут вашего подтверждения')).toBeTruthy();
+    fireEvent.click(screen.getByText('Д56 · ООО "КС" → МОЛ Кенгашев Улмас'));
+    expect((await screen.findByRole('button', { name: 'Подтвердить передачу' })).className).toContain('ant-btn-primary');
+    // Решение видно и после закрытия карточки: список и счётчик перечитываются.
+    expect(gets.filter((p) => p.includes('awaiting=true')).length).toBeGreaterThan(0);
   });
 });
 

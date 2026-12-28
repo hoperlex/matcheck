@@ -30,9 +30,11 @@ export function UnitSelect({
   style,
   variant,
   units: given,
+  'aria-label': ariaLabel,
 }: {
-  value: string | null | undefined;
-  onChange: (v: string | null) => void;
+  /** value и onChange внутри Form.Item подставляет сама форма. */
+  value?: string | null;
+  onChange?: (v: string | null) => void;
   disabled?: boolean;
   placeholder?: string;
   size?: 'small' | 'middle' | 'large';
@@ -44,6 +46,7 @@ export function UnitSelect({
    * приходят в вариантах формы). Задан — справочник не запрашивается.
    */
   units?: { code: string }[];
+  'aria-label'?: string;
 }): JSX.Element {
   const list = useQuery({
     queryKey: ['units', 'active'],
@@ -92,8 +95,9 @@ export function UnitSelect({
   return (
     <Select<string>
       value={value ?? undefined}
-      onChange={(v) => onChange(v ?? null)}
-      onClear={() => onChange(null)}
+      aria-label={ariaLabel}
+      onChange={(v) => onChange?.(v ?? null)}
+      onClear={() => onChange?.(null)}
       placeholder={placeholder}
       size={size}
       // antd v5: bordered deprecated → variant; поддерживаем оба для совместимости.

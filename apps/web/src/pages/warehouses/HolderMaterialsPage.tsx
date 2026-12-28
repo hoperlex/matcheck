@@ -29,6 +29,7 @@ import { useAuthStore } from '../../stores/auth';
 import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
+import { useAwaitingMyApproval } from '../../shared/hooks/useAwaitingMyApproval';
 import { ClampText, ResponsiveTable } from '../../shared/ui/ResponsiveTable';
 import { ResetFiltersButton } from '../../shared/ui/ResetFiltersButton';
 import { ActiveFilterChips, type ActiveFilterChip } from '../../shared/ui/ActiveFilterChips';
@@ -173,6 +174,8 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
   });
   const info = head.data ?? (tab === 'materials' ? data.data : undefined);
   // Привязки нет (сервер ответил not_bound): ни имени держателя, ни «учёт не начат».
+  // Ждут подтверждения этим человеком: он получатель. Число — и в меню.
+  const awaiting = useAwaitingMyApproval(me && isMember);
   const notBound = me && [data.error, head.error].some((e) => e instanceof ApiError && e.code === 'not_bound');
   // Запомненной страницы могло не стать: строк стало меньше.
   const list = tab === 'materials' ? data : history;
@@ -542,7 +545,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
           onChange={(k) => update({ tab: k === 'materials' ? null : k, page: null })}
           items={[
             { key: 'materials', label: 'Материалы' },
-            ...(me ? [{ key: 'transfers', label: 'Перемещения' }] : []),
+            ...(me ? [{ key: 'transfers', label: awaiting > 0 ? `Перемещения (${awaiting})` : 'Перемещения' }] : []),
             { key: 'history', label: 'История' },
           ]}
         />
@@ -723,8 +726,9 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
             editing={editing}
             member={me && isMember ? memberOptions.data : undefined}
             onClose={() => setEditing(null)}
-            onSaved={() => {
+            onSaved={(_card, text) => {
               setEditing(null);
+              message.success(text);
               void qc.invalidateQueries({ queryKey: warehousesKeys.all });
               void qc.invalidateQueries({ queryKey: transfersKeys.all });
             }}
@@ -738,14 +742,14 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
             lockFrom={!form.to}
             member={me && isMember ? memberOptions.data : undefined}
             onClose={() => setForm(null)}
-            onSaved={(card: Transfer) => {
+            onSaved={(card: Transfer, text) => {
               setForm(null);
               setSelected(new Map());
               void qc.invalidateQueries({ queryKey: warehousesKeys.all });
               void qc.invalidateQueries({ queryKey: transfersKeys.all });
               message.success(
                 <span>
-                  Заявка {transferNo(card.displayId)} отправлена на согласование · <a onClick={() => openTransfer(card.id)}>открыть</a>
+                  {text} · <a onClick={() => openTransfer(card.id)}>открыть</a>
                 </span>,
               );
             }}

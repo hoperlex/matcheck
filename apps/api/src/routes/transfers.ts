@@ -22,6 +22,7 @@ import {
   TransferApproveSchema,
   TransferCancelSchema,
   TransferCardPreviewSchema,
+  TransferConfirmSchema,
   TransferCorrectSchema,
   TransferCreateSchema,
   TransferListQuerySchema,
@@ -35,7 +36,7 @@ import {
 } from '@matcheck/contracts';
 import { createBoundedLimiter, LimiterBusyError } from '../lib/bounded-limiter.js';
 import { PdfRenderError } from '../lib/pdf.js';
-import { assertPermission } from '../lib/permissions/assert.js';
+import { assertAnyPermission, assertPermission } from '../lib/permissions/assert.js';
 import type { AuthUser } from '../plugins/auth.js';
 import { publishEvent } from './events.js';
 import {
@@ -54,6 +55,7 @@ import {
 } from '../domain/transfers/service.js';
 import {
   arriveTransfer,
+  confirmTransfer,
   linkCandidates,
   linkTransfer,
   receiveTransfer,
@@ -324,7 +326,10 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   r.post(
     '/api/v1/transfers/:id/preview',
     {
-      preHandler: [app.authenticate, app.authorize('admin', 'manager', 'inspector_kpp')],
+      preHandler: [
+        app.authenticate,
+        app.authorize('admin', 'manager', 'inspector_kpp', 'monitor', 'member'),
+      ],
       schema: {
         params: IdParams,
         body: TransferCardPreviewSchema,
@@ -332,8 +337,11 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req, reply) => {
-      // Для окон «Согласовать» и «Подтвердить»: право — как у подтверждения.
-      await assertPermission(req, 'operations.deliveries', 'create');
+      // Чужой остаток тому, кому он не положен, скрывает сам предпросмотр.
+      await assertAnyPermission(req, [
+        { page: 'operations.transfers', action: 'review' },
+        { page: 'operations.deliveries', action: 'create' },
+      ]);
       try {
         return await previewTransferCard(app.db, req.params.id, req.body, actorOf(req));
       } catch (err) {
@@ -369,7 +377,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   const decision = <T extends z.ZodTypeAny>(
     path: string,
     body: T,
-    action: 'review' | 'delete',
+    action: 'review' | 'edit' | 'delete',
     run: (id: string, input: z.infer<T>, actor: TransferActor) => Promise<CommandResult>,
     roles: AuthUser['role'][] = ['admin', 'manager'],
   ) =>
@@ -393,14 +401,33 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       },
     );
 
-  decision('/api/v1/transfers/:id/approve', TransferApproveSchema, 'review', (id, input, actor) =>
-    approveTransfer(app.db, id, input, actor),
+  // Подтверждают и отклоняют также «Мониторинг» и получатель-«Пользователь»; чью именно
+  // заявку — решает сервис (decisionRefusal).
+  const deciders: AuthUser['role'][] = ['admin', 'manager', 'monitor', 'member'];
+  decision(
+    '/api/v1/transfers/:id/approve',
+    TransferApproveSchema,
+    'review',
+    (id, input, actor) => approveTransfer(app.db, id, input, actor),
+    deciders,
   );
-  decision('/api/v1/transfers/:id/reject', TransferRejectSchema, 'review', (id, input, actor) =>
-    rejectTransfer(app.db, id, input, actor),
+  decision(
+    '/api/v1/transfers/:id/confirm',
+    TransferConfirmSchema,
+    'review',
+    (id, input, actor) => confirmTransfer(app.db, id, input, actor),
+    deciders,
   );
-  // Подтверждённая передача на одном объекте (corrections.ts).
-  decision('/api/v1/transfers/:id/correct', TransferCorrectSchema, 'review', (id, input, actor) =>
+  decision(
+    '/api/v1/transfers/:id/reject',
+    TransferRejectSchema,
+    'review',
+    (id, input, actor) => rejectTransfer(app.db, id, input, actor),
+    deciders,
+  );
+  // Подтверждённая передача на одном объекте (corrections.ts). Право — «Редактировать»: с
+  // «Проверять» маршрут открылся бы «Мониторингу», который только подтверждает.
+  decision('/api/v1/transfers/:id/correct', TransferCorrectSchema, 'edit', (id, input, actor) =>
     correctTransfer(app.db, id, input, actor),
   );
   decision('/api/v1/transfers/:id/revoke', TransferRevokeSchema, 'delete', (id, input, actor) =>
@@ -611,7 +638,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       return reply
         .header('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         .header('content-disposition', disposition('attachment', 'Шаблон позиций перемещения.xlsx'))
-        .send(await itemsTemplate());
+        .send(await itemsTemplate(app.db));
     },
   );
 

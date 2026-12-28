@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type {
   TransferArrive,
+  TransferConfirm,
   TransferFactLine,
   TransferLink,
   TransferLinkCandidate,
@@ -41,7 +42,9 @@ import { assertTrip, isSameSite, sidesOf } from './sides.js';
 import { parseHolder } from '../warehouse/key.js';
 import {
   TransferError,
+  approveLocked,
   assertFreshVersion,
+  assertMayDecide,
   canonQty,
   checkStockAtReceipt,
   factsPresent,
@@ -669,156 +672,229 @@ export function assertNotOver(items: ItemRow[], received: Map<string, string | n
   );
 }
 
+function assertAllChecked(items: ItemRow[], received: Map<string, string | null>): void {
+  const unchecked = items.filter((i) => received.get(i.id) == null);
+  if (!unchecked.length) return;
+  throw new TransferError(400, 'unchecked_lines', 'Сверьте все строки (0 — позиции нет)', {
+    items: unchecked.map((i) => i.nameRaw),
+  });
+}
+
+/** Передача, в которой не передано ничего, — не передача: у заявки есть отказ и отмена. */
+function assertSomeReceived(t: TransferRow, received: Map<string, string | null>): void {
+  if ([...received.values()].some((q) => Number(q ?? 0) > 0)) return;
+  throw new TransferError(
+    400,
+    'nothing_received',
+    t.approvedAt
+      ? 'Чтобы ничего не передавать, отмените заявку'
+      : 'Чтобы ничего не принимать, нажмите «Отклонить»',
+  );
+}
+
 export async function receiveTransfer(
   db: Db,
   id: string,
   input: TransferReceive,
   actor: TransferActor,
 ): Promise<CommandResult> {
+  return db.transaction(async (tx) => receiveLocked(tx, await lockTransfer(tx, id, actor), input, actor));
+}
+
+/**
+ * «Подтвердить передачу» на одном объекте — одна кнопка того, кто вправе решать: заявка
+ * согласуется и сразу передаётся. Всё в одной транзакции под блокировкой заявки, поэтому
+ * отказ на любом шаге не оставляет её согласованной наполовину.
+ *
+ * Остаток проверяется один раз — по подтверждённому количеству: заявлено 100, числится 60,
+ * принять 50 можно. Заявку, согласованную со старой вкладки, та же кнопка завершает.
+ * Повтор после обрыва связи узнаётся по уже записанной приёмке с теми же количествами —
+ * раньше сверки версии, которую первая попытка успела поднять.
+ */
+export async function confirmTransfer(
+  db: Db,
+  id: string,
+  input: TransferConfirm,
+  actor: TransferActor,
+): Promise<CommandResult> {
   return db.transaction(async (tx) => {
     const t = await lockTransfer(tx, id, actor);
-    assertSiteActor(actor, t.toSiteId, 'Приёмку');
+    if (!isSameSite(t)) {
+      throw new TransferError(
+        409,
+        'not_same_site',
+        'Между объектами отгрузку и приёмку отмечает КПП — подтвердите саму заявку',
+      );
+    }
+    assertMayDecide(actor, t);
     const facts = await loadFacts(tx, id);
-    let items = await loadItems(tx, id);
+    const receipt = { deliveryId: input.deliveryId, comment: input.comment, items: input.items };
+    if (facts.delivery) return receiveLocked(tx, t, { ...receipt, version: input.version }, actor);
+
+    assertOpen(t);
+    assertFreshVersion(t, input.version);
+    const items = await loadItems(tx, id);
     const received = factQty(items, input.items);
-    const unchecked = items.filter((i) => received.get(i.id) == null);
-    if (unchecked.length) {
-      throw new TransferError(400, 'unchecked_lines', 'Сверьте все строки (0 — позиции нет)', {
-        items: unchecked.map((i) => i.nameRaw),
-      });
-    }
-    const now = new Date();
-    // На одном объекте приезда нет: момент передачи — подтверждение.
-    const sameSite = isSameSite(t);
-    const at = sameSite ? now : timeOf(input.arrivedAt);
-    const touched: TouchedOperation[] = [];
-    let deliveryId: string;
-    let started: 'portal' | 'existing';
-
-    if (facts.delivery) {
-      deliveryId = facts.delivery.id;
-      const [d] = await tx.select().from(deliveries).where(eq(deliveries.id, deliveryId)).for('update');
-      if (!d) throw new Error('primary delivery vanished');
-      const current = await operationQty(tx, 'delivery', deliveryId);
-      if (facts.delivery.statusCode === 'confirmed_mol') {
-        const same = items.every((i) => (current.get(i.id) ?? null) === received.get(i.id));
-        if (same) return { id, changed: false };
-        throw new TransferError(
-          409,
-          'already_received',
-          sameSite
-            ? 'Передача уже подтверждена — количество меняет «Исправить количество» в карточке перемещения'
-            : 'Приёмка уже подтверждена — количество исправляют в карточке приёмки',
-          { deliveryId },
-        );
-      }
-      items = await ensureAssets(tx, items);
-      const lines = await tx
-        .select({ id: deliveryItems.id, itemId: deliveryItems.transferItemId, lineNo: deliveryItems.lineNo })
-        .from(deliveryItems)
-        .where(eq(deliveryItems.deliveryId, deliveryId));
-      // В приёмке есть строки не из заявки, а части строк заявки нет: досоздать их
-      // значило бы посчитать одно и то же дважды (на планшете «Опалубка щитовая», в
-      // заявке «Опалубка»). Пусть строки сопоставит человек в карточке приёмки.
-      const missing = items.filter((i) => !lines.some((l) => l.itemId === i.id));
-      if (missing.length && lines.some((l) => l.itemId === null)) {
-        throw new TransferError(
-          409,
-          'unmatched_lines',
-          'В приёмке есть строки не из заявки — сопоставьте их со строками заявки в карточке приёмки',
-          { items: missing.map((i) => i.nameRaw) },
-        );
-      }
-      let nextLineNo = Math.max(0, ...lines.map((l) => l.lineNo)) + 1;
-      for (const i of items) {
-        const q = received.get(i.id) ?? null;
-        const own = lines.filter((l) => l.itemId === i.id);
-        if (own.length) {
-          // Строк одной позиции бывает несколько (планшет разбил) — факт целиком
-          // кладём в первую, остальные обнуляем, чтобы сумма была равна введённому.
-          await tx.update(deliveryItems).set({ qtyActual: q }).where(eq(deliveryItems.id, own[0]!.id));
-          for (const extra of own.slice(1)) {
-            await tx.update(deliveryItems).set({ qtyActual: '0' }).where(eq(deliveryItems.id, extra.id));
-          }
-        } else {
-          await tx.insert(deliveryItems).values({
-            ...lineFromItem(i, nextLineNo++, { qtyPlanned: canonQty(i.qty), qtyActual: q }),
-            deliveryId,
-          });
-        }
-      }
-      await tx
-        .update(deliveries)
-        .set({
-          statusId: await statusIdOf(tx, 'delivery', 'confirmed_mol'),
-          confirmedByMolUserId: sql`COALESCE(${deliveries.confirmedByMolUserId}, ${actor.id}::uuid)`,
-          confirmedByMolAt: sql`COALESCE(${deliveries.confirmedByMolAt}, ${now.toISOString()}::timestamptz)`,
-          ...(d.arrivedAt === null && { arrivedAt: at }),
-          ...(input.vehiclePlate && !d.vehiclePlate && { vehiclePlate: input.vehiclePlate }),
-          ...(input.driverName && !d.driverName && { driverName: input.driverName }),
-          version: d.version + 1,
-          updatedAt: now,
-        })
-        .where(eq(deliveries.id, deliveryId));
-      started = 'existing';
-    } else {
-      assertOpen(t);
-      if (sameSite) {
-        // Между объектами факт с КПП принимается и без согласования; на одном объекте
-        // фактом становится само согласованное решение.
-        if (!t.approvedAt) {
-          throw new TransferError(409, 'not_approved', 'Сначала перемещение нужно согласовать');
-        }
-        assertFreshVersion(t, input.version);
-        assertNotOver(items, received);
-        await checkStockAtReceipt(tx, t, items, received);
-      } else if (input.version !== undefined) {
-        assertFreshVersion(t, input.version);
-      }
-      deliveryId = input.deliveryId;
-      await assertFreeId(tx, 'delivery', deliveryId);
-      items = await ensureAssets(tx, items);
-      await insertDelivery(
-        tx,
-        t,
-        items,
-        { ...input, arrivedAt: at.toISOString() },
-        actor,
-        { statusCode: 'confirmed_mol', received },
-        await plannedForDelivery(tx, facts),
-      );
-      started = 'portal';
-    }
-    touched.push({ kind: 'delivery', id: deliveryId, siteId: t.toSiteId });
-
-    const lines = items.map((i) => ({
-      transferItemId: i.id,
-      requested: canonQty(i.qty),
-      received: received.get(i.id) ?? null,
-    }));
-    await appendTransferEvent(tx, {
-      transferId: id,
-      eventKey: `received:${deliveryId}`,
-      event: 'received',
-      source: 'portal',
-      actorUserId: actor.id,
-      molId: t.toMolId,
-      deliveryId,
-      occurredAt: now,
-      details: {
-        started,
-        lines,
-        discrepancy: lines.some((l) => Number(l.received) !== Number(l.requested)),
-      },
-    });
-    if (!facts.shipment) {
-      touched.push(
-        await createAutoShipment(tx, t, items, deliveryId, received, at, input.vehiclePlate ?? null),
-      );
-    }
-    await finish(tx, t, firstFactPatch(t, facts));
-    return { id, changed: true, touched };
+    assertAllChecked(items, received);
+    assertNotOver(items, received);
+    assertSomeReceived(t, received);
+    const approved = t.approvedAt
+      ? t
+      : await approveLocked(tx, t, facts, input, actor, { withReceipt: true });
+    return receiveLocked(tx, approved, { ...receipt, version: approved.version }, actor);
   });
+}
+
+async function receiveLocked(
+  tx: Tx,
+  t: TransferRow,
+  input: Pick<TransferReceive, 'deliveryId' | 'version' | 'items'> & Partial<TransferReceive>,
+  actor: TransferActor,
+): Promise<CommandResult> {
+  const { id } = t;
+  assertSiteActor(actor, t.toSiteId, 'Приёмку');
+  const facts = await loadFacts(tx, id);
+  let items = await loadItems(tx, id);
+  const received = factQty(items, input.items);
+  assertAllChecked(items, received);
+  const now = new Date();
+  // На одном объекте приезда нет: момент передачи — подтверждение.
+  const sameSite = isSameSite(t);
+  const at = sameSite ? now : timeOf(input.arrivedAt);
+  const touched: TouchedOperation[] = [];
+  let deliveryId: string;
+  let started: 'portal' | 'existing';
+
+  if (facts.delivery) {
+    deliveryId = facts.delivery.id;
+    const [d] = await tx.select().from(deliveries).where(eq(deliveries.id, deliveryId)).for('update');
+    if (!d) throw new Error('primary delivery vanished');
+    const current = await operationQty(tx, 'delivery', deliveryId);
+    if (facts.delivery.statusCode === 'confirmed_mol') {
+      const same = items.every((i) => (current.get(i.id) ?? null) === received.get(i.id));
+      if (same) return { id, changed: false };
+      throw new TransferError(
+        409,
+        'already_received',
+        sameSite
+          ? 'Передача уже подтверждена — количество меняет «Исправить количество» в карточке перемещения'
+          : 'Приёмка уже подтверждена — количество исправляют в карточке приёмки',
+        { deliveryId },
+      );
+    }
+    items = await ensureAssets(tx, items);
+    const lines = await tx
+      .select({ id: deliveryItems.id, itemId: deliveryItems.transferItemId, lineNo: deliveryItems.lineNo })
+      .from(deliveryItems)
+      .where(eq(deliveryItems.deliveryId, deliveryId));
+    // В приёмке есть строки не из заявки, а части строк заявки нет: досоздать их
+    // значило бы посчитать одно и то же дважды (на планшете «Опалубка щитовая», в
+    // заявке «Опалубка»). Пусть строки сопоставит человек в карточке приёмки.
+    const missing = items.filter((i) => !lines.some((l) => l.itemId === i.id));
+    if (missing.length && lines.some((l) => l.itemId === null)) {
+      throw new TransferError(
+        409,
+        'unmatched_lines',
+        'В приёмке есть строки не из заявки — сопоставьте их со строками заявки в карточке приёмки',
+        { items: missing.map((i) => i.nameRaw) },
+      );
+    }
+    let nextLineNo = Math.max(0, ...lines.map((l) => l.lineNo)) + 1;
+    for (const i of items) {
+      const q = received.get(i.id) ?? null;
+      const own = lines.filter((l) => l.itemId === i.id);
+      if (own.length) {
+        // Строк одной позиции бывает несколько (планшет разбил) — факт целиком
+        // кладём в первую, остальные обнуляем, чтобы сумма была равна введённому.
+        await tx.update(deliveryItems).set({ qtyActual: q }).where(eq(deliveryItems.id, own[0]!.id));
+        for (const extra of own.slice(1)) {
+          await tx.update(deliveryItems).set({ qtyActual: '0' }).where(eq(deliveryItems.id, extra.id));
+        }
+      } else {
+        await tx.insert(deliveryItems).values({
+          ...lineFromItem(i, nextLineNo++, { qtyPlanned: canonQty(i.qty), qtyActual: q }),
+          deliveryId,
+        });
+      }
+    }
+    await tx
+      .update(deliveries)
+      .set({
+        statusId: await statusIdOf(tx, 'delivery', 'confirmed_mol'),
+        confirmedByMolUserId: sql`COALESCE(${deliveries.confirmedByMolUserId}, ${actor.id}::uuid)`,
+        confirmedByMolAt: sql`COALESCE(${deliveries.confirmedByMolAt}, ${now.toISOString()}::timestamptz)`,
+        ...(d.arrivedAt === null && { arrivedAt: at }),
+        ...(input.vehiclePlate && !d.vehiclePlate && { vehiclePlate: input.vehiclePlate }),
+        ...(input.driverName && !d.driverName && { driverName: input.driverName }),
+        version: d.version + 1,
+        updatedAt: now,
+      })
+      .where(eq(deliveries.id, deliveryId));
+    started = 'existing';
+  } else {
+    assertOpen(t);
+    if (sameSite) {
+      // Между объектами факт с КПП принимается и без согласования; на одном объекте
+      // фактом становится само согласованное решение.
+      if (!t.approvedAt) {
+        throw new TransferError(409, 'not_approved', 'Сначала перемещение нужно согласовать');
+      }
+      assertFreshVersion(t, input.version);
+      assertNotOver(items, received);
+      assertSomeReceived(t, received);
+      await checkStockAtReceipt(tx, t, items, received, actor);
+    } else if (input.version !== undefined) {
+      assertFreshVersion(t, input.version);
+    }
+    deliveryId = input.deliveryId;
+    await assertFreeId(tx, 'delivery', deliveryId);
+    items = await ensureAssets(tx, items);
+    await insertDelivery(
+      tx,
+      t,
+      items,
+      {
+        deliveryId,
+        arrivedAt: at.toISOString(),
+        vehiclePlate: input.vehiclePlate ?? null,
+        driverName: input.driverName ?? null,
+        comment: input.comment ?? null,
+      },
+      actor,
+      { statusCode: 'confirmed_mol', received },
+      await plannedForDelivery(tx, facts),
+    );
+    started = 'portal';
+  }
+  touched.push({ kind: 'delivery', id: deliveryId, siteId: t.toSiteId });
+
+  const lines = items.map((i) => ({
+    transferItemId: i.id,
+    requested: canonQty(i.qty),
+    received: received.get(i.id) ?? null,
+  }));
+  await appendTransferEvent(tx, {
+    transferId: id,
+    eventKey: `received:${deliveryId}`,
+    event: 'received',
+    source: 'portal',
+    actorUserId: actor.id,
+    molId: t.toMolId,
+    deliveryId,
+    occurredAt: now,
+    details: {
+      started,
+      lines,
+      discrepancy: lines.some((l) => Number(l.received) !== Number(l.requested)),
+    },
+  });
+  if (!facts.shipment) {
+    touched.push(
+      await createAutoShipment(tx, t, items, deliveryId, received, at, input.vehiclePlate ?? null),
+    );
+  }
+  await finish(tx, t, firstFactPatch(t, facts));
+  return { id, changed: true, touched };
 }
 
 // ─── Привязка уже оформленной операции ──────────────────────────────────────

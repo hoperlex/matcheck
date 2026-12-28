@@ -1,7 +1,7 @@
 /**
  * Склады, этап Э2: загрузка остатков держателю на настоящем PostgreSQL.
  *   - шаблон; разбор Excel: колонки по заголовкам, объект по коду, единица по
- *     справочнику (иначе как написана, с предупреждением), признак по подписи,
+ *     справочнику (иначе — ошибка строки), признак по подписи,
  *     ошибки по строкам, «было → станет»; без колонки объекта — объект для всех;
  *   - сохранение: только admin; до начала учёта / раньше начала / в будущем — отказ;
  *     повтор того же id — та же загрузка, другое тело — 409; загрузка заменяет
@@ -53,7 +53,7 @@ async function xlsx(header: string[], rows: (string | number | null)[][]): Promi
   return Buffer.from(await wb.xlsx.writeBuffer());
 }
 
-type ParseRow = { rowNo: number; siteId: string | null; unit: string; unitKnown: boolean; qty: string | null; purpose: string | null; errors: string[]; warnings: string[] };
+type ParseRow = { rowNo: number; siteId: string | null; unit: string; unitError: string | null; qty: string | null; purpose: string | null; errors: string[] };
 type Parsed = { rows: ParseRow[]; withErrors: number; sha256: string; preview: { code: string; before: number; after: number }[] };
 
 suite('склады: загрузка остатков держателю (реальный PostgreSQL)', { timeout: 120_000 }, () => {
@@ -136,10 +136,31 @@ suite('склады: загрузка остатков держателю (ре�
     expect(res.statusCode).toBe(200);
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(res.rawPayload as unknown as ArrayBuffer);
-    expect(wb.getWorksheet('Остатки')!.getRow(1).getCell(1).value).toBe('Объект (код)');
+    const ws = wb.getWorksheet('Остатки')!;
+    expect(ws.getRow(1).getCell(1).value).toBe('Объект (код)');
+
+    // В столбце «Ед.» — список единиц справочника, до последней разрешённой строки.
+    const codes = (await sql<{ code: string }[]>`SELECT code FROM units WHERE is_active ORDER BY code`).map((u) => u.code);
+    const rule = { type: 'list', formulae: [`'Единицы'!$A$2:$A$${codes.length + 1}`] };
+    expect(ws.getCell('C2').dataValidation).toMatchObject(rule);
+    expect(ws.getCell('C5001').dataValidation).toMatchObject(rule);
+    expect(ws.getCell('B2').dataValidation).toBeUndefined();
+    const listed = wb.getWorksheet('Единицы')!.getColumn(1).values.slice(2);
+    expect([...listed].sort()).toEqual([...codes].sort());
+
+    // Заполненный шаблон читается обратно; пустой — «нет строк», лист единиц за остатки не принимается.
+    const blankFile = await parse(res.rawPayload);
+    expect((blankFile.json() as Parsed).rows).toEqual([]);
+    ws.getRow(2).values = [codeA, P('Профиль'), 'пог.м', 396, 'материал', '', '', 'Давальческий акт'];
+    const back = await parse(Buffer.from(await wb.xlsx.writeBuffer()));
+    expect(back.statusCode, back.body).toBe(200);
+    expect(back.json()).toMatchObject({
+      withErrors: 0,
+      rows: [{ siteId: siteA, unit: 'пог.м', unitError: null, qty: '396', purpose: 'tolling_act' }],
+    });
   });
 
-  it('разбор: колонки по заголовкам, ошибки и предупреждения по строкам, «было → станет»', async () => {
+  it('разбор: колонки по заголовкам, ошибки по строкам, «было → станет»', async () => {
     as(admin, 'admin');
     const file = await xlsx(
       ['Количество', 'Номенклатура', 'Ед. изм.', 'Объект', 'Признак', 'Тип'],
@@ -149,19 +170,27 @@ suite('склады: загрузка остатков держателю (ре�
         ['3', P('Лом'), 'пачки', codeB, '', ''],
         ['abc', P('Брак'), 'шт', 'НЕТ-ТАКОГО', 'Свой признак', ''],
         ['2', P('Перфоратор'), 'шт', codeB, '', 'ОС'],
+        ['4', P('Щиток'), 'Компл.', codeB, '', ''],
+        ['6', P('Саморезы'), 'уп', codeB, '', ''],
+        ['1', P('Без единицы'), '', codeB, '', ''],
         [null, null, null, null, null, null],
       ],
     );
     const res = await parse(file);
     expect(res.statusCode, res.body).toBe(200);
     const p = res.json() as Parsed;
-    expect(p.rows).toHaveLength(5);
-    expect(p.withErrors).toBe(2);
-    const [profile, cable, lom, brak, drill] = p.rows;
-    expect(profile).toMatchObject({ siteId: siteA, unit: 'пог.м', unitKnown: true, qty: '396', errors: [] });
+    expect(p.rows).toHaveLength(8);
+    expect(p.withErrors).toBe(4);
+    const [profile, cable, lom, brak, drill, set, pack, noUnit] = p.rows;
+    expect(profile).toMatchObject({ siteId: siteA, unit: 'пог.м', unitError: null, qty: '396', errors: [] });
     expect(cable).toMatchObject({ qty: '10.5', purpose: 'tolling_act', errors: [] });
-    expect(lom).toMatchObject({ unit: 'пачки', unitKnown: false, errors: [] });
-    expect(lom!.warnings[0]).toContain('не из справочника');
+    // Не из справочника — ошибка строки; исходное написание остаётся: по нему форма
+    // ставит выбранную единицу всем таким же строкам.
+    const unknown = 'Единица «пачки» не из справочника — выберите из списка';
+    expect(lom).toMatchObject({ unit: 'пачки', unitError: unknown, errors: [unknown] });
+    expect(set).toMatchObject({ unit: 'комп', unitError: null, errors: [] });
+    expect(pack).toMatchObject({ unit: 'упак', unitError: null, errors: [] });
+    expect(noUnit).toMatchObject({ unit: '', unitError: 'Нет единицы', errors: ['Нет единицы'] });
     expect(brak!.errors).toEqual(
       expect.arrayContaining([expect.stringContaining('НЕТ-ТАКОГО'), expect.stringContaining('abc'), expect.stringContaining('Свой признак')]),
     );
@@ -170,7 +199,7 @@ suite('склады: загрузка остатков держателю (ре�
     // Учёт не начат — «было» ноль; «станет» — без строк с ошибками.
     expect(p.preview).toEqual([
       expect.objectContaining({ code: codeA, before: 0, after: 2 }),
-      expect.objectContaining({ code: codeB, before: 0, after: 1 }),
+      expect.objectContaining({ code: codeB, before: 0, after: 2 }),
     ]);
 
     // Без колонки «Объект» — нужен объект для всех строк.
@@ -257,6 +286,56 @@ suite('склады: загрузка остатков держателю (ре�
       expect.objectContaining({ code: codeA, before: 1, after: 0 }),
       expect.objectContaining({ code: codeB, before: 0, after: 1 }),
     ]);
+  });
+
+  it('единица не из справочника: отказ, ничего не записано; исправленная идёт с тем же номером', async () => {
+    as(admin, 'admin');
+    const id = randomUUID();
+    const count = async () =>
+      (await sql<{ n: number }[]>`
+        SELECT (SELECT count(*) FROM warehouse_uploads WHERE id = ${id})::int
+             + (SELECT count(*) FROM warehouse_upload_items WHERE upload_id = ${id})::int AS n`)[0]!.n;
+    const body = (unit: string) => ({
+      id,
+      asOfDate: '2026-02-16',
+      rows: [row(siteA, P('Профиль'), '10'), row(siteA, P('Биты'), '2', { unit })],
+    });
+    for (const unit of ['набор', 'ШТ', 'м2', 'Штука']) {
+      const res = await save(body(unit));
+      expect(res.statusCode, unit).toBe(400);
+      expect(res.json()).toMatchObject({ error: 'unknown_unit', message: `Единица не из справочника: ${unit}` });
+    }
+    expect(await count()).toBe(0);
+    expect(await positions('2026-02-16')).toEqual([[codeA, P('Профиль'), '300']]);
+
+    expect((await save(body('комп'))).statusCode).toBe(200);
+    expect(await count()).toBe(3);
+  });
+
+  it('повтор сохранённой загрузки — та же, даже если единицу выключили, а объект ушёл в архив', async () => {
+    as(admin, 'admin');
+    const unit = `т${RUN}`;
+    await sql`INSERT INTO units (code, name) VALUES (${unit}, ${P('Тестовая единица')})`;
+    try {
+      const body = { id: randomUUID(), asOfDate: '2026-02-17', rows: [row(siteA, P('Профиль'), '7', { unit })] };
+      const [a, b] = await Promise.all([save(body), save(body)]);
+      expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
+      await sql`UPDATE units SET is_active = false WHERE code = ${unit}`;
+      await sql`UPDATE sites SET is_active = false WHERE id = ${siteA}`;
+      const again = await save(body);
+      expect(again.statusCode, again.body).toBe(200);
+      const [n] = await sql<{ uploads: number; items: number }[]>`
+        SELECT (SELECT count(*) FROM warehouse_uploads WHERE id = ${body.id})::int AS uploads,
+               (SELECT count(*) FROM warehouse_upload_items WHERE upload_id = ${body.id})::int AS items`;
+      expect(n).toEqual({ uploads: 1, items: 1 });
+      // Другое содержимое под тем же номером и новая загрузка — по действующим правилам.
+      expect((await save({ ...body, rows: [] })).statusCode).toBe(409);
+      await sql`UPDATE sites SET is_active = true WHERE id = ${siteA}`;
+      expect((await save({ ...body, id: randomUUID() })).json()).toMatchObject({ error: 'unknown_unit' });
+    } finally {
+      await sql`UPDATE sites SET is_active = true WHERE id = ${siteA}`;
+      await sql`DELETE FROM units WHERE code = ${unit}`;
+    }
   });
 
   it('подрядчику загрузка — по его записи справочника', async () => {

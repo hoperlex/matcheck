@@ -5,7 +5,7 @@
 //   1. lock_timeout/statement_timeout (на бою lock_timeout=0 — ждали бы вечно);
 //   2. try-lock на импорт целиком — второй параллельный запуск выходит (код 2);
 //   3. состояние → план → сверка отпечатка с подтверждённым dry-run;
-//   4. load: по каждому МОЛ со статусом «new» — validateUpload (архивные объекты можно) +
+//   4. load: по каждому МОЛ со статусом «new» — validateUpload (архивные объекты и любые единицы можно) +
 //      writeUploadTx (своя блокировка держателя, как у ручной загрузки);
 //      cancel: по каждой действующей загрузке плана — cancelUpload;
 //   5. повторный план обязан быть пуст (ops = 0), иначе откат.
@@ -121,7 +121,7 @@ export async function runOnecImport(
     if (opts.mode === 'load') {
       for (const u of plan.uploads) {
         if (u.status !== 'new') continue;
-        await validateUpload(tx, u.holder, u.input, state.start, { allowArchivedSites: true });
+        await validateUpload(tx, u.holder, u.input, state.start, { asInOnec: true });
         const res = await writeUploadTx(tx, u.holder, u.input, actorId, u.accounts);
         if (res.changed) changed++;
       }

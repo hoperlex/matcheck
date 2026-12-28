@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { buildUnitResolver } from '../src/domain/transfers/items-import.js';
 import {
   ONEC_COLUMNS,
+  ONEC_UNIT_ALIASES,
   OnecFileError,
   onecQty,
   parseOnecItem,
@@ -83,6 +84,27 @@ const item = (account: string, name: string, qty: number | null = 1) => {
   if (!r.ok) throw new Error(`пропуск: ${r.reason}`);
   return r.item;
 };
+
+describe('единицы: написания общего разбора', () => {
+  it('всё, что понимает импорт из 1С, понимают и загрузка остатков, и позиции заявки', () => {
+    for (const [written, code] of Object.entries(ONEC_UNIT_ALIASES)) {
+      expect([written, resolve(written)]).toEqual([written, code]);
+    }
+  });
+
+  it('«уп», «Компл.», «М2» — код справочника; «набор» — нет', () => {
+    expect(['уп', 'Уп.', 'Компл.', 'К-т', 'М2', ' пог. м '].map(resolve)).toEqual([
+      'упак',
+      'упак',
+      'комп',
+      'комп',
+      'м²',
+      'пог.м',
+    ]);
+    expect(resolve('набор')).toBeNull();
+    expect(resolve('')).toBeNull();
+  });
+});
 
 describe('1С-остатки: чтение листа', () => {
   it('колонки по заголовкам в любом порядке; точные копии убираются, пустые строки пропускаются', () => {
@@ -203,6 +225,10 @@ describe('1С-остатки: разбор позиции', () => {
     expect(item('10.08', 'Плинтус (м/п)')).toMatchObject({ unit: 'пог.м', unitVia: 'alias' });
     expect(item('10.08', 'Плинтус ( шт )')).toMatchObject({ nameRaw: 'Плинтус', unit: 'шт' });
     expect(item('10.09', 'Биты (набор)')).toMatchObject({ unit: 'набор', unitVia: 'as_written' });
+    // «Набор» добавили в справочник — единица та же: повтор импорта не станет другой загрузкой.
+    const withSet = buildUnitResolver([...UNITS, { code: 'набор', name: 'Набор' }]);
+    const again = parseOnecItem(row('10.09', 'Биты (набор)', 1), withSet);
+    expect(again).toMatchObject({ ok: true, item: { nameRaw: 'Биты', unit: 'набор' } });
     expect(item('10.06', 'Сим-карта МТС (916) 106-2724')).toMatchObject({
       nameRaw: 'Сим-карта МТС (916) 106-2724',
       unit: 'шт',

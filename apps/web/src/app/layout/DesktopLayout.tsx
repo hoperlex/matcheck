@@ -4,11 +4,12 @@ import { MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
-import { menuItems } from './navItems';
+import { MY_MATERIALS_PATH, menuItems } from './navItems';
 import { UserProfileModal } from '../../components/UserProfileModal';
 import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
 import { NotificationsBell } from '../../components/NotificationsBell';
 import { useOperationsCounters } from '../../shared/hooks/useOperationsCounters';
+import { useAwaitingMyApproval } from '../../shared/hooks/useAwaitingMyApproval';
 import { sectionUrl } from '../../shared/listMemory';
 
 const { Sider, Content } = Layout;
@@ -36,6 +37,8 @@ export function DesktopLayout() {
 
   const counters = useOperationsCounters();
   const operationsCount = counters.data?.completedToday ?? 0;
+  // «Пользователь» — получатель перемещений: сколько ждут его подтверждения.
+  const awaitingCount = useAwaitingMyApproval(user?.role === 'member');
 
   // items мемоизируем: без этого label с JSX-Tag пересоздаётся на КАЖДОМ
   // рендере (refetch счётчика раз в 30с, навигация и т.п.), и antd Menu
@@ -61,11 +64,18 @@ export function DesktopLayout() {
               Сегодня: +{operationsCount}
             </Tag>
           </span>
+        ) : n.path === MY_MATERIALS_PATH && awaitingCount > 0 ? (
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <span style={{ whiteSpace: 'nowrap' }}>{n.label}</span>
+            <Tag color="gold" title="Перемещения ждут вашего подтверждения" style={{ marginInlineEnd: 0, flexShrink: 0 }}>
+              {awaitingCount}
+            </Tag>
+          </span>
         ) : (
           n.label
         ),
     }));
-  }, [user, perms, operationsCount]);
+  }, [user, perms, operationsCount, awaitingCount]);
 
   // Хуки — строго до early-return: при выходе (user → null) React иначе
   // увидит другое число хуков между рендерами. useMemo выше поднят по той же
