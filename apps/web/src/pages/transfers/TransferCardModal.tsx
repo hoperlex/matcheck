@@ -26,6 +26,7 @@ import {
   TRANSFER_ATTACHMENT_EXTENSIONS,
   TRANSFER_ATTACHMENT_MAX_BYTES,
   type Transfer,
+  type TransferEvent,
   type TransferItem,
   type UserDto,
 } from '@matcheck/contracts';
@@ -35,7 +36,9 @@ import { operationCardUrl } from '../../shared/listMemory';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
 import { openTransferAttachment, openTransferWaybill, transfersApi, transfersKeys } from '../../services/transfers';
 import { warehousesKeys } from '../../services/warehouses';
-import { WORK_MODAL } from '../../shared/ui/workModal';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
+import { PhoneScale } from '../../shared/ui/PhoneScale';
+import { PHONE_WORK_MODAL } from '../../shared/ui/workModal';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
 import {
@@ -48,6 +51,7 @@ import {
   type FactKind,
   type ReasonKind,
 } from './TransferFactModals';
+import { PhoneHistory, PhoneItems, PhoneRoute } from './TransferCardPhone';
 import { TransferRoute, holderTitle, sideTitle } from './sides';
 import { copyInitial, shortageInitial, type TransferFormInitial } from './transferForm';
 import {
@@ -94,7 +98,15 @@ function seesWhole(t: Transfer, user: UserDto | null): boolean {
   return [t.from.mol, t.from.contractor, t.to.mol, t.to.contractor, t.viaMol].some((s) => s && own.includes(s.id));
 }
 
-export function TransferCardModal({
+export function TransferCardModal(props: Parameters<typeof CardWindow>[0]) {
+  return (
+    <PhoneScale>
+      <CardWindow {...props} />
+    </PhoneScale>
+  );
+}
+
+function CardWindow({
   transferId,
   onClose,
   onEdit,
@@ -121,6 +133,7 @@ export function TransferCardModal({
   const [correcting, setCorrecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const phone = useBreakpoint() === 'mobile';
 
   const card = useQuery({
     queryKey: transfersKeys.card(transferId),
@@ -151,7 +164,7 @@ export function TransferCardModal({
   if (!t) {
     return (
       // Та же рамка, что у готовой карточки: после загрузки окно не вырастает.
-      <Modal open {...WORK_MODAL} onCancel={onClose} footer={null} destroyOnClose title="Перемещение">
+      <Modal open {...PHONE_WORK_MODAL} onCancel={onClose} footer={null} destroyOnClose title="Перемещение">
         {card.isError ? (
           <Alert type="error" showIcon message={transferErrorText(card.error)} />
         ) : (
@@ -256,8 +269,57 @@ export function TransferCardModal({
       .finally(() => setPrinting(false));
   };
 
+  const canPrint = !closed && seesWhole(t, user);
+  const more = (list: typeof actions) => (
+    <Dropdown
+      trigger={['click']}
+      menu={{
+        items: list.map((a) => ({ key: a.key, label: a.label, danger: a.danger })),
+        onClick: ({ key }) => list.find((a) => a.key === key)?.onClick(),
+      }}
+    >
+      <Button icon={<MoreOutlined />}>Ещё</Button>
+    </Dropdown>
+  );
+  const mainButton = main ? (
+    <Button type="primary" danger={main.danger} loading={busy} onClick={main.onClick}>
+      {main.label}
+    </Button>
+  ) : null;
+  // На телефоне действия — внизу, под большим пальцем: решение («Подтвердить» и «Отклонить») видно
+  // сразу, остальное и печать — в «Ещё».
+  const reject = phone && (main?.key === 'approve' || main?.key === 'confirm') ? rest.find((a) => a.key === 'reject') : undefined;
+  const phoneMore = [
+    ...rest.filter((a) => a !== reject),
+    ...(canPrint ? [{ key: 'print', label: 'Печать накладной', onClick: print }] : []),
+  ];
+  const phoneFooter =
+    main || phoneMore.length ? (
+      <>
+        {mainButton ? <div style={{ flex: '1 0 100%', display: 'grid' }}>{mainButton}</div> : null}
+        {reject ? (
+          <Button danger onClick={reject.onClick}>
+            {reject.label}
+          </Button>
+        ) : null}
+        {phoneMore.length ? more(phoneMore) : null}
+      </>
+    ) : null;
+
   const s = stateLabel(t.state, t.sameSite);
   const events = visibleEvents(t.events, t.sameSite);
+  const eventLine = (e: TransferEvent) => {
+    // «Самому себе» согласовала система, хотя запись сделана от имени автора.
+    const bySystem = e.event === 'approved' && e.details?.auto === true;
+    const who = (bySystem ? null : e.actor?.name) ?? (e.source === 'system' ? 'Система' : null);
+    return (
+      <span>
+        {who ? <><b>{who}</b> — </> : null}
+        {eventText(e, t.sameSite)}
+        {e.mol ? <Typography.Text type="secondary"> · МОЛ по заявке: {e.mol.name}</Typography.Text> : null}
+      </span>
+    );
+  };
   const hasDup = t.duplicates.length > 0;
   const itemColumns = [
     { title: '#', dataIndex: 'lineNo', width: 40 },
@@ -341,14 +403,20 @@ export function TransferCardModal({
   return (
     <Modal
       open
-      {...WORK_MODAL}
+      {...PHONE_WORK_MODAL}
       onCancel={onClose}
-      footer={null}
+      footer={phone ? phoneFooter : null}
       destroyOnClose
       title={
         <Space wrap style={{ paddingInlineEnd: 24 }}>
           <span>
-            Перемещение {transferNoDate(t)} · <TransferRoute t={t} tags={false} />
+            Перемещение {transferNoDate(t)}
+            {phone ? null : (
+              <>
+                {' · '}
+                <TransferRoute t={t} tags={false} />
+              </>
+            )}
           </span>
           <Tag color={s.color}>{s.label}</Tag>
           {flagLabels(t.flags, t.sameSite).map((f) => (
@@ -359,37 +427,36 @@ export function TransferCardModal({
         </Space>
       }
     >
-      <Space style={{ width: '100%', justifyContent: 'flex-end', marginBottom: 12 }}>
-        {main ? (
-          <Button type="primary" danger={main.danger} loading={busy} onClick={main.onClick}>
-            {main.label}
-          </Button>
-        ) : null}
-        {!closed && seesWhole(t, user) ? (
-          <Button icon={<PrinterOutlined />} loading={printing} onClick={print}>
-            Печать
-          </Button>
-        ) : null}
-        {rest.length ? (
-          <Dropdown
-            trigger={['click']}
-            menu={{
-              items: rest.map((a) => ({ key: a.key, label: a.label, danger: a.danger })),
-              onClick: ({ key }) => rest.find((a) => a.key === key)?.onClick(),
-            }}
-          >
-            <Button icon={<MoreOutlined />}>Ещё</Button>
-          </Dropdown>
-        ) : null}
-      </Space>
+      {phone ? (
+        <>
+          <PhoneRoute t={t} />
+          <Typography.Title level={5} style={{ margin: '12px 0 8px' }}>
+            Материалы
+          </Typography.Title>
+          <PhoneItems t={t} />
+        </>
+      ) : (
+        <Space style={{ width: '100%', justifyContent: 'flex-end', marginBottom: 12 }}>
+          {mainButton}
+          {canPrint ? (
+            <Button icon={<PrinterOutlined />} loading={printing} onClick={print}>
+              Печать
+            </Button>
+          ) : null}
+          {rest.length ? more(rest) : null}
+        </Space>
+      )}
 
-      <Descriptions size="small" column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }} bordered>
+      <Descriptions size="small" style={phone ? { marginTop: 12 } : undefined} column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }} bordered>
+        {phone ? null : (
         <Descriptions.Item label="От кого">
           {t.from.site.code} · {t.from.site.name}
           <div>
             <b>{sideTitle(t.from)}</b>
           </div>
         </Descriptions.Item>
+        )}
+        {phone ? null : (
         <Descriptions.Item label="Кому">
           {t.to.site.code} · {t.to.site.name}
           <div>
@@ -397,9 +464,10 @@ export function TransferCardModal({
             {t.to.kind === 'central' && t.to.mol ? ` · принимает МОЛ ${t.to.mol.name}` : ''}
           </div>
         </Descriptions.Item>
-        {t.sameSite || t.viaCentral || t.centralCustody ? (
+        )}
+        {(t.sameSite && !phone) || t.viaCentral || t.centralCustody ? (
           <Descriptions.Item label="Как" span="filled">
-            {t.sameSite ? <div>Переход на объекте {t.from.site.code}, по документам, без вывоза</div> : null}
+            {t.sameSite && !phone ? <div>Переход на объекте {t.from.site.code}, по документам, без вывоза</div> : null}
             {t.viaCentral ? (
               <div>
                 Через Центральный склад {t.viaSite?.code ?? ''}
@@ -412,9 +480,12 @@ export function TransferCardModal({
             ) : null}
           </Descriptions.Item>
         ) : null}
+        {/* На телефоне это первая строка «Истории» — второй раз не повторяем. */}
+        {phone ? null : (
         <Descriptions.Item label="Создал">
           {t.createdBy?.name ?? '—'}, {formatDateTimeRu(t.createdAt)}
         </Descriptions.Item>
+        )}
         <Descriptions.Item label="Решение">
           {isSelfApproved(t)
             ? 'Подтверждение не требуется — перемещает сам себе'
@@ -424,7 +495,9 @@ export function TransferCardModal({
               ? `Отклонил ${t.rejectedBy?.name ?? '—'}: ${t.rejectedReason ?? ''}`
               : t.cancelledAt
                 ? `Отменил ${t.cancelledBy?.name ?? '—'}${t.cancelledReason ? `: ${t.cancelledReason}` : ''}`
-                : `Ждёт подтверждения: ${whoConfirms(t)}`}
+                : phone && (t.allowedActions.approve || t.allowedActions.confirm)
+                  ? 'Ждёт вашего подтверждения'
+                  : `Ждёт подтверждения: ${whoConfirms(t)}`}
         </Descriptions.Item>
         {t.sameSite ? null : (
           <Descriptions.Item label="Операции" span="filled">
@@ -441,10 +514,14 @@ export function TransferCardModal({
         ) : null}
       </Descriptions>
 
-      <Typography.Title level={5} style={{ marginTop: 16 }}>
-        Позиции
-      </Typography.Title>
-      <Table<TransferItem> rowKey="id" size="small" pagination={false} dataSource={t.items} columns={itemColumns} scroll={{ x: true }} />
+      {phone ? null : (
+        <>
+          <Typography.Title level={5} style={{ marginTop: 16 }}>
+            Позиции
+          </Typography.Title>
+          <Table<TransferItem> rowKey="id" size="small" pagination={false} dataSource={t.items} columns={itemColumns} scroll={{ x: true }} />
+        </>
+      )}
 
       {hasDup ? (
         <>
@@ -544,7 +621,9 @@ export function TransferCardModal({
       <Typography.Title level={5} style={{ marginTop: 16 }}>
         История
       </Typography.Title>
-      {events.length ? (
+      {events.length && phone ? (
+        <PhoneHistory events={[...events].reverse()} text={eventLine} />
+      ) : events.length ? (
         <Table
           rowKey="id"
           size="small"
@@ -554,18 +633,7 @@ export function TransferCardModal({
             {
               title: 'Что',
               key: 'what',
-              render: (_, e) => {
-                // «Самому себе» согласовала система, хотя запись сделана от имени автора.
-                const bySystem = e.event === 'approved' && e.details?.auto === true;
-                const who = (bySystem ? null : e.actor?.name) ?? (e.source === 'system' ? 'Система' : null);
-                return (
-                  <span>
-                    {who ? <><b>{who}</b> — </> : null}
-                    {eventText(e, t.sameSite)}
-                    {e.mol ? <Typography.Text type="secondary"> · МОЛ по заявке: {e.mol.name}</Typography.Text> : null}
-                  </span>
-                );
-              },
+              render: (_, e) => eventLine(e),
             },
             { title: 'Факт', key: 'at', width: 140, render: (_, e) => formatDateTimeRu(e.occurredAt) },
             {

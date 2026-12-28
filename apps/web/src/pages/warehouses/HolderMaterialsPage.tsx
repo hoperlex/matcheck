@@ -31,6 +31,7 @@ import { usePermissions } from '../../shared/hooks/usePermissions';
 import { StickyPageHeader } from '../../shared/ui/StickyPageHeader';
 import { useAwaitingMyApproval } from '../../shared/hooks/useAwaitingMyApproval';
 import { ClampText, ResponsiveTable } from '../../shared/ui/ResponsiveTable';
+import { PhoneScale } from '../../shared/ui/PhoneScale';
 import { ResetFiltersButton } from '../../shared/ui/ResetFiltersButton';
 import { ActiveFilterChips, type ActiveFilterChip } from '../../shared/ui/ActiveFilterChips';
 import { externalColumnFilter } from '../../shared/ui/ColumnFilterWindow';
@@ -45,6 +46,7 @@ import { transferNo } from '../transfers/transferLabels';
 import { draftFromPosition } from '../transfers/StockPickerModal';
 import { MaterialTrailDrawer } from './MaterialTrailDrawer';
 import { HolderUploadModal } from './HolderUploadModal';
+import { PhoneHistory, PhoneMaterials, PhoneMoveBar, PhoneToolbar, canTake, type MaterialRow as Row } from './MyMaterialsPhone';
 import { MyTransfersBucket, MyTransfersTab, type TransfersBucket } from './MyTransfersTab';
 import { TransferCardModal } from '../transfers/TransferCardModal';
 import { HowCounted, WarehouseTabs, WarehousesHeader, readTab, type WarehouseTab } from './WarehousesHeader';
@@ -76,11 +78,6 @@ const SITE_BUTTONS = 8;
 /** Столько объектов помещаются в строку вместе с названием, дальше — кодом. */
 const SITE_NAMES = 3;
 
-/** Строка объекта: сколько позиций на нём при выбранных фильтрах — считает сервер. */
-type GroupRow = { kind: 'group'; rowKey: string; code: string; name: string; count: number };
-type ItemRow = { kind: 'item'; rowKey: string; p: WarehousePosition };
-type Row = GroupRow | ItemRow;
-
 /**
  * Материалы держателя. `me` — «Мои материалы» (склады Э5): держатель берёт сервер из
  * привязки учётки, загрузок и ссылок на операции нет, заявки открываются здесь же
@@ -92,6 +89,8 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const wide = useBreakpoint() === 'desktop';
+  // Свои материалы с телефона — отдельный вид: карточки, крупные кнопки, фильтры в шторке.
+  const phone = me && !wide;
   const role = useAuthStore((s) => s.user?.role);
   const isAdmin = role === 'admin' && !me;
   const isMember = role === 'member';
@@ -536,44 +535,28 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
       </Space>
     );
 
-  const controls = (
+  const tabItems = [
+    { key: 'materials', label: 'Материалы' },
+    ...(me ? [{ key: 'transfers', label: awaiting > 0 ? `Перемещения (${awaiting})` : 'Перемещения' }] : []),
+    { key: 'history', label: 'История' },
+  ];
+  const openTabHere = (k: string) => update({ tab: k === 'materials' ? null : k, page: null });
+
+  const purposeSelect = (width: number | string) => (
+    <Select<DeliveryPurpose>
+      allowClear
+      aria-label="Признак"
+      style={{ width }}
+      popupMatchSelectWidth={false}
+      placeholder="Признак: все"
+      value={purpose}
+      onChange={setPurpose}
+      options={DELIVERY_PURPOSE_OPTIONS.map((o) => ({ value: o.key, label: o.label }))}
+    />
+  );
+
+  const alerts = (
     <>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 24px', marginTop: 4 }}>
-        <Tabs
-          className="mc-wh-tabs"
-          activeKey={tab}
-          onChange={(k) => update({ tab: k === 'materials' ? null : k, page: null })}
-          items={[
-            { key: 'materials', label: 'Материалы' },
-            ...(me ? [{ key: 'transfers', label: awaiting > 0 ? `Перемещения (${awaiting})` : 'Перемещения' }] : []),
-            { key: 'history', label: 'История' },
-          ]}
-        />
-        {tab === 'transfers' ? <MyTransfersBucket value={bucket} onChange={setBucket} /> : siteList.length > 1 || siteId ? sitePicker : null}
-      </div>
-      {tab === 'transfers' ? null : (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
-          <PeriodControl value={period} minDate={info?.startDate} onChange={(v) => update({ ...periodPatch(v), page: null })} />
-          <DebouncedSearch placeholder="Наименование" value={q} onChange={(v) => update({ q: v || null, page: null })} style={{ width: 200 }} />
-          {tab === 'materials' ? (
-            <>
-              <Select<DeliveryPurpose>
-                allowClear
-                aria-label="Признак"
-                style={{ width: 170 }}
-                popupMatchSelectWidth={false}
-                placeholder="Признак: все"
-                value={purpose}
-                onChange={setPurpose}
-                options={DELIVERY_PURPOSE_OPTIONS.map((o) => ({ value: o.key, label: o.label }))}
-              />
-              <MaterialTypeSelect value={type} counts={data.data?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} width={200} />
-            </>
-          ) : null}
-          <ResetFiltersButton onReset={reset} disabled={!filtered && !sorted} />
-        </div>
-      )}
-      <ActiveFilterChips items={chips} />
       {notBound ? (
         <Alert
           type="warning"
@@ -605,6 +588,251 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
     </>
   );
 
+  const controls = (
+    <>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 24px', marginTop: 4 }}>
+        <Tabs
+          className="mc-wh-tabs"
+          activeKey={tab}
+          onChange={openTabHere}
+          items={tabItems}
+        />
+        {tab === 'transfers' ? <MyTransfersBucket value={bucket} onChange={setBucket} /> : siteList.length > 1 || siteId ? sitePicker : null}
+      </div>
+      {tab === 'transfers' ? null : (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+          <PeriodControl value={period} minDate={info?.startDate} onChange={(v) => update({ ...periodPatch(v), page: null })} />
+          <DebouncedSearch placeholder="Наименование" value={q} onChange={(v) => update({ q: v || null, page: null })} style={{ width: 200 }} />
+          {tab === 'materials' ? (
+            <>
+              {purposeSelect(170)}
+              <MaterialTypeSelect value={type} counts={data.data?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} width={200} />
+            </>
+          ) : null}
+          <ResetFiltersButton onReset={reset} disabled={!filtered && !sorted} />
+        </div>
+      )}
+      <ActiveFilterChips items={chips} />
+      {alerts}
+    </>
+  );
+
+  const entryKey = (e: WarehouseEntry) =>
+    `${e.at}|${e.kind}|${e.site.id}|${e.key}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`;
+
+  const phonePage = (total: number | undefined) => ({ current: page, pageSize: PAGE, total: total ?? 0, onChange: setPage });
+  const phoneFilters =
+    (isCurrent && period.mode === 'date' ? 0 : 1) +
+    (tab === 'materials' ? [purpose, type, ...st.unit, ...st.only].filter(Boolean).length : historyKinds.length);
+  const phoneView = () => (
+    <>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, justifyContent: 'space-between' }}>
+        <Typography.Title level={5} style={{ margin: 0 }}>
+          {title}
+        </Typography.Title>
+        {tab === 'materials' ? <HowCounted /> : null}
+      </div>
+      {tab !== 'transfers' && info?.started ? (
+        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+          {info.anchor ? `Остатки из 1С на ${ruDay(info.anchor.asOfDate)}, дальше — приёмки и перемещения` : 'Остатки из 1С не загружались'}
+        </Typography.Text>
+      ) : null}
+      {/* У «Пользователя» эти вкладки — внизу экрана (MemberTabs). */}
+      {isMember ? null : <Tabs activeKey={tab} onChange={openTabHere} items={tabItems} />}
+      {alerts}
+      {tab === 'transfers' ? (
+        <div style={{ display: 'grid', gap: 12, marginTop: 8 }}>
+          {isMember && memberOptions.data && info?.started ? (
+            <Button type="primary" icon={<SwapOutlined />} block onClick={() => setForm({ from: info.holder.holder })}>
+              Новое перемещение
+            </Button>
+          ) : null}
+          <MyTransfersBucket value={bucket} onChange={setBucket} block />
+        </div>
+      ) : (
+        <>
+          <PhoneToolbar
+            q={q}
+            onSearch={(v) => update({ q: v || null, page: null })}
+            active={phoneFilters}
+            onReset={() => update({ ...POSITION_FILTERS_OFF, q, purpose: null, kind: null, date: null, from: null, to: null })}
+            site={
+              siteList.length > 1 || siteId ? (
+                <Select
+                  aria-label="Объект"
+                  style={{ width: '100%' }}
+                  value={siteId ?? ''}
+                  onChange={(v: string) => setSite(v || null)}
+                  options={[
+                    { value: '', label: `Все объекты — ${countRu(allCount)}` },
+                    ...siteList.map((s) => ({ value: s.id, label: `${s.code} · ${s.name} — ${countRu(s.positions)}` })),
+                    ...(siteId && !siteList.some((s) => s.id === siteId) ? [{ value: siteId, label: 'Объект без остатка' }] : []),
+                  ]}
+                />
+              ) : null
+            }
+            filters={
+              <>
+                <PeriodControl value={period} minDate={info?.startDate} onChange={(v) => update({ ...periodPatch(v), page: null })} />
+                {tab === 'materials' ? (
+                  <>
+                    <MaterialTypeSelect value={type} counts={data.data?.typeCounts} onChange={(v) => update(typeFilterPatch(v))} width="100%" />
+                    {purposeSelect('100%')}
+                  </>
+                ) : null}
+              </>
+            }
+          />
+          <ActiveFilterChips items={chips} />
+          {tab === 'materials' && canMove && !selected.size && rows.length ? (
+            <Typography.Paragraph type="secondary" style={{ margin: '4px 0 8px' }}>
+              Отметьте материалы, которые передаёте.
+            </Typography.Paragraph>
+          ) : null}
+        </>
+      )}
+      {tab === 'transfers' ? (
+        <MyTransfersTab bucket={bucket} onOpen={setCardId} />
+      ) : list.isError && !notBound ? (
+        <LoadError what={tab === 'materials' ? 'материалы' : 'историю'} onRetry={() => void Promise.all([list.refetch(), head.refetch()])} />
+      ) : tab === 'materials' ? (
+        <>
+          <PhoneMaterials
+            rows={rows}
+            loading={data.isLoading || data.isPlaceholderData}
+            emptyText={emptyText('Ничего не числится', !!data.data)}
+            selected={selected}
+            onSelect={
+              canMove
+                ? (key, p, on) =>
+                    setSelected((prev) => {
+                      const next = new Map(prev);
+                      if (on) next.set(key, p);
+                      else next.delete(key);
+                      return next;
+                    })
+                : undefined
+            }
+            collapsed={collapsed}
+            onToggleGroup={toggleGroup}
+            onOpen={(p) => setTrail({ holder, key: p.key, name: p.name })}
+            onOpenTransfer={openTransfer}
+            page={phonePage(data.data?.total)}
+          />
+          {canMove ? (
+            <PhoneMoveBar
+              count={selected.size}
+              fixed={!isMember}
+              blocked={selectedSites.size > 1 ? 'Отмечены позиции разных объектов. В одной заявке — материалы одного объекта.' : null}
+              onClear={() => setSelected(new Map())}
+              onMove={startMove}
+            />
+          ) : null}
+        </>
+      ) : (
+        <PhoneHistory
+          items={history.data?.items ?? []}
+          loading={history.isLoading || history.isPlaceholderData}
+          emptyText={emptyText('Операций нет', !!history.data)}
+          rowKey={entryKey}
+          onOpen={(e) => setTrail({ holder, key: e.key, name: e.name })}
+          onOpenTransfer={openTransfer}
+          onOpenDelivery={openDelivery}
+          page={phonePage(history.data?.total)}
+        />
+      )}
+    </>
+  );
+
+  const windows = (
+    <>
+      <MaterialTrailDrawer
+        target={trail}
+        onClose={() => setTrail(null)}
+        onOpenTransfer={
+          me
+            ? (id) => {
+                setTrail(null);
+                openTransfer(id);
+              }
+            : undefined
+        }
+      />
+      {cardId ? (
+        <TransferCardModal
+          transferId={cardId}
+          onClose={() => setCardId(null)}
+          onEdit={(card) => {
+            setCardId(null);
+            setEditing(card);
+          }}
+          onRepeat={(next) => {
+            setCardId(null);
+            setForm(next);
+          }}
+        />
+      ) : null}
+      {editing ? (
+        <TransferFormModal
+          editing={editing}
+          member={me && isMember ? memberOptions.data : undefined}
+          onClose={() => setEditing(null)}
+          onSaved={(_card, text) => {
+            setEditing(null);
+            message.success(text);
+            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+            void qc.invalidateQueries({ queryKey: transfersKeys.all });
+          }}
+        />
+      ) : null}
+      {form ? (
+        <TransferFormModal
+          editing={null}
+          initial={form}
+          // Отмеченные позиции — этого держателя; копия закрытой заявки и пустая форма объект не фиксируют.
+          lockFrom={!form.to && !!form.fromSiteId}
+          member={me && isMember ? memberOptions.data : undefined}
+          onClose={() => setForm(null)}
+          onSaved={(card: Transfer, text) => {
+            setForm(null);
+            setSelected(new Map());
+            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+            void qc.invalidateQueries({ queryKey: transfersKeys.all });
+            message.success(
+              <span>
+                {text} · <a onClick={() => openTransfer(card.id)}>открыть</a>
+              </span>,
+            );
+          }}
+        />
+      ) : null}
+      {uploadOpen && info ? (
+        <HolderUploadModal
+          holder={info.holder}
+          startDate={info.startDate!}
+          onClose={() => setUploadOpen(false)}
+          onSaved={() => {
+            setUploadOpen(false);
+            void qc.invalidateQueries({ queryKey: warehousesKeys.all });
+          }}
+        />
+      ) : null}
+      {uploadsOpen && info ? (
+        <UploadsDrawer holder={info.holder.holder} canCancel={isAdmin} onClose={() => setUploadsOpen(false)} />
+      ) : null}
+    </>
+  );
+
+  if (phone) {
+    return (
+      <PhoneScale>
+        <div className="mc-wh">
+          {phoneView()}
+          {windows}
+        </div>
+      </PhoneScale>
+    );
+  }
   return (
     <div className="mc-wh">
       <StickyPageHeader
@@ -671,7 +899,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
                         ),
                       ),
                     getCheckboxProps: (r) => ({
-                      disabled: r.kind === 'group' || Number(r.p.free.available ?? r.p.free.qty) <= 0,
+                      disabled: r.kind === 'group' || !canTake(r.p),
                       style: r.kind === 'group' ? { display: 'none' } : undefined,
                     }),
                   }
@@ -683,7 +911,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
           <ResponsiveTable<WarehouseEntry>
             key="history"
             loading={busy(history)}
-            rowKey={(e) => `${e.at}|${e.kind}|${e.site.id}|${e.key}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`}
+            rowKey={entryKey}
             items={history.data?.items ?? []}
             columns={historyColumns}
             mobileTable
@@ -706,69 +934,7 @@ export default function HolderMaterialsPage({ me = false }: { me?: boolean } = {
           />
         )}
 
-        <MaterialTrailDrawer target={trail} onClose={() => setTrail(null)} />
-        {cardId ? (
-          <TransferCardModal
-            transferId={cardId}
-            onClose={() => setCardId(null)}
-            onEdit={(card) => {
-              setCardId(null);
-              setEditing(card);
-            }}
-            onRepeat={(next) => {
-              setCardId(null);
-              setForm(next);
-            }}
-          />
-        ) : null}
-        {editing ? (
-          <TransferFormModal
-            editing={editing}
-            member={me && isMember ? memberOptions.data : undefined}
-            onClose={() => setEditing(null)}
-            onSaved={(_card, text) => {
-              setEditing(null);
-              message.success(text);
-              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-              void qc.invalidateQueries({ queryKey: transfersKeys.all });
-            }}
-          />
-        ) : null}
-        {form ? (
-          <TransferFormModal
-            editing={null}
-            initial={form}
-            // Отмеченные позиции — этого держателя; копия закрытой заявки объект не фиксирует.
-            lockFrom={!form.to}
-            member={me && isMember ? memberOptions.data : undefined}
-            onClose={() => setForm(null)}
-            onSaved={(card: Transfer, text) => {
-              setForm(null);
-              setSelected(new Map());
-              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-              void qc.invalidateQueries({ queryKey: transfersKeys.all });
-              message.success(
-                <span>
-                  {text} · <a onClick={() => openTransfer(card.id)}>открыть</a>
-                </span>,
-              );
-            }}
-          />
-        ) : null}
-        {uploadOpen && info ? (
-          <HolderUploadModal
-            holder={info.holder}
-            startDate={info.startDate!}
-            onClose={() => setUploadOpen(false)}
-            onSaved={() => {
-              setUploadOpen(false);
-              void qc.invalidateQueries({ queryKey: warehousesKeys.all });
-            }}
-          />
-        ) : null}
-        {uploadsOpen && info ? (
-          <UploadsDrawer holder={info.holder.holder} canCancel={isAdmin} onClose={() => setUploadsOpen(false)} />
-        ) : null}
+        {windows}
       </StickyPageHeader>
     </div>
   );

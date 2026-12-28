@@ -254,6 +254,42 @@ describe('«Подтвердить передачу» на одном объек
   });
 });
 
+describe('таблица количества на телефоне', () => {
+  const was = window.innerWidth;
+  const width = (w: number) => Object.defineProperty(window, 'innerWidth', { value: w, configurable: true, writable: true });
+  afterEach(() => width(was));
+  const heads = () => [...document.querySelectorAll('.ant-table-thead th')].map((th) => th.textContent);
+
+  it('два столбца без прокрутки вбок: заявленное — под наименованием, поле количества на виду', async () => {
+    width(390);
+    const onDone = vi.fn();
+    client2(<TransferFactModal kind="receive" transfer={handover()} onClose={noop} onDone={onDone} />);
+    expect(heads()).toEqual(['Позиция', 'Передать']);
+    expect(document.querySelector('.ant-table-content[style*="overflow"]')).toBeNull();
+    expect(screen.getByText('№ 1 · заявлено 12 шт')).toBeTruthy();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Передать: Труба' }), { target: { value: '9' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Подтвердить' }));
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(state.posts[0]!.body).toMatchObject({ items: [{ transferItemId: cardItem().id, qty: '9' }] });
+  });
+
+  it('между объектами: отгруженное тоже под наименованием, несверенное — прочерк', () => {
+    width(390);
+    const items = [cardItem({ shippedQty: '10' }), cardItem({ id: '88888888-8888-4888-8888-888888888889', lineNo: 2, nameRaw: 'Кабель', unit: 'м' })];
+    renderFact('receive', card({ items }));
+    expect(heads()).toEqual(['Позиция', 'Факт']);
+    expect(screen.getByText('№ 1 · заявлено 12 шт · отгружено 10')).toBeTruthy();
+    expect(screen.getByText('№ 2 · заявлено 12 м · отгружено —')).toBeTruthy();
+  });
+
+  it('на компьютере — прежние столбцы', () => {
+    width(1366);
+    renderFact('receive', card({ items: [cardItem({ shippedQty: '10' })] }));
+    expect(heads()).toEqual(['#', 'Позиция', 'Ед.', 'Заявлено', 'Отгружено', 'Факт']);
+    expect(screen.queryByText(/заявлено 12/)).toBeNull();
+  });
+});
+
 describe('«Подтвердить передачу» одной кнопкой (kind = confirm)', () => {
   const waiting = (patch: Partial<Transfer> = {}) => handover({ state: 'requested', approvedAt: null, approvedBy: null, ...patch });
   const ok = () => screen.getByRole('button', { name: /Подтвердить$/ }) as HTMLButtonElement;

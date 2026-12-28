@@ -58,6 +58,38 @@ const CSS = `
   margin: -4px;
   padding: 4px;
 }
+/* Окна перемещений на телефоне — экран целиком: у узкого окна поля съедали бы четверть ширины.
+   Отступ снизу — под полоску жестов iPhone. */
+@media (max-width: 767px) {
+  /* Центрирование antd — строчное: окно в ширину экрана рядом с полосой прокрутки уходило бы
+     на вторую строку, за нижний край. */
+  .ant-modal-root.mc-modal-phone .ant-modal-wrap { overflow: hidden; }
+  .ant-modal-root.mc-modal-phone .ant-modal-wrap::before { display: none; }
+  .ant-modal-root.mc-modal-phone .ant-modal {
+    display: block;
+    top: 0;
+    width: 100% !important;
+    max-width: 100%;
+    margin: 0;
+    padding: 0;
+  }
+  .ant-modal-root.mc-modal-phone .ant-modal-content {
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+  }
+  .ant-modal-root.mc-modal-phone .ant-modal-body { scrollbar-gutter: auto !important; }
+  .ant-modal-root.mc-modal-phone .ant-modal-title { padding-inline-end: 32px; }
+  .ant-modal-root.mc-modal-phone .ant-modal-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ant-modal-root.mc-modal-phone .ant-modal-footer > .ant-btn { flex: 1; margin: 0 !important; }
+  .ant-modal-root.mc-modal-phone .ant-modal-footer > .ant-alert { flex: 1 0 100%; margin: 0 !important; }
+}
 `;
 
 export function ModalLookStyle() {

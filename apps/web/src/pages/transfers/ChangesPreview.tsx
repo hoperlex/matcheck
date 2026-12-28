@@ -1,10 +1,12 @@
 // «Что изменится»: было → станет по держателям. Считает сервер той же функцией, что потом
 // проводит передачу; здесь только показ. Общий блок формы и окон подтверждения.
 
-import { Alert, Spin, Table, Typography } from 'antd';
+import { useState } from 'react';
+import { Alert, Button, Spin, Table, Typography } from 'antd';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { TransferPreviewResponse } from '@matcheck/contracts';
 import { ApiError } from '../../services/api';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { qtyRu } from '../../services/warehouses';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { holderTitle } from './sides';
@@ -71,6 +73,33 @@ function ChangeLine({ c, withSite }: { c: Change; withSite: boolean }) {
   );
 }
 
+const PHONE_SHOWN = 10;
+
+/** На телефоне — строками: название, под ним у кого сколько станет. */
+function PhoneChanges({ groups, sameSite }: { groups: Group[]; sameSite: boolean }) {
+  const [all, setAll] = useState(false);
+  if (!groups.length) return <Typography.Text type="secondary">Ничего не изменится</Typography.Text>;
+  const shown = all ? groups : groups.slice(0, PHONE_SHOWN);
+  return (
+    <div style={{ marginBottom: 8 }}>
+      {shown.map((g) => (
+        <div key={g.key} style={{ padding: '6px 0', borderTop: '1px solid #f0f0f0', overflowWrap: 'anywhere' }}>
+          <b>{g.name}</b>, {g.unit}
+          {g.purpose ? <Typography.Text type="secondary"> · {DELIVERY_PURPOSE_LABELS[g.purpose]}</Typography.Text> : null}
+          {g.list.map((c, n) => (
+            <ChangeLine key={n} c={c} withSite={!sameSite} />
+          ))}
+        </div>
+      ))}
+      {shown.length < groups.length ? (
+        <Button type="link" style={{ paddingInline: 0 }} onClick={() => setAll(true)}>
+          Показать все: {groups.length}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Блок не мерцает: прежний расчёт стоит на месте, пока не пришёл новый, и бледнеет, только
  * если новый считается дольше 300 мс. Фоновая сверка остатков на вид не влияет.
@@ -91,6 +120,7 @@ export function ChangesPreview({
   /** Что написать, пока показывать нечего; без него — крутилка. */
   hint?: string;
 }) {
+  const phone = useBreakpoint() === 'mobile';
   if (error) return <Alert type="error" showIcon message={error} />;
   if (!data) return hint ? <Typography.Text type="secondary">{hint}</Typography.Text> : <Spin size="small" />;
   const groups = groupChanges(data.changes);
@@ -99,6 +129,9 @@ export function ChangesPreview({
       data-testid="transfer-changes"
       style={{ opacity: stale ? 0.6 : 1, transition: `opacity 0.15s ${stale ? '0.3s' : '0s'}` }}
     >
+      {phone ? (
+        <PhoneChanges groups={groups} sameSite={data.sameSite} />
+      ) : (
       <Table<Group>
         size="small"
         rowKey="key"
@@ -127,6 +160,7 @@ export function ChangesPreview({
           },
         ]}
       />
+      )}
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {data.sameSite
           ? `Материал остаётся на ${siteCode ?? 'объекте'}: меняется только, за кем он числится. Остатки изменятся сразу после «Подтвердить передачу».`

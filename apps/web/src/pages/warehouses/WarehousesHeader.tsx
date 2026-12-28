@@ -25,7 +25,7 @@ export function HowCounted() {
       placement="bottomRight"
       title="Как считается остаток"
       content={
-        <div style={{ maxWidth: 440 }}>
+        <div style={{ maxWidth: 'min(440px, calc(100vw - 48px))' }}>
           <p style={{ margin: '0 0 8px' }}>
             Остаток на начало (ноль или загрузка из 1С) + приёмки на человека или подрядчика + получено − передано
             перемещениями.

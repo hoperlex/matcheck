@@ -8,6 +8,7 @@ import { syncPermissions } from '../../services/permissionsSync';
 import { localizeApiError, ssoErrorMessage } from '../../services/errorMessages';
 import { useAuthConfig } from '../../services/authConfig';
 import { hardNavigate, safeReturnUrl, ssoLoginUrl } from '../../services/navigation';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
 import { useAuthStore } from '../../stores/auth';
 import { AuthLayout, MATBALANS_BRAND } from './AuthLayout';
 
@@ -220,6 +221,8 @@ function PasswordLoginForm({
   const [error, setError] = useState<string | null>(null);
   const [ssoOnly, setSsoOnly] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  // На телефоне ссылки — каждая своей строкой: слитно по ним не попасть пальцем.
+  const link = useBreakpoint() === 'mobile' ? { display: 'block', padding: '8px 0' } : {};
 
   const onFinish = async (values: { email: string; password: string }) => {
     setError(null);
@@ -280,10 +283,10 @@ function PasswordLoginForm({
           Войти
         </Button>
       </Form>
-      <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+      <Typography.Text type="secondary" style={{ fontSize: 13, ...link }}>
         <Link to="/forgot-password">Забыли пароль?</Link>
       </Typography.Text>
-      <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+      <Typography.Text type="secondary" style={{ fontSize: 13, ...link }}>
         Нет аккаунта? <Link to="/register">Зарегистрироваться</Link>
       </Typography.Text>
     </>

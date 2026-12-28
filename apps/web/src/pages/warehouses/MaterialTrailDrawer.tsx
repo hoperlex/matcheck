@@ -7,18 +7,27 @@ import { useNavigate } from 'react-router-dom';
 import type { WarehouseTrailResponse } from '@matcheck/contracts';
 import { ME_HOLDER, warehousesApi, warehousesKeys, qtyRu } from '../../services/warehouses';
 import { operationCardUrl } from '../../shared/listMemory';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
+import { CardNote, PickCard } from '../../shared/ui/PickCard';
 import { EntryDescription, LoadError, entryQty, formatDateTime, purposeLabel } from './shared';
 
 type TrailEntry = WarehouseTrailResponse['entries'][number];
 
+const entryKey = (e: TrailEntry) =>
+  `${e.at}|${e.kind}|${e.holder.holder}|${e.site.id}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`;
+
 export function MaterialTrailDrawer({
   target,
   onClose,
+  onOpenTransfer,
 }: {
   target: { holder: string; key: string; name: string } | null;
   onClose: () => void;
+  /** «Мои материалы»: карточка открывается там же — «Операции» «Пользователю» закрыты. */
+  onOpenTransfer?: (id: string) => void;
 }) {
   const navigate = useNavigate();
+  const phone = useBreakpoint() === 'mobile';
   const trail = useQuery({
     queryKey: target ? warehousesKeys.trail(target.holder, target.key) : ['warehouses', 'trail', 'none'],
     // «Мои материалы»: путь своей позиции — держатель берёт сервер из учётки.
@@ -29,7 +38,7 @@ export function MaterialTrailDrawer({
     enabled: !!target,
   });
   const data = trail.data;
-  const openTransfer = (id: string) => navigate(`/operations?type=transfer&transfer=${id}`);
+  const openTransfer = onOpenTransfer ?? ((id: string) => navigate(`/operations?type=transfer&transfer=${id}`));
   const openDelivery = (id: string) => navigate(operationCardUrl('delivery', id, 'warehouses'));
 
   return (
@@ -60,11 +69,30 @@ export function MaterialTrailDrawer({
           </div>
           {data.entries.length === 0 ? (
             <Empty description="Движений нет" />
+          ) : phone ? (
+            <div>
+              {data.entries.map((e) => (
+                <PickCard
+                  key={entryKey(e)}
+                  name={<EntryDescription e={e} onOpenTransfer={openTransfer} onOpenDelivery={openDelivery} />}
+                  qty={entryQty(e)}
+                  unit={data.unit}
+                  notes={
+                    <>
+                      <CardNote>
+                        {formatDateTime(e.at)} · {e.holder.name} · {e.site.code}
+                      </CardNote>
+                      {e.balanceAfter === null ? null : <CardNote>Остаток {qtyRu(e.balanceAfter)}</CardNote>}
+                    </>
+                  }
+                />
+              ))}
+            </div>
           ) : (
             <Table<TrailEntry>
               size="small"
               pagination={false}
-              rowKey={(e) => `${e.at}|${e.kind}|${e.holder.holder}|${e.site.id}|${e.transferId ?? ''}|${e.deliveryId ?? ''}|${e.uploadId ?? ''}`}
+              rowKey={entryKey}
               dataSource={data.entries}
               columns={[
                 { title: 'Дата и время', key: 'at', width: 140, render: (_, e) => formatDateTime(e.at) },

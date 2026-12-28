@@ -13,6 +13,9 @@ export const WORK_MODAL = {
   styles: { body: { scrollbarGutter: 'stable' } },
 } as const;
 
+/** То же окно, на телефоне — во весь экран, кнопки во всю ширину (mc-modal-phone, ModalLookStyle). */
+export const PHONE_WORK_MODAL = { ...WORK_MODAL, rootClassName: 'mc-modal-fill mc-modal-phone' } as const;
+
 /** Подвал с ошибкой над кнопками: видна при любой прокрутке, поля не сдвигает. */
 export const footerWithError = (error: string | null, note?: ReactNode) => (buttons: ReactNode) => (
   <>

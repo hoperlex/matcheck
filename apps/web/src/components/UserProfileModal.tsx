@@ -24,6 +24,7 @@ import { useLogout } from './useLogout';
 import { hasMyMaterials, MY_MATERIALS_PATH } from '../app/layout/navItems';
 import { ME_HOLDER, mskToday, warehousesApi, warehousesKeys } from '../services/warehouses';
 import { plural } from '../pages/warehouses/shared';
+import { useBreakpoint } from '../shared/hooks/useBreakpoint';
 
 /**
  * «Мои материалы: N позиций на M объектах →» (склады Э5c). Запрос и ключ кэша — те же,
@@ -96,6 +97,7 @@ export function UserProfileModal({ open, onClose }: { open: boolean; onClose: ()
   const { pending: loggingOut, failed: logoutFailed, logout, retry } = useLogout();
   const setUser = useAuthStore((s) => s.setUser);
   const navigate = useNavigate();
+  const phone = useBreakpoint() === 'mobile';
   const [profileForm] = Form.useForm<{ fullName: string; phone: string }>();
   const [passwordForm] = Form.useForm<{
     currentPassword: string;
@@ -314,7 +316,8 @@ export function UserProfileModal({ open, onClose }: { open: boolean; onClose: ()
               showIcon
               style={{ marginBottom: 12 }}
               message="Входите через единый вход su10? Пароль меняется в кабинете su10."
-              action={accountLink}
+              // На телефоне кнопка — под текстом: сбоку она сжимала его в узкий столбик.
+              {...(phone ? { description: accountLink } : { action: accountLink })}
             />
           ) : null}
           <PasswordForm

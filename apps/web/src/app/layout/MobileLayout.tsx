@@ -4,7 +4,7 @@ import { MenuOutlined, UserOutlined } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../stores/auth';
 import { usePermissionsStore } from '../../stores/permissions';
-import { MY_MATERIALS_PATH, menuItems } from './navItems';
+import { menuItems } from './navItems';
 import { roleLabel } from '../../shared/constants/roleLabels';
 import { UserProfileModal } from '../../components/UserProfileModal';
 import { LegacyQueueBanner } from '../../components/LegacyQueueBanner';
@@ -12,6 +12,7 @@ import { NotificationsBell } from '../../components/NotificationsBell';
 import { useOperationsCounters } from '../../shared/hooks/useOperationsCounters';
 import { useAwaitingMyApproval } from '../../shared/hooks/useAwaitingMyApproval';
 import { sectionUrl } from '../../shared/listMemory';
+import { MemberTabs } from './MemberTabs';
 
 const { Header, Content, Footer } = Layout;
 
@@ -46,18 +47,11 @@ export function MobileLayout() {
               Сегодня: +{operationsCount}
             </Tag>
           </span>
-        ) : n.path === MY_MATERIALS_PATH && awaitingCount > 0 ? (
-          <span>
-            {n.label}
-            <Tag color="gold" style={{ marginLeft: 16, marginInlineEnd: 0 }}>
-              {awaitingCount}
-            </Tag>
-          </span>
         ) : (
           n.label
         ),
     }));
-  }, [user, perms, operationsCount, awaitingCount]);
+  }, [user, perms, operationsCount]);
   // Footer-табы — короткие label без Tag (узкие тач-цели, +N испортит верстку).
   const tabItems = useMemo(
     () =>
@@ -67,15 +61,41 @@ export function MobileLayout() {
           const orig = user
             ? menuItems(perms, user).find((n) => n.path === it.key)
             : undefined;
-          // Единственный раздел «Пользователя» — вкладка внизу: число видно без открытия меню.
-          const label = orig?.label ?? it.label;
-          return { ...it, label: it.key === MY_MATERIALS_PATH && awaitingCount > 0 ? `${String(label)} (${awaitingCount})` : label };
+          return { ...it, label: orig?.label ?? it.label };
         }),
-    [allItems, user, perms, awaitingCount],
+    [allItems, user, perms],
   );
 
   if (!user) return null;
   const displayName = user.fullName?.trim() || user.email;
+
+  // «Пользователь» (МОЛ, подрядчик): раздел один, боковое меню ему не нужно. Высота — ровно
+  // экран: нижние вкладки всегда на виду, а не под двумя сотнями строк.
+  if (user.role === 'member') {
+    return (
+      <Layout style={{ height: '100dvh' }}>
+        <Header style={{ background: '#fff', padding: '0 4px 0 12px', height: 52, lineHeight: 'normal', display: 'flex', alignItems: 'center', gap: 8 }}>
+          <img src="/favicon.svg" alt="" width={26} height={26} style={{ borderRadius: 7 }} />
+          <Typography.Text strong style={{ fontSize: 16, flex: 1 }}>
+            Матбаланс
+          </Typography.Text>
+          <Button
+            type="text"
+            size="large"
+            icon={<UserOutlined />}
+            aria-label="Личный кабинет"
+            onClick={() => setProfileOpen(true)}
+          />
+        </Header>
+        <UserProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
+        <Content style={{ padding: 12, background: '#f5f5f5', flex: 1, minHeight: 0, overflowY: 'auto' }}>
+          <LegacyQueueBanner />
+          <Outlet />
+        </Content>
+        <MemberTabs awaiting={awaitingCount} />
+      </Layout>
+    );
+  }
 
   return (
     <Layout style={{ minHeight: '100dvh' }}>

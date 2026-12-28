@@ -228,7 +228,7 @@ export function MaterialTypeSelect({
   value: WarehouseTypeFilter | undefined;
   counts: WarehousePositionsResponse['typeCounts'] | undefined;
   onChange: (v: WarehouseTypeFilter | undefined) => void;
-  width?: number;
+  width?: number | string;
 }) {
   return (
     <Select<WarehouseTypeFilter>

@@ -4,11 +4,13 @@
 // тысячи позиций. Выбранное не сбрасывается при поиске и переходе по страницам.
 
 import { useState } from 'react';
-import { Alert, Modal, Pagination, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Empty, Modal, Pagination, Select, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import type { WarehousePosition, WarehouseTypeFilter } from '@matcheck/contracts';
 import { qtyRu, warehousesApi, warehousesKeys } from '../../services/warehouses';
 import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
+import { CardNote, PickCard } from '../../shared/ui/PickCard';
+import { PHONE_WORK_MODAL } from '../../shared/ui/workModal';
 import { DebouncedSearch } from '../../shared/ui/DebouncedSearch';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes, MaterialTypeSelect, TYPE_COLUMN_WIDTH } from '../warehouses/shared';
@@ -125,14 +127,25 @@ export function StockPickerModal({
     staleTime: 15_000,
   });
   const rows = stockRows(stock.data?.items ?? [], central, taken);
+  const emptyText = q || type || holderKind ? 'Ничего не нашлось' : 'На этом объекте ничего не числится';
+  const pick = (list: Row[], on: boolean) =>
+    setSelected((prev) => {
+      const next = new Map(prev);
+      for (const r of list) {
+        if (on) next.set(r.key, r);
+        else next.delete(r.key);
+      }
+      return next;
+    });
 
   return (
     <Modal
       open
       // Размер постоянный, как у самой формы: загрузка и поиск окно не двигают.
-      width={1400}
-      rootClassName="mc-modal-fill"
-      title={title}
+      {...PHONE_WORK_MODAL}
+      // Прокручивается сама таблица — место под полосу окна не занимаем.
+      styles={undefined}
+      title={narrow ? 'Выберите материалы' : title}
       okText={selected.size ? `Добавить (${selected.size})` : 'Добавить'}
       okButtonProps={{ disabled: selected.size === 0 }}
       cancelText="Отмена"
@@ -145,7 +158,7 @@ export function StockPickerModal({
         <Alert type="info" showIcon message="Учёт ещё не начат — остатков пока нет. Впишите позиции вручную." />
       ) : (
         <>
-          <Space wrap style={{ marginBottom: 8 }}>
+          <Space wrap={!narrow} direction={narrow ? 'vertical' : 'horizontal'} style={{ marginBottom: 8, ...(narrow ? { width: '100%' } : {}) }}>
             <DebouncedSearch
               placeholder="Наименование"
               value={q}
@@ -153,12 +166,12 @@ export function StockPickerModal({
                 setQ(v);
                 setPage(1);
               }}
-              style={{ width: 300 }}
+              style={{ width: narrow ? '100%' : 300 }}
             />
             {central ? (
               <Select<'all' | 'mol' | 'contractor'>
                 aria-label="Чьи позиции"
-                style={{ width: 210 }}
+                style={{ width: narrow ? '100%' : 210 }}
                 value={holderKind ?? 'all'}
                 onChange={(v) => {
                   setHolderKind(v === 'all' ? undefined : v);
@@ -178,38 +191,57 @@ export function StockPickerModal({
                 setType(v);
                 setPage(1);
               }}
+              {...(narrow ? { width: '100%' } : {})}
             />
           </Space>
+          {narrow ? (
+            <Spin spinning={stock.isFetching} delay={150}>
+              {rows.length === 0 && !stock.isFetching ? <Empty description={emptyText} /> : null}
+              {rows.map((r) => {
+                const available = r.p[r.part].available ?? r.p[r.part].qty;
+                const about = [
+                  r.p.inventoryNumber && `инв. ${r.p.inventoryNumber}`,
+                  r.p.purpose && DELIVERY_PURPOSE_LABELS[r.p.purpose],
+                  central && holderTitle({ kind: r.p.holder.kind === 'mol' ? 'mol' : 'contractor', name: r.p.holder.name }),
+                  central && r.part === 'stored' && 'на хранении',
+                ].filter(Boolean);
+                return (
+                  <PickCard
+                    key={r.key}
+                    name={r.p.name}
+                    qty={qtyRu(available)}
+                    unit={r.p.unit}
+                    checked={selected.has(r.key)}
+                    disabled={!!r.blocked}
+                    onChange={(on) => pick([r], on)}
+                    notes={
+                      about.length || r.blocked ? (
+                        <>
+                          {about.length ? <CardNote>{about.join(' · ')}</CardNote> : null}
+                          {r.blocked ? <CardNote>{r.blocked}</CardNote> : null}
+                        </>
+                      ) : null
+                    }
+                  />
+                );
+              })}
+            </Spin>
+          ) : (
           <Table<Row>
             size="small"
             rowKey="key"
             loading={stock.isFetching}
             dataSource={rows}
-            // На узком экране поиск занимает несколько строк — там прокручивается окно целиком.
-            scroll={{ y: narrow ? undefined : TABLE_HEIGHT, x: central ? 1080 : 860 }}
-            locale={{ emptyText: q || type || holderKind ? 'Ничего не нашлось' : 'На этом объекте ничего не числится' }}
+            scroll={{ y: TABLE_HEIGHT, x: central ? 1080 : 860 }}
+            locale={{ emptyText }}
             // Страницы листает сервер, а строк бывает больше позиций (хранение — отдельной
             // строкой): встроенная постраничность таблицы обрезала бы лишние.
             pagination={false}
             rowSelection={{
               selectedRowKeys: [...selected.keys()],
               preserveSelectedRowKeys: true,
-              onSelect: (r, on) =>
-                setSelected((prev) => {
-                  const next = new Map(prev);
-                  if (on) next.set(r.key, r);
-                  else next.delete(r.key);
-                  return next;
-                }),
-              onSelectAll: (on, _all, changed) =>
-                setSelected((prev) => {
-                  const next = new Map(prev);
-                  for (const r of changed) {
-                    if (on) next.set(r.key, r);
-                    else next.delete(r.key);
-                  }
-                  return next;
-                }),
+              onSelect: (r, on) => pick([r], on),
+              onSelectAll: (on, _all, changed) => pick(changed, on),
               getCheckboxProps: (r) => ({ disabled: !!r.blocked }),
             }}
             columns={[
@@ -271,6 +303,7 @@ export function StockPickerModal({
               },
             ]}
           />
+          )}
           <Pagination
             style={{ marginTop: 12 }}
             align="end"

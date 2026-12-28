@@ -41,7 +41,10 @@ import { UnitSelect } from '../../shared/ui/UnitSelect';
 import { usePermissions } from '../../shared/hooks/usePermissions';
 import { DELIVERY_PURPOSE_LABELS } from '../../shared/utils/deliveryPurpose';
 import { MaterialTypes } from '../warehouses/shared';
-import { CellText, WORK_MODAL, topCell } from '../../shared/ui/workModal';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
+import { useSingleRun } from '../../shared/hooks/useSingleRun';
+import { PhoneScale } from '../../shared/ui/PhoneScale';
+import { CellText, PHONE_WORK_MODAL, topCell } from '../../shared/ui/workModal';
 import { isSelfApproved, sentText, transferNoDate } from './transferLabels';
 import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
@@ -86,6 +89,7 @@ const NO_CHECKS = new Map<string, LineCheck>();
 
 /** Списки объектов: сжимаются, но стоят в одной строке — второй ничего не сдвигает. */
 const SITE_SELECT = { flex: '1 1 220px', maxWidth: 320, minWidth: 0 } as const;
+const PHONE_SITE_SELECT = { flex: '1 1 100%', minWidth: 0 } as const;
 
 /** Место под первую строку занято заранее: с ней ничего ниже не сдвигается. */
 const ONE_LINE_TABLE = 92;
@@ -130,7 +134,15 @@ function initialSides(
   return s;
 }
 
-export function TransferFormModal({
+export function TransferFormModal(props: Parameters<typeof FormWindow>[0]) {
+  return (
+    <PhoneScale>
+      <FormWindow {...props} />
+    </PhoneScale>
+  );
+}
+
+function FormWindow({
   editing,
   initial,
   lockFrom = false,
@@ -153,6 +165,7 @@ export function TransferFormModal({
   onSaved: (card: Transfer, text: string) => void;
 }) {
   const newId = useMemo(() => crypto.randomUUID(), []);
+  const phone = useBreakpoint() === 'mobile';
   // «Создать заново»: объекты у созданной заявки не меняются, поэтому при сохранении
   // прежняя отменяется, а новая создаётся с введёнными данными.
   const [replacing, setReplacing] = useState(false);
@@ -162,9 +175,12 @@ export function TransferFormModal({
   const [items, setItems] = useState<DraftItem[]>(() => (editing ? itemsFromCard(editing) : (initial?.items ?? [])));
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
+  const once = useSingleRun();
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  // На телефоне необязательное свёрнуто; заполненное (правка, копия) видно сразу.
+  const [extraOpen, setExtraOpen] = useState(() => sides.viaCentral || !!comment);
   const [confirm, confirmHolder] = Modal.useModal();
   const stockAllowed = usePermissions().canView('warehouses');
   const canPick = !!member || stockAllowed;
@@ -582,7 +598,7 @@ export function TransferFormModal({
           <CellText>{i.unit}</CellText>
         ) : (
           <UnitSelect
-            size="middle"
+            size={phone ? 'large' : 'middle'}
             value={i.unit}
             onChange={(v) => patch(i.key, { unit: v })}
             style={{ width: '100%' }}
@@ -635,17 +651,104 @@ export function TransferFormModal({
       width: 40,
       render: (_: unknown, i: DraftItem) => (
         <Button
-          size="small"
+          size={phone ? 'large' : 'small'}
           type="text"
           danger
           icon={<DeleteOutlined />}
           aria-label="Удалить строку"
-          style={{ marginTop: 4 }}
+          style={phone ? { margin: '-4px 0' } : { marginTop: 4 }}
           onClick={() => setItems((p) => p.filter((x) => x.key !== i.key))}
         />
       ),
     },
   ];
+
+  const viaField = (
+    <div style={{ marginTop: 8 }}>
+      <Checkbox
+        checked={sides.viaCentral}
+        // Видна сразу, чтобы не появляться под рукой; ставится, когда выбраны обе стороны.
+        disabled={!ask.viaAllowed}
+        onChange={(e) => setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null }))}
+      >
+        Через Центральный склад
+      </Checkbox>
+      {ask.viaAllowed && sides.viaCentral && !sides.sameSite ? (
+        <Radio.Group
+          aria-label="Склад объекта"
+          style={{ marginLeft: 16 }}
+          value={viaSiteOf(sides)}
+          onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string }))}
+        >
+          <Radio value={sides.fromSiteId}>склад {codeOf(sides.fromSiteId)}</Radio>
+          <Radio value={sides.toSiteId}>склад {codeOf(sides.toSiteId)}</Radio>
+        </Radio.Group>
+      ) : null}
+    </div>
+  );
+
+  const excelButtons = (
+    <>
+      <Upload accept=".xlsx" showUploadList={false} beforeUpload={(f) => importExcel(f)} disabled={importing}>
+        <Button icon={<UploadOutlined />} loading={importing}>
+          Из Excel
+        </Button>
+      </Upload>
+      <Button type="link" icon={<DownloadOutlined />} onClick={() => void downloadItemsTemplate()}>
+        Скачать шаблон
+      </Button>
+    </>
+  );
+
+  const hint = waiting ? (
+    <Typography.Text type={invalidRows > 0 && !problem ? 'danger' : 'secondary'}>{waiting}</Typography.Text>
+  ) : null;
+  const again = updating && updating.approvedAt && !isSelfApproved(updating);
+  const sendButton = (
+    <Button type="primary" loading={busy} disabled={!!waiting} style={again && phone ? { whiteSpace: 'normal', height: 'auto' } : undefined} onClick={() => void once(save)}>
+      {again ? 'Сохранить и отправить на повторное подтверждение' : updating ? 'Сохранить' : 'Отправить'}
+    </Button>
+  );
+
+  /** Ячейка строки по столбцу таблицы: карточка на телефоне — те же поля, что на компьютере. */
+  const cell = (key: string, i: DraftItem) => lineColumns.find((c) => c.key === key)?.render(undefined, i);
+  const phoneItems = items.map((i) => {
+    const bad = rowErrors.get(i.key)?.length || blocks(checkOf(i)?.line);
+    const l = checkOf(i)?.line;
+    const available = l ? l.available : i.sourceKey ? i.available : null;
+    return (
+      <div
+        key={i.key}
+        data-testid="transfer-line"
+        style={{ border: `1px solid ${bad ? '#ff7875' : '#dadce0'}`, background: bad ? '#fff1f0' : '#fff', borderRadius: 8, padding: '6px 4px 12px 12px', marginBottom: 8 }}
+      >
+        <div style={{ display: 'flex', gap: 4 }}>
+          <div style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{cell('name', i)}</div>
+          {cell('del', i)}
+        </div>
+        <div style={{ paddingRight: 8 }}>
+          {central ? <div style={{ marginTop: 8 }}>{cell('holder', i)}</div> : null}
+          {i.sourceKey ? null : (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 8 }}>
+              <div>{cell('kind', i)}</div>
+              <div>{cell('unit', i)}</div>
+            </div>
+          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+            <span>Передать</span>
+            <div style={{ flex: '0 1 130px' }}>{cell('qty', i)}</div>
+            <span>{i.unit}</span>
+            {available === null || available === undefined ? null : (
+              <Typography.Text type="secondary" style={{ marginLeft: 'auto', textAlign: 'right' }}>
+                из {qtyRu(available)}
+              </Typography.Text>
+            )}
+          </div>
+          {i.comment ? <div style={{ marginTop: 8 }}>{cell('comment', i)}</div> : null}
+        </div>
+      </div>
+    );
+  });
 
   const startReplacing = () =>
     void confirm.confirm({
@@ -660,7 +763,7 @@ export function TransferFormModal({
   return (
     <Modal
       open
-      {...WORK_MODAL}
+      {...PHONE_WORK_MODAL}
       title={
         updating
           ? `Правка заявки ${transferNoDate(updating)}`
@@ -677,19 +780,19 @@ export function TransferFormModal({
           {error ? (
             <Alert type="error" showIcon message={error} style={{ marginBottom: 12, textAlign: 'left' }} />
           ) : null}
-          <Space>
-            {waiting ? (
-              <Typography.Text type={invalidRows > 0 && !problem ? 'danger' : 'secondary'}>{waiting}</Typography.Text>
-            ) : null}
-            <Button onClick={onClose}>Отмена</Button>
-            <Button type="primary" loading={busy} disabled={!!waiting} onClick={() => void save()}>
-              {updating
-                ? updating.approvedAt && !isSelfApproved(updating)
-                  ? 'Сохранить и отправить на повторное подтверждение'
-                  : 'Сохранить'
-                : 'Отправить'}
-            </Button>
-          </Space>
+          {phone ? (
+            // Закрывает окно крестик; внизу — одна кнопка и чего не хватает, чтобы отправить.
+            <div style={{ flex: '1 0 100%', display: 'grid', gap: 8, textAlign: 'center' }}>
+              {hint}
+              {sendButton}
+            </div>
+          ) : (
+            <Space>
+              {hint}
+              <Button onClick={onClose}>Отмена</Button>
+              {sendButton}
+            </Space>
+          )}
         </>
       }
     >
@@ -701,7 +804,7 @@ export function TransferFormModal({
             aria-label="Объект"
             showSearch
             placeholder="Выберите объект"
-            style={SITE_SELECT}
+            style={phone ? PHONE_SITE_SELECT : SITE_SELECT}
             value={sides.fromSiteId}
             onChange={changeFromSite}
             options={fromSiteOptions}
@@ -712,6 +815,7 @@ export function TransferFormModal({
           <Radio.Group
             value={sides.sameSite ? 'same' : 'other'}
             disabled={sitesLocked}
+            style={phone ? { display: 'grid', gap: 12, padding: '4px 0' } : undefined}
             onChange={(e) =>
               setSides((p) => ({
                 ...p,
@@ -728,13 +832,13 @@ export function TransferFormModal({
           </Radio.Group>
           {sides.sameSite ? (
             // Место второго списка: без него первый менял бы ширину.
-            <div style={SITE_SELECT} />
+            phone ? null : <div style={SITE_SELECT} />
           ) : (
             <Select
               aria-label="На какой объект"
               showSearch
               placeholder="На какой объект"
-              style={SITE_SELECT}
+              style={phone ? PHONE_SITE_SELECT : SITE_SELECT}
               value={sides.toSiteId}
               onChange={(v: string) =>
                 setSides((p) => ({ ...p, toSiteId: v, to: isContractorRef(p.to) ? null : p.to, viaSiteId: null }))
@@ -756,6 +860,8 @@ export function TransferFormModal({
         ) : null}
       </Field>
 
+      {/* На телефоне «Пользователь» и так знает, что отдаёт сам. */}
+      {phone && member ? null : (
       <Field label="От кого">
         {member ? (
           <div style={{ paddingTop: 5 }}>
@@ -776,6 +882,7 @@ export function TransferFormModal({
           />
         )}
       </Field>
+      )}
 
       <Field label="Кому">
         <SideSelect
@@ -792,27 +899,7 @@ export function TransferFormModal({
             setSides((p) => ({ ...p, to: ref, ...(ref === CENTRAL ? { viaCentral: false, viaSiteId: null } : {}) }))
           }
         />
-        <div style={{ marginTop: 8 }}>
-          <Checkbox
-            checked={sides.viaCentral}
-            // Видна сразу, чтобы не появляться под рукой; ставится, когда выбраны обе стороны.
-            disabled={!ask.viaAllowed}
-            onChange={(e) => setSides((p) => ({ ...p, viaCentral: e.target.checked, viaSiteId: null }))}
-          >
-            Через Центральный склад
-          </Checkbox>
-          {ask.viaAllowed && sides.viaCentral && !sides.sameSite ? (
-            <Radio.Group
-              aria-label="Склад объекта"
-              style={{ marginLeft: 16 }}
-              value={viaSiteOf(sides)}
-              onChange={(e) => setSides((p) => ({ ...p, viaSiteId: e.target.value as string }))}
-            >
-              <Radio value={sides.fromSiteId}>склад {codeOf(sides.fromSiteId)}</Radio>
-              <Radio value={sides.toSiteId}>склад {codeOf(sides.toSiteId)}</Radio>
-            </Radio.Group>
-          ) : null}
-        </div>
+        {phone ? null : viaField}
       </Field>
 
       {ask.askCustody ? (
@@ -863,16 +950,10 @@ export function TransferFormModal({
           <Button icon={<PlusOutlined />} onClick={() => setItems((p) => [...p, blankItem()])}>
             Добавить вручную
           </Button>
-          <Upload accept=".xlsx" showUploadList={false} beforeUpload={(f) => importExcel(f)} disabled={importing}>
-            <Button icon={<UploadOutlined />} loading={importing}>
-              Из Excel
-            </Button>
-          </Upload>
-          <Button type="link" icon={<DownloadOutlined />} onClick={() => void downloadItemsTemplate()}>
-            Скачать шаблон
-          </Button>
+          {phone ? null : excelButtons}
         </Space>
       </Field>
+      {phone ? phoneItems : (
       <Table<DraftItem>
         rowKey="key"
         size="small"
@@ -892,9 +973,12 @@ export function TransferFormModal({
         }}
         columns={lineColumns.map((c) => ({ ...c, onCell: topCell }))}
       />
+      )}
       <style>{`.matcheck-transfer-row-error > td { background: #fff1f0 !important; }`}</style>
 
-      <div style={{ margin: '16px 0', minHeight: ONE_LINE_CHANGES }}>
+      {/* На телефоне пустого блока нет: он только отодвигал бы кнопки. */}
+      {phone && (problem || !filled.length) ? null : (
+      <div style={{ margin: '16px 0', minHeight: phone ? undefined : ONE_LINE_CHANGES }}>
         <Typography.Title level={5} style={{ marginTop: 0 }}>
           Что изменится
         </Typography.Title>
@@ -906,7 +990,16 @@ export function TransferFormModal({
           hint="Появится, когда выбраны стороны и материалы"
         />
       </div>
+      )}
 
+      {phone && !extraOpen ? (
+        <Button type="link" icon={<PlusOutlined />} style={{ paddingInline: 0 }} onClick={() => setExtraOpen(true)}>
+          Комментарий, документы и другое
+        </Button>
+      ) : null}
+      {phone && !extraOpen ? null : (
+      <>
+      {phone ? <div style={{ marginBottom: 12 }}>{viaField}</div> : null}
       <Field label="Комментарий">
         <Input.TextArea
           placeholder="Необязательно"
@@ -943,6 +1036,9 @@ export function TransferFormModal({
             </div>
           ))}
         </Field>
+      )}
+      {phone ? <Space wrap>{excelButtons}</Space> : null}
+      </>
       )}
 
       {pickerOpen && sides.from && sides.fromSiteId ? (

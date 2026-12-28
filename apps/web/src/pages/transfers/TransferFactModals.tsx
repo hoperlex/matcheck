@@ -10,7 +10,9 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import type { Transfer, TransferCardPreview, TransferItem, TransferLinkCandidate } from '@matcheck/contracts';
 import { transfersApi, transfersKeys } from '../../services/transfers';
 import { formatDateTimeRu } from '../../shared/utils/formatRu';
-import { CellText, WORK_MODAL, footerWithError, topCell } from '../../shared/ui/workModal';
+import { useBreakpoint } from '../../shared/hooks/useBreakpoint';
+import { useSingleRun } from '../../shared/hooks/useSingleRun';
+import { CellText, PHONE_WORK_MODAL, footerWithError, topCell } from '../../shared/ui/workModal';
 import { qtyRu } from '../../services/warehouses';
 import { ChangesPreview, previewFailure } from './ChangesPreview';
 import { SideSelect } from './SideSelect';
@@ -152,6 +154,7 @@ export function ApproveModal({
 }) {
   const [molId, setMolId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const once = useSingleRun();
   const [error, setError] = useState<string | null>(null);
   const commandError = useCommandError(t.id);
   const needMol = needsMol(t);
@@ -173,7 +176,7 @@ export function ApproveModal({
   return (
     <Modal
       open
-      {...WORK_MODAL}
+      {...PHONE_WORK_MODAL}
       title={`Подтвердить перемещение ${transferNoDate(t)}`}
       footer={footerWithError(error)}
       okText="Подтвердить"
@@ -181,7 +184,7 @@ export function ApproveModal({
       cancelText="Отмена"
       confirmLoading={busy}
       onCancel={onClose}
-      onOk={() => void submit()}
+      onOk={() => void once(submit)}
       maskClosable={false}
       destroyOnClose
     >
@@ -225,6 +228,7 @@ export function CorrectModal({
   const [qty, setQty] = useState<QtyMap>(() => Object.fromEntries(t.items.map((i) => [i.id, i.receivedQty])));
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const once = useSingleRun();
   const [error, setError] = useState<string | null>(null);
   const commandError = useCommandError(t.id);
   const changed = t.items.some((i) => Number(qty[i.id] ?? NaN) !== Number(i.receivedQty ?? NaN));
@@ -249,7 +253,7 @@ export function CorrectModal({
   return (
     <Modal
       open
-      {...WORK_MODAL}
+      {...PHONE_WORK_MODAL}
       title={`Исправить количество · перемещение ${transferNoDate(t)}`}
       footer={footerWithError(error)}
       okText="Исправить"
@@ -257,7 +261,7 @@ export function CorrectModal({
       cancelText="Отмена"
       confirmLoading={busy}
       onCancel={onClose}
-      onOk={() => void submit()}
+      onOk={() => void once(submit)}
       maskClosable={false}
       destroyOnClose
     >
@@ -279,7 +283,11 @@ export function CorrectModal({
   );
 }
 
-/** Таблица количества по строкам заявки: пусто — не сверено, 0 — позиции нет. */
+/**
+ * Таблица количества по строкам заявки: пусто — не сверено, 0 — позиции нет.
+ * На телефоне два столбца: заявленное и отгруженное — под наименованием, поле количества
+ * видно без прокрутки вбок (иначе подтверждают, не увидев, сколько передают).
+ */
 function QtyTable({
   items,
   qty,
@@ -296,24 +304,30 @@ function QtyTable({
   /** Не больше заявленного: на одном объекте просили именно столько. */
   capped?: boolean;
 }) {
+  const phone = useBreakpoint() === 'mobile';
+  const refText = (i: TransferItem) => {
+    const v = reference?.(i) ?? null;
+    return v === null ? '—' : qtyRu(v);
+  };
   return (
     <Table<TransferItem>
       rowKey="id"
       size="small"
       tableLayout="fixed"
-      // На телефоне таблица прокручивается вбок: наименование не сжимается в столбик.
-      scroll={{ x: 640 }}
+      scroll={phone ? undefined : { x: 640 }}
       pagination={false}
       dataSource={items}
       columns={[
-        { title: '#', key: 'no', width: 44, onCell: topCell, render: (_, i) => <CellText>{i.lineNo}</CellText> },
+        ...(phone
+          ? []
+          : [{ title: '#', key: 'no', width: 44, onCell: topCell, render: (_: unknown, i: TransferItem) => <CellText>{i.lineNo}</CellText> }]),
         {
           title: 'Позиция',
           key: 'name',
           onCell: topCell,
           render: (_, i) => (
             <CellText>
-              {i.nameRaw}
+              <span style={{ overflowWrap: 'anywhere' }}>{i.nameRaw}</span>
               {i.itemKind === 'asset' ? (
                 <Tag style={{ marginLeft: 6 }}>ОС{i.inventoryNumber ? ` ${i.inventoryNumber}` : ''}</Tag>
               ) : null}
@@ -325,29 +339,38 @@ function QtyTable({
                   </Typography.Text>
                 </div>
               ) : null}
+              {phone ? (
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {`№ ${i.lineNo} · заявлено ${qtyRu(i.qty)} ${i.unit}`}
+                    {reference ? ` · отгружено ${refText(i)}` : ''}
+                  </Typography.Text>
+                </div>
+              ) : null}
             </CellText>
           ),
         },
-        { title: 'Ед.', key: 'unit', width: 80, onCell: topCell, render: (_, i) => <CellText>{i.unit}</CellText> },
-        { title: 'Заявлено', key: 'qty', width: 120, onCell: topCell, render: (_, i) => <CellText>{qtyRu(i.qty)}</CellText> },
-        ...(reference
+        ...(phone
+          ? []
+          : [
+              { title: 'Ед.', key: 'unit', width: 80, onCell: topCell, render: (_: unknown, i: TransferItem) => <CellText>{i.unit}</CellText> },
+              { title: 'Заявлено', key: 'qty', width: 120, onCell: topCell, render: (_: unknown, i: TransferItem) => <CellText>{qtyRu(i.qty)}</CellText> },
+            ]),
+        ...(reference && !phone
           ? [
               {
                 title: 'Отгружено',
                 key: 'ref',
                 width: 120,
                 onCell: topCell,
-                render: (_: unknown, i: TransferItem) => {
-                  const v = reference(i);
-                  return <CellText>{v === null ? '—' : qtyRu(v)}</CellText>;
-                },
+                render: (_: unknown, i: TransferItem) => <CellText>{refText(i)}</CellText>,
               },
             ]
           : []),
         {
           title: factTitle,
           key: 'fact',
-          width: 160,
+          width: phone ? 124 : 160,
           onCell: topCell,
           render: (_, i) =>
             i.itemKind === 'asset' ? (
@@ -404,6 +427,7 @@ export function TransferFactModal({
    */
   onLinkShipment?: (shipmentId: string | null) => void;
 }) {
+  const phone = useBreakpoint() === 'mobile';
   const opId = useMemo(() => crypto.randomUUID(), []);
   // На одном объекте передают то, что заявлено, — количество уже подставлено.
   const handover = kind === 'confirm' || (kind === 'receive' && transfer.sameSite);
@@ -418,6 +442,7 @@ export function TransferFactModal({
   const [driver, setDriver] = useState('');
   const [comment, setComment] = useState('');
   const [busy, setBusy] = useState(false);
+  const once = useSingleRun();
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(initialPicked ?? null);
 
@@ -506,6 +531,26 @@ export function TransferFactModal({
   const unchecked = transfer.items.some((i) => qty[i.id] == null);
   const nothing = !unchecked && transfer.items.every((i) => Number(qty[i.id]) === 0);
 
+  // Одной строкой; на узком экране поля переносятся.
+  const fields = (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+      {handover ? null : (
+        <>
+          <Input placeholder="Госномер" value={plate} onChange={(e) => setPlate(e.target.value)} style={{ flex: '0 1 160px' }} maxLength={16} />
+          <Input placeholder="Водитель" value={driver} onChange={(e) => setDriver(e.target.value)} style={{ flex: '0 1 260px' }} maxLength={200} />
+        </>
+      )}
+      <Input.TextArea
+        placeholder="Комментарий"
+        value={comment}
+        onChange={(e) => setComment(e.target.value)}
+        autoSize={{ minRows: 1, maxRows: 3 }}
+        maxLength={1000}
+        style={{ flex: '1 1 240px' }}
+      />
+    </div>
+  );
+
   const allByRequest = () => setQty(Object.fromEntries(transfer.items.map((i) => [i.id, i.qty])));
   const allByShipment = () =>
     setQty(Object.fromEntries(transfer.items.map((i) => [i.id, i.shippedQty ?? null])));
@@ -513,8 +558,9 @@ export function TransferFactModal({
   return (
     <Modal
       open
-      {...(kind === 'arrive' ? { width: 560 } : WORK_MODAL)}
-      title={`${title} · перемещение ${transferNoDate(transfer)}`}
+      {...(kind === 'arrive' ? { width: 560 } : PHONE_WORK_MODAL)}
+      // Сама карточка — под окном: на телефоне номер в заголовке только занимал бы вторую строку.
+      title={phone ? title : `${title} · перемещение ${transferNoDate(transfer)}`}
       footer={footerWithError(
         error,
         // Подсказка приходит с задержкой — у кнопок она не сдвигает поля и видна перед подтверждением.
@@ -531,7 +577,7 @@ export function TransferFactModal({
       okText={receiving ? 'Подтвердить' : kind.startsWith('link') ? 'Привязать' : 'Сохранить'}
       cancelText="Отмена"
       confirmLoading={busy}
-      onOk={() => void submit()}
+      onOk={() => void once(submit)}
       maskClosable={false}
       destroyOnClose
     >
@@ -578,29 +624,16 @@ export function TransferFactModal({
             <Typography.Paragraph style={{ marginBottom: 8 }}>{custodyText(transfer)}</Typography.Paragraph>
           ) : null}
           {needMol ? <WarehouseMolField transfer={transfer} value={molId} onChange={setMolId} /> : null}
-          {/* Одной строкой; на узком экране поля переносятся. */}
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
-            {handover ? null : (
-              <>
-                <Input placeholder="Госномер" value={plate} onChange={(e) => setPlate(e.target.value)} style={{ flex: '0 1 160px' }} maxLength={16} />
-                <Input placeholder="Водитель" value={driver} onChange={(e) => setDriver(e.target.value)} style={{ flex: '0 1 260px' }} maxLength={200} />
-              </>
-            )}
-            <Input.TextArea
-              placeholder="Комментарий"
-              value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              autoSize={{ minRows: 1, maxRows: 3 }}
-              maxLength={1000}
-              style={{ flex: '1 1 240px' }}
-            />
-          </div>
+          {phone && handover ? null : fields}
           {kind !== 'arrive' ? (
             <>
               <Space wrap style={{ marginBottom: 8 }}>
-                <Button size="small" onClick={allByRequest}>
-                  Всё по заявке
-                </Button>
+                {/* Количество уже подставлено — на телефоне лишняя кнопка только отвлекает. */}
+                {phone && handover ? null : (
+                  <Button size="small" onClick={allByRequest}>
+                    Всё по заявке
+                  </Button>
+                )}
                 {kind === 'receive' && transfer.items.some((i) => i.shippedQty !== null) ? (
                   <Button size="small" onClick={allByShipment}>
                     Всё по отгрузке
@@ -634,6 +667,7 @@ export function TransferFactModal({
               {receiving ? (
                 <CardChanges transfer={transfer} body={{ ...choice, items: linesOf(transfer.items, qty) }} />
               ) : null}
+              {phone && handover ? <div style={{ marginTop: 16 }}>{fields}</div> : null}
             </>
           ) : (
             <Typography.Text type="secondary">
@@ -728,9 +762,21 @@ export function ReasonModal({
 }) {
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const once = useSingleRun();
   const [error, setError] = useState<string | null>(null);
   const commandError = useCommandError(transferId);
   const r = REASON[kind];
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit(reason.trim());
+    } catch (err) {
+      setError(commandError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <Modal
       open
@@ -740,17 +786,7 @@ export function ReasonModal({
       cancelText="Назад"
       confirmLoading={busy}
       onCancel={onClose}
-      onOk={async () => {
-        setBusy(true);
-        setError(null);
-        try {
-          await onSubmit(reason.trim());
-        } catch (err) {
-          setError(commandError(err));
-        } finally {
-          setBusy(false);
-        }
-      }}
+      onOk={() => void once(submit)}
       destroyOnClose
     >
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
