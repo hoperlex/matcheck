@@ -8,7 +8,9 @@
  *   - второй импорт в то же время — «busy»;
  *   - --cancel отменяет загрузки импорта (снова действует прежняя), повтор — 0 изменений;
  *   - ручная загрузка на архивный объект по-прежнему запрещена;
- *   - есть принятое перемещение, которого 1С ещё не загрузила, — отказ с номером.
+ *   - есть принятое перемещение, которого 1С ещё не загрузила, — отказ с номером;
+ *   - --create-missing: люди не из справочника заводятся выключенными, повтор — 0 изменений,
+ *     тёзка после dry-run — отказ; --cancel --added-only не трогает остальных.
  *
  * Запуск: TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5444/<база>
  */
@@ -26,7 +28,10 @@ import { WAREHOUSE_START_KEY } from '../../src/domain/warehouse/member-options.j
 import { ONEC_COLUMNS, readOnecSheet } from '../../src/domain/warehouse/onec-import/parse.js';
 import {
   FINGERPRINT_SHOWN,
+  NOT_PEOPLE,
+  onecMolId,
   OWNER_OBJECT_MAP,
+  OWNER_PERSON_MAP,
 } from '../../src/domain/warehouse/onec-import/plan.js';
 import {
   ONEC_IMPORT_LOCK_KEY,
@@ -552,6 +557,196 @@ suite(
       expect(r2.changed).toBe(0);
       // Загрузка после отмены — «записана и отменена», сама не восстанавливается.
       expect((await load()).plan.uploads.find((u) => u.mol.id === molA)!.status).toBe('cancelled');
+    });
+
+    describe('--create-missing: люди, которых нет в справочнике', () => {
+      const newName = P('Новый Семён Семёнович');
+      const newId = onecMolId(newName);
+      const nowhere = P('Безобъектный Лев Львович');
+      const mapped = OWNER_PERSON_MAP[1]!;
+      const ownerMol = randomUUID();
+      const file2 = xlsxFile([
+        ['10.08', P('Анкер (шт)'), 'Склад 1', nameA, 'g-a', objActive, 'o-1', 100, 11],
+        ['10.08', P('Кабель (м)'), 'Склад 1', newName, 'g-n', objActive, 'o-1', 1, 25],
+        ['01.08', `${RUN} Дрель (77001)`, 'Склад 1', newName, 'g-n', objArchived, 'o-2', 1, 1],
+        ['10.08', P('Труба (м)'), 'СМ', newName, 'g-n', 'СЛУЖБА МЕХАНИЗАЦИИ', 'o-3', 1, 5],
+        ['10.08', P('Труба (м)'), 'СМ', nowhere, 'g-x', 'СЛУЖБА МЕХАНИЗАЦИИ', 'o-3', 1, 5],
+        ['10.08', P('Труба (м)'), 'Склад', NOT_PEOPLE[0]!, 'g-o', objActive, 'o-1', 1, 9],
+        ['10.08', P('Щит (шт)'), 'Склад', mapped.onecName, 'g-i', objActive, 'o-1', 1, 4],
+      ]);
+      const run = (over: Partial<Parameters<typeof runOnecImport>[2]> = {}) => load(over, file2);
+      const fp = (r: Awaited<ReturnType<typeof run>>) =>
+        r.plan.fingerprint.slice(0, FINGERPRINT_SHOWN);
+      const people = () => sql<{ id: string; full_name: string; is_active: boolean }[]>`
+        SELECT id, full_name, is_active FROM responsible_persons ORDER BY id`;
+      const live = async (mol: string) =>
+        (await uploadsOf(mol)).filter((u) => u.cancelled_at === null).length;
+
+      beforeAll(async () => {
+        await sql`INSERT INTO responsible_persons (id, full_name, is_active)
+          VALUES (${ownerMol}, ${mapped.fullName}, true)`;
+      });
+      afterAll(async () => {
+        const ids = [ownerMol, newId];
+        await sql`DELETE FROM warehouse_uploads WHERE mol_id = ANY(${ids}) OR (mol_id = ${molA} AND sha256 = ${file2.sha256})`;
+        await sql`DELETE FROM responsible_persons WHERE id = ANY(${ids})`;
+      });
+
+      it('dry-run не пишет; без флага человек остаётся в «не загружены»', async () => {
+        const before = await people();
+        const plain = await run();
+        expect(plain.plan.newMols).toEqual([]);
+        expect(plain.plan.outside.map((o) => [o.name, o.reason]).sort()).toEqual(
+          [
+            [newName, 'not_in_directory'],
+            [nowhere, 'no_rows'],
+            [NOT_PEOPLE[0], 'organization'],
+          ].sort(),
+        );
+        const dry = await run({ createMissing: true });
+        expect(dry.plan.fatal).toEqual([]);
+        expect(dry.plan.newMols).toEqual([{ id: newId, fullName: newName }]);
+        expect(dry).toMatchObject({ applied: false, changed: 0, createdMols: 0 });
+        // Подтверждение от запуска без флага не подходит к запуску с флагом.
+        await expect(
+          run({ createMissing: true, apply: true, confirm: fp(plain) }),
+        ).rejects.toMatchObject({ code: 'fingerprint' });
+        expect(await people()).toEqual(before);
+        expect(await uploadsOf(ownerMol)).toHaveLength(0);
+      });
+
+      it('тёзка появился после dry-run — отказ, ничего не записано', async () => {
+        const dry = await run({ createMissing: true });
+        const twin = randomUUID();
+        await sql`INSERT INTO responsible_persons (id, full_name) VALUES (${twin}, ${newName.toUpperCase()})`;
+        try {
+          await expect(
+            run({ createMissing: true, apply: true, confirm: fp(dry) }),
+          ).rejects.toMatchObject({ code: 'fingerprint' });
+          expect((await people()).some((p) => p.id === newId)).toBe(false);
+          expect(await uploadsOf(twin)).toHaveLength(0);
+        } finally {
+          await sql`DELETE FROM responsible_persons WHERE id = ${twin}`;
+        }
+      });
+
+      it('тёзку заводят во время записи: импорт ждёт блокировку ФИО и отказывается', async () => {
+        const dry = await run({ createMissing: true });
+        const twin = randomUUID();
+        const other = await sql.reserve();
+        let open = false;
+        try {
+          // Как POST «Справочники → МОЛ»: блокировка ФИО и вставка в незавершённой транзакции.
+          await other`BEGIN`;
+          open = true;
+          await other`SELECT pg_advisory_xact_lock(hashtext(${`responsible_person:${newName.toLowerCase()}`}))`;
+          await other`INSERT INTO responsible_persons (id, full_name) VALUES (${twin}, ${newName})`;
+          const applying = run({ createMissing: true, apply: true, confirm: fp(dry) });
+          const outcome = expect(applying).rejects.toMatchObject({
+            code: 'fingerprint',
+            message: expect.stringContaining('уже появились') as string,
+          });
+          await expect
+            .poll(
+              async () =>
+                (
+                  await sql`SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                             WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database()`
+                ).length,
+              { timeout: 8_000 },
+            )
+            .toBe(1);
+          await other`COMMIT`;
+          open = false;
+          await outcome;
+          expect((await people()).some((p) => p.id === newId)).toBe(false);
+          expect(await uploadsOf(ownerMol)).toHaveLength(0);
+        } finally {
+          if (open) await other`ROLLBACK`;
+          other.release();
+          await sql`DELETE FROM responsible_persons WHERE id = ${twin}`;
+        }
+      });
+
+      it('apply: МОЛ заведён выключенным, остатки легли; повтор — 0 изменений', async () => {
+        const count = (await people()).length;
+        const dry = await run({ createMissing: true });
+        const r = await run({ createMissing: true, apply: true, confirm: fp(dry) });
+        expect(r).toMatchObject({ createdMols: 1, changed: 3 });
+        const after = await people();
+        expect(after).toHaveLength(count + 1);
+        expect(after.find((p) => p.id === newId)).toEqual({
+          id: newId,
+          full_name: newName,
+          is_active: false,
+        });
+        expect((await positions(newId)).map((p) => [p[0], p[1], p[2], p[3], p[4], p[5]])).toEqual([
+          ['1СБ' + RUN, `${RUN} Дрель`, 'шт', '1', 'asset', '77001'],
+          ['1СА' + RUN, P('Кабель'), 'м', '25', 'material', null],
+        ]);
+        expect((await positions(ownerMol)).map((p) => [p[1], p[3]])).toEqual([[P('Щит'), '4']]);
+        // Выключенный МОЛ виден в списке «Складов».
+        const holders = await loadHolders(db, {
+          start: mskDayStart(START),
+          end: mskDayEnd(today),
+          kind: 'mol',
+          q: newName,
+          limit: 50,
+          offset: 0,
+        });
+        expect(holders.items.map((h) => [h.id, h.positions])).toEqual([[newId, 2]]);
+
+        for (const createMissing of [true, false]) {
+          const again = await run({ createMissing });
+          expect(again.plan.ops).toBe(0);
+          expect(again.plan.newMols).toEqual([]);
+          const r2 = await run({ createMissing, apply: true, confirm: fp(again) });
+          expect(r2).toMatchObject({ createdMols: 0, changed: 0 });
+        }
+        expect(await people()).toHaveLength(count + 1);
+      });
+
+      it('позже ФОТ добавил тёзку, запись переименовали — второй раз остатки не ложатся', async () => {
+        const twin = randomUUID();
+        await sql`INSERT INTO responsible_persons (id, full_name, is_active) VALUES (${twin}, ${newName}, true)`;
+        await sql`UPDATE responsible_persons SET full_name = ${P('Другое Имя')} WHERE id = ${newId}`;
+        try {
+          const again = await run({ createMissing: true });
+          expect(again.plan.ops).toBe(0);
+          expect(again.plan.uploads.find((u) => u.origin === 'created')).toMatchObject({
+            mol: { id: newId },
+            status: 'same',
+          });
+        } finally {
+          await sql`UPDATE responsible_persons SET full_name = ${newName} WHERE id = ${newId}`;
+          await sql`DELETE FROM responsible_persons WHERE id = ${twin}`;
+        }
+      });
+
+      it('--cancel --added-only: догруженные отменены, остальные и записи МОЛ на месте', async () => {
+        await expect(run({ addedOnly: true })).rejects.toMatchObject({ code: 'bad_option' });
+        await expect(run({ mode: 'cancel', createMissing: true })).rejects.toMatchObject({
+          code: 'bad_option',
+        });
+        const all = await run({ mode: 'cancel' });
+        expect(all.plan.ops).toBe(3);
+        const dry = await run({ mode: 'cancel', addedOnly: true });
+        expect(dry.plan.ops).toBe(2);
+        // Подтверждение полной отмены к «только догруженным» не подходит, и наоборот.
+        await expect(
+          run({ mode: 'cancel', apply: true, confirm: fp(dry) }),
+        ).rejects.toMatchObject({ code: 'fingerprint' });
+        const count = (await people()).length;
+        const liveA = await live(molA);
+        const r = await run({ mode: 'cancel', addedOnly: true, apply: true, confirm: fp(dry) });
+        expect(r.changed).toBe(2);
+        expect(await live(newId)).toBe(0);
+        expect(await live(ownerMol)).toBe(0);
+        expect(await live(molA)).toBe(liveA);
+        expect(await people()).toHaveLength(count);
+        expect((await run({ mode: 'cancel', addedOnly: true })).plan.ops).toBe(0);
+        expect((await run({ mode: 'cancel' })).plan.ops).toBe(1);
+      });
     });
 
     it('ручная загрузка с единицей не из справочника запрещена, хотя импорт её пишет', async () => {

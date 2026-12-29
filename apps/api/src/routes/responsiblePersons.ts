@@ -17,6 +17,7 @@ import {
 import type { Db } from '../db/client.js';
 import { entityDeletions, responsiblePersons } from '../db/schema.js';
 import { boundHolders } from '../domain/users/holder-binding.js';
+import { lockMolName } from '../domain/mol/name-lock.js';
 import {
   filterFotResponsiblePersonIds,
   isFotResponsiblePerson,
@@ -41,23 +42,6 @@ const ListQuerySchema = z.object({
 
 type Row = typeof responsiblePersons.$inferSelect;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
-
-/**
- * Сериализует создание/правку МОЛ с одним ФИО: проверка «такой уже есть» и
- * запись идут под одной advisory-блокировкой, иначе два одновременных POST
- * заводят две ручные записи. Ключ — ФИО в нижнем регистре без крайних
- * пробелов (toLowerCase в JS кириллицу понимает всегда, поэтому одинаковые
- * ФИО в разном регистре берут одну блокировку).
- *
- * Уникального индекса по ФИО нет намеренно: архивная ФОТ-запись и новая
- * ручная с тем же ФИО обязаны уживаться (человек выпал из ФОТ, а принимать
- * материал продолжает). Инвариант «не больше одного активного МОЛ с ФИО»
- * держат POST и PATCH этого файла; синк ФОТ вставляет только ФОТ-записи.
- */
-async function lockMolName(tx: Tx, fullName: string): Promise<void> {
-  const key = `responsible_person:${fullName.trim().toLowerCase()}`;
-  await tx.execute(drSql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-}
 
 /** Все записи с тем же ФИО; сравнение — в SQL с lower() с обеих сторон. */
 async function findSameName(tx: Tx, fullName: string, exceptId?: string): Promise<Row[]> {

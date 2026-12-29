@@ -1,10 +1,13 @@
 /**
  * Разовый импорт остатков МОЛ из выгрузки 1С «остатки материалов и ОС в разрезе
- * материально ответственных физлиц» в «Склады» (план temp/warehouse-1c/plan-2026-12-22.md).
+ * материально ответственных физлиц» в «Склады» (планы temp/warehouse-1c/plan-2026-12-22.md
+ * и plan-rest-2026-12-29.md — люди, которых нет в справочнике МОЛ).
  *
  * На каждого МОЛ, найденного в справочнике по точному ФИО, — одна загрузка остатков на
  * начало дня --as-of (заменяет его остатки целиком, как ручная «Загрузить остатки»). Люди
  * не из справочника, объекты 1С, которых нет в MatCheck, строки с количеством ≤ 0 — в отчёт.
+ * С --create-missing люди не из справочника, у которых есть строки на объектах MatCheck,
+ * заводятся в справочник МОЛ выключенными и тоже получают загрузку; организации — нет.
  * Точные копии строк убираются. Логика — src/domain/warehouse/onec-import/ (parse, plan,
  * apply, report). Миграций не требует.
  *
@@ -14,19 +17,27 @@
  *      если база изменилась и план другой — ROLLBACK, код 2, нужен новый dry-run.
  *   3. повторный dry-run должен показать 0 операций.
  *   Откат: тот же файл и дата с --cancel (dry-run, затем --apply --confirm) — загрузки этого
- *   импорта отменяются, снова действуют прежние остатки.
+ *   импорта отменяются, снова действуют прежние остатки. --cancel --added-only отменяет только
+ *   догруженных 29.12.2026 (заведённых импортом и сопоставленных владельцем), остальные
+ *   загрузки не трогает; заведённые МОЛ остаются в справочнике выключенными.
+ *   После отмены тот же файл на ту же дату сам не восстановится.
  *
  * Запуск на бою:
  * (--user — владелец каталога, matcheck: пользователю образа node он закрыт, без ключа — EACCES)
  *   docker compose -f infra/docker-compose.prod.yml run --rm --no-deps -T \
  *     --user 992:986 -v /srv/matcheck/tmp:/data matcheck-api node_modules/.bin/tsx scripts/import-warehouse-1c.ts \
- *     --file /data/ostatki-1c-2026-12-22.xlsx --as-of 2026-12-22 --out-dir /data/wh1c-2026-12-22
+ *     --file /data/ostatki-1c-2026-12-22.xlsx --as-of 2026-12-22 --out-dir /data/wh1c-2026-12-22 \
+ *     --create-missing
+ * Имя файла и дата — те же, что при первой загрузке: они входят в её хеш, с другими план покажет
+ * ошибку «уже есть с другим содержимым» (имя) или загрузит всех заново на другой день (дата).
  *
  * Локально:
  *   pnpm --filter @matcheck/api exec tsx scripts/import-warehouse-1c.ts --file … --as-of … --out-dir …
  *
  * Флаги: --actor-email <email админа> — автор загрузок в «Истории загрузок» (иначе пусто);
  * --lock-timeout-ms <мс> — сколько ждать блокировок при записи (по умолчанию 10000);
+ * --create-missing — завести людей не из справочника (выключенными) и загрузить их остатки;
+ * --added-only — вместе с --cancel: отменить только догруженных;
  * --ignore-unsettled-transfers — загрузить, хотя 1С провела не все перемещения (см. ниже).
  *
  * Перемещения: загрузка заменяет остатки МОЛ целиком на начало дня --as-of. Если перемещение
@@ -56,7 +67,7 @@ import {
   SKIP_REASON_LABELS,
 } from '../src/domain/warehouse/onec-import/parse.js';
 import { FINGERPRINT_SHOWN } from '../src/domain/warehouse/onec-import/plan.js';
-import { buildOnecReportXlsx } from '../src/domain/warehouse/onec-import/report.js';
+import { buildOnecReportXlsx, OUTSIDE_LABELS } from '../src/domain/warehouse/onec-import/report.js';
 
 function argValue(flag: string): string | null {
   const i = process.argv.indexOf(flag);
@@ -71,6 +82,8 @@ const actorEmail = argValue('--actor-email');
 const lockTimeoutArg = argValue('--lock-timeout-ms');
 const apply = process.argv.includes('--apply');
 const cancel = process.argv.includes('--cancel');
+const createMissing = process.argv.includes('--create-missing');
+const addedOnly = process.argv.includes('--added-only');
 const ignoreUnsettled = process.argv.includes('--ignore-unsettled-transfers');
 
 class ExitError extends Error {
@@ -95,8 +108,21 @@ function printResult(r: OnecImportResult) {
   );
   console.info(
     `Люди: найдено в справочнике МОЛ ${p.matchedMols.length} (есть что загрузить — ${p.uploads.length}), ` +
-      `нет в справочнике ${p.outside.length}, неоднозначно ${p.ambiguous.length}`,
+      `не загружаются ${p.outside.length}, неоднозначно ${p.ambiguous.length}`,
   );
+  if (p.mode === 'load')
+    console.info(
+      r.applied
+        ? `Заведено в справочник МОЛ (выключенными): ${r.createdMols}`
+        : `Завести в справочник МОЛ (выключенными): ${p.newMols.length}`,
+    );
+  const outsideBy = new Map<string, { people: number; rows: number }>();
+  for (const o of p.outside) {
+    const x = outsideBy.get(OUTSIDE_LABELS[o.reason]) ?? { people: 0, rows: 0 };
+    outsideBy.set(OUTSIDE_LABELS[o.reason], { people: x.people + 1, rows: x.rows + o.rows });
+  }
+  for (const [k, x] of outsideBy)
+    console.info(`  не загружаются — ${k}: людей ${x.people}, строк ${x.rows}`);
   console.info(`Строк к загрузке: ${rows} (ОС ${assets}); остатки на начало ${p.asOfDate}`);
   for (const u of p.untypedAccounts)
     console.info(`  тип не определён — счёта «${u.account}» нет в таблице типов: строк ${u.rows}`);
@@ -112,7 +138,7 @@ function printResult(r: OnecImportResult) {
             : SKIP_REASON_LABELS[s.reason];
     reasons.set(label, (reasons.get(label) ?? 0) + 1);
   }
-  for (const [k, n] of reasons) console.info(`  пропущено у найденных МОЛ — ${k}: ${n}`);
+  for (const [k, n] of reasons) console.info(`  пропущено строк у загружаемых людей — ${k}: ${n}`);
   const statuses = new Map<string, number>();
   for (const u of p.uploads) statuses.set(u.status, (statuses.get(u.status) ?? 0) + 1);
   console.info(`Загрузки: ${[...statuses].map(([k, n]) => `${k} ${n}`).join(', ') || 'нет'}`);
@@ -121,7 +147,10 @@ function printResult(r: OnecImportResult) {
     console.info(
       `Блокировки: ждали ${r.timings.lockWaitMs} мс, держали ${r.timings.lockHeldMs} мс`,
     );
-  console.info(`${p.mode === 'load' ? 'Записать' : 'Отменить'} загрузок: ${p.ops}`);
+  console.info(
+    `${p.mode === 'load' ? 'Записать' : p.addedOnly ? 'Отменить (только догруженные)' : 'Отменить'} ` +
+      `загрузок: ${p.uploads.filter((u) => u.todo).length}`,
+  );
   console.info(`Отпечаток плана: ${p.fingerprint.slice(0, FINGERPRINT_SHOWN)}`);
 }
 
@@ -130,6 +159,9 @@ async function run(): Promise<void> {
   if (!asOf || !/^\d{4}-\d{2}-\d{2}$/.test(asOf))
     throw new ExitError(3, 'нужен --as-of ГГГГ-ММ-ДД (остатки на начало дня)');
   if (!outDir) throw new ExitError(3, 'нужен --out-dir (каталог для отчёта)');
+  if (createMissing && cancel)
+    throw new ExitError(3, '--create-missing — только для загрузки, с --cancel не сочетается');
+  if (addedOnly && !cancel) throw new ExitError(3, '--added-only — только вместе с --cancel');
   const buffer = await readFile(filePath);
   let sheet: ReturnType<typeof readOnecSheet>;
   try {
@@ -155,6 +187,8 @@ async function run(): Promise<void> {
       skipSites: parseSkipSites(env.ONEC_TRANSFERS_SKIP_SITES),
     },
     ignoreUnsettled,
+    createMissing,
+    addedOnly,
     mode: cancel ? 'cancel' : 'load',
     asOfDate: asOf,
     apply,
@@ -173,6 +207,7 @@ async function run(): Promise<void> {
     await buildOnecReportXlsx(result.plan, {
       mode: apply ? 'apply' : 'dry-run',
       changed: result.changed,
+      createdMols: result.createdMols,
     }),
   );
   console.info(`Отчёт: ${reportPath}`);
@@ -190,7 +225,7 @@ async function run(): Promise<void> {
         : `Записать: тот же запуск с --apply --confirm ${result.plan.fingerprint.slice(0, FINGERPRINT_SHOWN)}`,
     );
   } else {
-    console.info(`Записано: ${result.changed}. Повторный dry-run должен показать 0 операций.`);
+    console.info(`${cancel ? 'Отменено' : 'Записано'}: ${result.changed}. Повторный dry-run должен показать 0 операций.`);
   }
 }
 

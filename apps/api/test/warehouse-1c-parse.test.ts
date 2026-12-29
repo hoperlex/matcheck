@@ -18,10 +18,13 @@ import {
 import {
   buildOnecPlan,
   molMatcher,
+  NOT_PEOPLE,
   objectMatcher,
+  type OnecImportState,
+  onecMolId,
   onecUploadId,
   OWNER_OBJECT_MAP,
-  type OnecImportState,
+  OWNER_PERSON_MAP,
 } from '../src/domain/warehouse/onec-import/plan.js';
 
 const UNITS = [
@@ -564,5 +567,130 @@ describe('1С-остатки: план', () => {
     expect(buildOnecPlan(file, state({ actorFound: false }), new Map(), opts).fatal[0]).toContain(
       '--actor-email',
     );
+  });
+});
+
+describe('1С-остатки: люди не из справочника (догрузка 29.12.2026)', () => {
+  const D56 = 'ФРИДРИХА ЭНГЕЛЬСА УЛ., З. У. 56/1, ЖК "ДОМ 56"';
+  const NEW = 'Тулупов Дмитрий  Владимирович';
+  const mapped = OWNER_PERSON_MAP[1]!;
+  const owner = { id: '00000000-0000-4000-8000-0000000000aa', fullName: mapped.fullName, isActive: true };
+  const rows: OnecRow[] = [
+    row('10.08', 'Анкер (шт)', 163, { rowNo: 2, object: D56 }),
+    row('10.08', 'Профиль (м)', 7, { rowNo: 3, object: D56, person: NEW }),
+    row('10.08', 'Труба (м)', 5, { rowNo: 4, object: 'СЛУЖБА МЕХАНИЗАЦИИ', person: NEW }),
+    row('10.08', 'Труба (м)', 5, { rowNo: 5, object: 'СЛУЖБА МЕХАНИЗАЦИИ', person: 'Чужой Объект Ильич' }),
+    row('10.08', 'Труба (м)', 0, { rowNo: 6, object: D56, person: 'Нулевой Остаток Ильич' }),
+    row('10.08', 'Труба (м)', 9, { rowNo: 7, object: D56, person: NOT_PEOPLE[0]! }),
+    row('10.08', 'Труба (м)', 4, { rowNo: 8, object: D56, person: mapped.onecName }),
+  ];
+  const file = {
+    name: 'ostatki.xlsx',
+    sha256: 'b'.repeat(64),
+    sheet: { sheetName: 'TDSheet', totalRows: 7, duplicates: 0, rows },
+  };
+  const load = { mode: 'load' as const, asOfDate: '2026-12-22', today: '2026-12-29' };
+  const st = (extra: OnecImportState['mols'] = [owner]) =>
+    state({ mols: [...state().mols, ...extra] });
+  type Plan = ReturnType<typeof buildOnecPlan>;
+  const written = (p: Plan, cancelled = false) =>
+    new Map(p.uploads.map((u) => [u.input.id, { requestHash: u.requestHash, cancelled }]));
+  const brief = (p: Plan) => p.uploads.map((u) => [u.mol.fullName, u.origin, u.status, u.todo]);
+  const created = { id: onecMolId(NEW), fullName: 'Тулупов Дмитрий Владимирович', isActive: false };
+
+  it('без флага человек не из справочника не заводится; причина видна у каждого', () => {
+    const p = buildOnecPlan(file, st(), new Map(), load);
+    expect(p.newMols).toEqual([]);
+    expect(p.outside.map((o) => [o.name, o.reason]).sort()).toEqual(
+      [
+        [NEW, 'not_in_directory'],
+        ['Чужой Объект Ильич', 'no_rows'],
+        ['Нулевой Остаток Ильич', 'no_rows'],
+        [NOT_PEOPLE[0], 'organization'],
+      ].sort(),
+    );
+  });
+
+  it('с флагом: заводится выключенным только человек со строками; организация и пустые — нет', () => {
+    const p = buildOnecPlan(file, st(), new Map(), { ...load, createMissing: true });
+    expect(p.fatal).toEqual([]);
+    expect(p.newMols).toEqual([{ id: created.id, fullName: created.fullName }]);
+    const u = p.uploads.find((x) => x.newMol)!;
+    expect(u.mol).toEqual(created);
+    expect(u).toMatchObject({ origin: 'created', status: 'new', todo: true });
+    expect(u.input.rows.map((r) => [r.nameRaw, r.qty])).toEqual([['Профиль', '7']]);
+    expect(p.outside.map((o) => o.reason).sort()).toEqual(['no_rows', 'no_rows', 'organization']);
+    expect(p.skipped.map((s) => s.row.rowNo)).toEqual([4]);
+    // Три загрузки (Иванов, Игнатьев, новый) и одна новая запись справочника.
+    expect(p.ops).toBe(4);
+    const plain = buildOnecPlan(file, st(), new Map(), load);
+    expect(p.fingerprint).not.toBe(plain.fingerprint);
+    // Загрузки людей из справочника от флага не зависят.
+    expect(p.uploads.filter((x) => !x.newMol)).toEqual(plain.uploads);
+  });
+
+  it('повтор после записи — пусто: по ФИО, после переименования и при активном тёзке из ФОТ', () => {
+    const opts = { ...load, createMissing: true };
+    const existing = written(buildOnecPlan(file, st(), new Map(), opts));
+    const twin = { id: '00000000-0000-4000-8000-0000000000bb', fullName: created.fullName, isActive: true };
+    for (const mols of [
+      [owner, created],
+      [owner, { ...created, isActive: true }],
+      [owner, { ...created, fullName: 'Тулупов Дмитрий Викторович' }],
+      [owner, created, twin],
+      [{ ...owner, isActive: false }, created],
+    ]) {
+      const again = buildOnecPlan(file, st(mols), existing, opts);
+      expect(again.fatal).toEqual([]);
+      expect(again.ops).toBe(0);
+      expect(again.newMols).toEqual([]);
+      expect(again.uploads.map((u) => u.status)).toEqual(['same', 'same', 'same']);
+    }
+  });
+
+  it('ФИО от владельца: берётся указанная запись; нет её, две или выключена — ошибка плана', () => {
+    const p = buildOnecPlan(file, st(), new Map(), load);
+    expect(p.uploads.find((u) => u.origin === 'owner')).toMatchObject({
+      mol: owner,
+      fileNames: [mapped.onecName],
+      status: 'new',
+    });
+    const fatal = (mols: OnecImportState['mols']) =>
+      buildOnecPlan(file, st(mols), new Map(), { ...load, createMissing: true });
+    expect(fatal([]).fatal).toEqual([expect.stringContaining('такой записи нет')]);
+    // Указанного владельцем под файловым ФИО не заводим даже с флагом.
+    expect(fatal([]).newMols.map((m) => m.id)).toEqual([created.id]);
+    const two = [owner, { ...owner, id: '00000000-0000-4000-8000-0000000000ab' }];
+    expect(fatal(two).fatal).toEqual([expect.stringContaining('несколько')]);
+    expect(fatal([{ ...owner, isActive: false }]).fatal).toEqual([
+      expect.stringContaining('выключена'),
+    ]);
+    // Этих ФИО в файле нет — справочник без них не ошибка.
+    const other = { ...file, sheet: { ...file.sheet, rows: rows.slice(0, 1) } };
+    expect(buildOnecPlan(other, st([]), new Map(), load).fatal).toEqual([]);
+  });
+
+  it('отмена: вся или только догруженных; отпечатки разные', () => {
+    const existing = written(buildOnecPlan(file, st(), new Map(), { ...load, createMissing: true }));
+    const cancel = { ...load, mode: 'cancel' as const };
+    const mols = st([owner, created]);
+    const all = buildOnecPlan(file, mols, existing, cancel);
+    expect(all.ops).toBe(3);
+    const added = buildOnecPlan(file, mols, existing, { ...cancel, addedOnly: true });
+    expect(brief(added).sort()).toEqual(
+      [
+        ['Иванов Иван Иванович', 'directory', 'same', false],
+        [mapped.fullName, 'owner', 'same', true],
+        [created.fullName, 'created', 'same', true],
+      ].sort(),
+    );
+    expect(added.ops).toBe(2);
+    expect(added.fingerprint).not.toBe(all.fingerprint);
+  });
+
+  it('id заведённой записи — от ФИО: регистр, ё и пробелы не важны', () => {
+    expect(onecMolId('СЕМЁНОВ  Пётр')).toBe(onecMolId('Семенов Петр'));
+    expect(onecMolId('Семенов Пётр')).not.toBe(onecMolId('Семенов Павел'));
+    expect(onecMolId(NEW)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 });

@@ -5,7 +5,9 @@ import { SKIP_REASON_LABELS, type UnitVia } from './parse.js';
 import {
   FINGERPRINT_SHOWN,
   type OnecPlan,
+  type MolOrigin,
   type ObjectStat,
+  type OutsideReason,
   type SkippedRow,
   type UploadStatus,
 } from './plan.js';
@@ -22,6 +24,18 @@ const SKIP_LABELS: Record<SkippedRow['reason'], string> = {
   no_site: 'Объекта нет в MatCheck',
   object_conflict: 'Объект 1С сопоставлен неоднозначно',
   mol_ambiguous: 'В справочнике несколько МОЛ с таким ФИО',
+};
+
+export const OUTSIDE_LABELS: Record<OutsideReason, string> = {
+  organization: 'организация, а не МОЛ',
+  no_rows: 'нет строк для загрузки на объектах MatCheck',
+  not_in_directory: 'нет в справочнике МОЛ',
+};
+
+const ORIGIN_LABELS: Record<MolOrigin, string> = {
+  directory: 'справочник МОЛ',
+  owner: 'справочник МОЛ, ФИО указал владелец',
+  created: 'заведена импортом',
 };
 
 const UNIT_VIA_LABELS: Record<UnitVia, string> = {
@@ -46,7 +60,7 @@ function objectTarget(o: ObjectStat): { code: string; how: string } {
 
 export async function buildOnecReportXlsx(
   plan: OnecPlan,
-  meta: { mode: 'dry-run' | 'apply'; changed: number },
+  meta: { mode: 'dry-run' | 'apply'; changed: number; createdMols: number },
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
   const sheet = (name: string, columns: { header: string; width: number }[]) => {
@@ -72,10 +86,17 @@ export async function buildOnecReportXlsx(
   const add = (k: string, v: string | number) => summary.addRow([k, v]);
   add(
     'Режим',
-    `${plan.mode === 'load' ? 'загрузка' : 'отмена загрузок'} · ${meta.mode === 'apply' ? 'ЗАПИСЬ' : 'сухой прогон (ничего не записано)'}`,
+    `${plan.mode === 'load' ? 'загрузка' : plan.addedOnly ? 'отмена только догруженных' : 'отмена загрузок'} · ${meta.mode === 'apply' ? 'ЗАПИСЬ' : 'сухой прогон (ничего не записано)'}`,
   );
   if (meta.mode === 'apply')
     add(plan.mode === 'load' ? 'Записано загрузок' : 'Отменено загрузок', meta.changed);
+  if (plan.mode === 'load')
+    add(
+      meta.mode === 'apply'
+        ? 'Заведено в справочник МОЛ (выключенными)'
+        : 'Завести в справочник МОЛ (выключенными)',
+      meta.mode === 'apply' ? meta.createdMols : plan.newMols.length,
+    );
   add('Файл', plan.fileName);
   add('sha256 файла', plan.fileSha256);
   add('Остатки на (начало дня, МСК)', plan.asOfDate.split('-').reverse().join('.'));
@@ -83,24 +104,41 @@ export async function buildOnecReportXlsx(
   add('Строк с данными в файле', plan.sheet.totalRows);
   add('Убрано точных копий', plan.sheet.duplicates);
   add('Строк без копий', plan.sheet.uniqueRows);
-  add('Людей в файле', plan.matchedMols.length + plan.outside.length + plan.ambiguous.length);
+  add(
+    'Людей в файле',
+    plan.matchedMols.length + plan.newMols.length + plan.outside.length + plan.ambiguous.length,
+  );
   add('Найдено в справочнике МОЛ', plan.matchedMols.length);
-  add('…из них есть что загрузить', plan.uploads.length);
-  add('Нет в справочнике МОЛ (не загружаются)', plan.outside.length);
+  add('Людей с загрузкой (вместе с заведёнными)', plan.uploads.length);
+  for (const reason of Object.keys(OUTSIDE_LABELS) as OutsideReason[]) {
+    const n = plan.outside.filter((o) => o.reason === reason).length;
+    if (n) add(`Не загружаются: ${OUTSIDE_LABELS[reason]}`, n);
+  }
   add('Несколько МОЛ с тем же ФИО (не загружаются)', plan.ambiguous.length);
   add('Строк загружается', loadedRows);
   add('…из них ОС', loadedAssets);
   for (const u of plan.untypedAccounts)
     add(`Тип не определён: счёта «${u.account}» нет в таблице типов, строк`, u.rows);
-  for (const [k, v] of byReason) add(`Пропущено у найденных МОЛ: ${k}`, v);
+  for (const [k, v] of byReason) add(`Пропущено строк у загружаемых людей: ${k}`, v);
   add(
-    'Строк у людей не из справочника',
+    'Строк у людей, которые не загружаются',
     plan.outside.reduce((s, o) => s + o.rows, 0),
   );
   for (const [k, v] of byStatus) add(`Загрузок: ${k}`, v);
-  add(plan.mode === 'load' ? 'Запишет запуск с --apply' : 'Отменит запуск с --apply', plan.ops);
+  add(
+    plan.mode === 'load' ? 'Загрузок запишет запуск с --apply' : 'Загрузок отменит запуск с --apply',
+    plan.uploads.filter((u) => u.todo).length,
+  );
   add('Отпечаток плана (для --confirm)', plan.fingerprint.slice(0, FINGERPRINT_SHOWN));
   for (const f of plan.fatal) add('ОШИБКА (запись невозможна)', f);
+
+  const sitesText = (u: OnecPlan['uploads'][number]) =>
+    u.sites
+      .map((s) => `${s.site.code}${s.site.isActive ? '' : ' (архив)'}: ${s.rows}`)
+      .join(', ');
+  const byName = [...plan.uploads].sort((a, b) =>
+    a.mol.fullName.localeCompare(b.mol.fullName, 'ru'),
+  );
 
   const people = sheet('Загружено по людям', [
     { header: 'МОЛ (справочник)', width: 40 },
@@ -110,29 +148,49 @@ export async function buildOnecReportXlsx(
     { header: 'Из них ОС', width: 10 },
     { header: 'Объекты (строк)', width: 70 },
     { header: 'Загрузка', width: 26 },
+    { header: 'Запись МОЛ', width: 38 },
     { header: 'id загрузки', width: 38 },
   ]);
-  for (const u of [...plan.uploads].sort((a, b) =>
-    a.mol.fullName.localeCompare(b.mol.fullName, 'ru'),
-  )) {
+  for (const u of byName) {
     people.addRow([
       u.mol.fullName,
       u.mol.isActive ? 'да' : 'нет',
       u.fileNames.join(' / '),
       u.input.rows.length,
       u.assets,
-      u.sites
-        .map((s) => `${s.site.code}${s.site.isActive ? '' : ' (архив)'}: ${s.rows}`)
-        .join(', '),
+      sitesText(u),
       STATUS_LABELS[u.status],
+      ORIGIN_LABELS[u.origin],
       u.input.id,
     ]);
   }
 
-  const outside = sheet('Нет в справочнике МОЛ', [
+  const created = sheet('Заведены в справочник', [
+    { header: 'ФИО', width: 45 },
+    { header: 'Код физлица 1С', width: 38 },
+    { header: 'Запись МОЛ', width: 26 },
+    { header: 'Включена', width: 10 },
+    { header: 'Строк', width: 9 },
+    { header: 'Из них ОС', width: 10 },
+    { header: 'Объекты (строк)', width: 70 },
+  ]);
+  for (const u of byName.filter((x) => x.origin === 'created')) {
+    created.addRow([
+      u.mol.fullName,
+      u.personId ?? '',
+      !u.newMol ? 'заведена раньше' : meta.mode === 'apply' ? 'заведена' : 'будет заведена',
+      u.mol.isActive ? 'да' : 'нет',
+      u.input.rows.length,
+      u.assets,
+      sitesText(u),
+    ]);
+  }
+
+  const outside = sheet('Не загружены', [
     { header: 'ФИО в файле', width: 45 },
     { header: 'Код физлица 1С', width: 38 },
     { header: 'Строк', width: 9 },
+    { header: 'Причина', width: 46 },
     { header: 'Объекты 1С (строк)', width: 120 },
   ]);
   for (const o of plan.outside) {
@@ -140,6 +198,7 @@ export async function buildOnecReportXlsx(
       o.name,
       o.personId ?? '',
       o.rows,
+      OUTSIDE_LABELS[o.reason],
       [...o.objects]
         .sort((a, b) => b[1] - a[1])
         .map(([k, n]) => `${k}: ${n}`)
@@ -148,9 +207,10 @@ export async function buildOnecReportXlsx(
   }
   for (const a of plan.ambiguous) {
     outside.addRow([
-      `${a.name} — несколько МОЛ: ${a.candidates.map((c) => c.fullName).join(', ')}`,
+      a.name,
       '',
       a.rows,
+      `несколько МОЛ: ${a.candidates.map((c) => c.fullName).join(', ')}`,
       '',
     ]);
   }
@@ -180,7 +240,7 @@ export async function buildOnecReportXlsx(
     { header: 'Объект 1С', width: 90 },
     { header: 'Объект MatCheck', width: 18 },
     { header: 'Как сопоставлен', width: 40 },
-    { header: 'Строк у найденных МОЛ', width: 14 },
+    { header: 'Строк у загружаемых людей', width: 14 },
     { header: 'Людей', width: 8 },
   ]);
   for (const o of plan.objects) {
