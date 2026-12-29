@@ -64,9 +64,14 @@ export function whoConfirms(t: Pick<Transfer, 'from' | 'to'>): string {
   return to && to.id !== of(t.from)?.id ? `${to.name} или менеджер` : 'менеджер';
 }
 
+/** Решение за тем, кто смотрит: у него есть кнопка «Подтвердить» или «Подтвердить передачу». */
+export const awaitsMe = (t: Pick<Transfer, 'allowedActions'>): boolean =>
+  t.allowedActions.approve || t.allowedActions.confirm;
+
 /** Что стало с заявкой после отправки или правки. */
 export function sentText(t: Transfer, edited = false): string {
   if (t.approvedAt) return edited ? 'Заявка сохранена, можно везти' : 'Согласовано, можно везти';
+  if (awaitsMe(t)) return `Заявка ${edited ? 'сохранена' : 'создана'}, подтвердите её`;
   return `${edited ? 'Заявка сохранена' : 'Отправлено'}, подтверждает ${whoConfirms(t)}`;
 }
 

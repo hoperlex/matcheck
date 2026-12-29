@@ -49,6 +49,8 @@ const calls = vi.hoisted(() => ({
   patch: null as object | null,
   wait: null as Promise<void> | null,
   list: [] as unknown[],
+  /** Чего матрица прав не даёт: «страница:действие». */
+  denied: [] as string[],
 }));
 
 vi.mock('../../services/api', () => ({
@@ -80,7 +82,10 @@ vi.mock('../../services/api', () => ({
   ApiError: class extends Error {},
 }));
 vi.mock('../../shared/hooks/usePermissions', () => ({
-  usePermissions: () => ({ can: () => true, canView: () => true }),
+  usePermissions: () => ({
+    can: (page: string, action: string) => !calls.denied.includes(`${page}:${action}`),
+    canView: () => true,
+  }),
 }));
 vi.mock('../../shared/hooks/useOperationsCounters', () => ({
   useOperationsCounters: () => ({ data: undefined }),
@@ -119,6 +124,7 @@ beforeEach(() => {
   calls.patch = null;
   calls.wait = null;
   calls.list = [];
+  calls.denied = [];
   useAuthStore.getState().setUser({ id: ME, email: 'me@test', role: 'manager' } as UserDto);
 });
 afterEach(() => {
@@ -174,9 +180,19 @@ describe('подписи перемещений', () => {
     expect(whoConfirms({ from: molSide(siteA, molA), to: conSide(siteA, ks) })).toBe('ООО "КС" или менеджер');
     expect(whoConfirms({ from: molSide(siteA, molA), to: molSide(siteB, molA) })).toBe('менеджер');
     expect(whoConfirms({ from: molSide(siteA, molA), to: centralSide(siteA, molB) })).toBe('менеджер');
-    expect(sentText(card())).toBe('Отправлено, подтверждает Асроров А.А. или менеджер');
+    const waits = { allowedActions: NO_ACTIONS };
+    expect(sentText(card(waits))).toBe('Отправлено, подтверждает Асроров А.А. или менеджер');
     expect(sentText(card({ approvedAt: '2026-12-15T10:00:00.000Z' }))).toBe('Согласовано, можно везти');
-    expect(sentText(card(), true)).toBe('Заявка сохранена, подтверждает Асроров А.А. или менеджер');
+    expect(sentText(card(waits), true)).toBe('Заявка сохранена, подтверждает Асроров А.А. или менеджер');
+  });
+
+  it('автор может подтвердить сам: после сохранения — «подтвердите её»', () => {
+    const own = (a: Partial<Transfer['allowedActions']>) => card({ allowedActions: { ...NO_ACTIONS, ...a } });
+    expect(sentText(own({ approve: true }))).toBe('Заявка создана, подтвердите её');
+    expect(sentText(own({ approve: true, confirm: true }), true)).toBe('Заявка сохранена, подтвердите её');
+    expect(sentText(own({ confirm: true }))).toBe('Заявка создана, подтвердите её');
+    // Отклонить или отменить — ещё не подтвердить.
+    expect(sentText(own({ reject: true, cancel: true, edit: true }))).toMatch(/^Отправлено, подтверждает/);
   });
 
   it('номер — как у документа; дата заявки по Москве, а не по UTC', () => {
@@ -248,6 +264,31 @@ describe('форма перемещения', () => {
   });
 });
 
+describe('«Создать заново на других объектах» — отменяет заявку и создаёт новую', () => {
+  const renderEdit = (allowed: Partial<Transfer['allowedActions']>, denied: string[] = []) => {
+    calls.denied = denied;
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <TransferFormModal
+          editing={card({ allowedActions: { ...NO_ACTIONS, edit: true, ...allowed } })}
+          onClose={() => undefined}
+          onSaved={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText(/Объекты у созданной заявки не меняются/)).toBeTruthy();
+    return screen.queryByRole('button', { name: 'Создать заново на других объектах' });
+  };
+
+  it('нужны оба права: и отменить, и создать', () => {
+    expect(renderEdit({ cancel: true })).toBeTruthy();
+    cleanup();
+    expect(renderEdit({ cancel: false })).toBeNull();
+    cleanup();
+    expect(renderEdit({ cancel: true }, ['operations.transfers:create'])).toBeNull();
+  });
+});
+
 describe('Операции → Перемещения', () => {
   it('между объектами: «Подтвердить» в карточке; нажатие уходит на сервер', async () => {
     renderPage(`?type=transfer&transfer=${TID}`);
@@ -292,6 +333,17 @@ describe('Операции → Перемещения', () => {
     renderPage(`?type=transfer&transfer=${TID}`);
     expect((await screen.findByRole('button', { name: 'Подтвердить' })).className).toContain('ant-btn-primary');
     expect(await more()).toEqual(expect.arrayContaining(['Отметить отгрузку', 'Править', 'Отклонить', 'Отменить заявку']));
+  });
+
+  it('«Решение»: может подтвердить сам — «Ждёт вашего подтверждения», иначе — кто подтверждает', async () => {
+    renderPage(`?type=transfer&transfer=${TID}`);
+    expect(await screen.findByText('Ждёт вашего подтверждения')).toBeTruthy();
+    expect(screen.queryByText(/^Ждёт подтверждения:/)).toBeNull();
+    cleanup();
+    calls.patch = { allowedActions: { ...NO_ACTIONS, reject: true } };
+    renderPage(`?type=transfer&transfer=${TID}`);
+    expect(await screen.findByText('Ждёт подтверждения: Асроров А.А. или менеджер')).toBeTruthy();
+    expect(screen.queryByText('Ждёт вашего подтверждения')).toBeNull();
   });
 
   it('согласованная заявка: крупно — следующий шаг рейса, как прежде', async () => {

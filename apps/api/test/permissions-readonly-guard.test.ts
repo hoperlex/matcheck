@@ -25,7 +25,7 @@ type OverrideRow = {
   canReview: boolean;
 };
 
-/** Решения по заявке открыты «Мониторингу» (25.12.2026), остальное — нет. */
+/** Решения по заявке открыты «Мониторингу» всегда (25.12.2026), остальное — выданной галочкой. */
 const TRANSFER_DECISIONS = ['preview', 'approve', 'confirm', 'reject'];
 const TRANSFER_CLOSED = ['correct', 'revoke', 'cancel'];
 
@@ -128,11 +128,31 @@ const send = (
 ) => instance.inject({ method, url, payload: method === 'GET' ? undefined : {} });
 
 describe.each(['0', '1'] as const)('перемещения и «Мониторинг», PERMISSIONS_ENFORCE=%s', (enforce) => {
-  it('подтверждает и отклоняет; не создаёт, не правит, не исправляет и не отменяет', async () => {
+  it('без выданных прав подтверждает и отклоняет; не исправляет и не отменяет', async () => {
     app = await buildApp({ role: 'monitor', enforce });
     for (const a of TRANSFER_DECISIONS) {
       expect((await send(app, 'POST', `/api/v1/transfers/1/${a}`)).statusCode, a).toBe(200);
     }
+    for (const a of TRANSFER_CLOSED) {
+      expect((await send(app, 'POST', `/api/v1/transfers/1/${a}`)).statusCode, a).toBe(403);
+    }
+  });
+});
+
+describe('перемещения: выданное «Мониторингу»', () => {
+  const granted = row('monitor', 'operations.transfers', {
+    canView: true, canCreate: true, canEdit: true, canDelete: true, canReview: true,
+  });
+
+  it('галочки открывают исправление и отмену', async () => {
+    app = await buildApp({ role: 'monitor', overrides: [granted] });
+    for (const a of [...TRANSFER_DECISIONS, ...TRANSFER_CLOSED]) {
+      expect((await send(app, 'POST', `/api/v1/transfers/1/${a}`)).statusCode, a).toBe(200);
+    }
+  });
+
+  it('при выключенном флаге те же галочки не действуют', async () => {
+    app = await buildApp({ role: 'monitor', overrides: [granted], enforce: '0' });
     for (const a of TRANSFER_CLOSED) {
       expect((await send(app, 'POST', `/api/v1/transfers/1/${a}`)).statusCode, a).toBe(403);
     }

@@ -4,7 +4,7 @@
 // Подрядчик (этап 1d) сюда пока не допускается: его скоуп и исключение из запрета
 // записи появятся отдельно, после кабинета подрядчика.
 
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { sql } from 'drizzle-orm';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -36,7 +36,7 @@ import {
 } from '@matcheck/contracts';
 import { createBoundedLimiter, LimiterBusyError } from '../lib/bounded-limiter.js';
 import { PdfRenderError } from '../lib/pdf.js';
-import { assertAnyPermission, assertPermission } from '../lib/permissions/assert.js';
+import { assertAnyPermission, assertPermission, grantedActions } from '../lib/permissions/assert.js';
 import type { AuthUser } from '../plugins/auth.js';
 import { publishEvent } from './events.js';
 import {
@@ -209,6 +209,19 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
     return req.user;
   };
 
+  /** Кто смотрит: с правами из матрицы — по ним считаются кнопки карточки и счётчик. */
+  const viewerOf = async (req: FastifyRequest, actor: TransferActor = actorOf(req)): Promise<TransferActor> => ({
+    ...actor,
+    granted: await grantedActions(req, 'operations.transfers', ['edit', 'delete', 'review']),
+  });
+
+  /** Предпросмотр, шаблон и разбор Excel ничего не пишут: нужны и новой заявке, и правке своей. */
+  const assertMayFill = (req: FastifyRequest) =>
+    assertAnyPermission(req, [
+      { page: 'operations.transfers', action: 'create' },
+      { page: 'operations.transfers', action: 'edit' },
+    ]);
+
   const sendError = (reply: FastifyReply, err: unknown) => {
     if (err instanceof TransferError) {
       return reply.code(err.status).send({
@@ -240,7 +253,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
   };
 
   const cardOrNotFound = async (reply: FastifyReply, id: string, actor: TransferActor) => {
-    const card = await loadTransferCard(app.db, id, actor);
+    const card = await loadTransferCard(app.db, id, await viewerOf(reply.request, actor));
     if (!card) return reply.code(404).send({ error: 'not_found', message: 'Перемещение не найдено' });
     return card;
   };
@@ -259,7 +272,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
     },
     async (req) => {
       await assertPermission(req, 'operations.transfers', 'view');
-      return listTransfers(app.db, req.query, actorOf(req));
+      return listTransfers(app.db, req.query, await viewerOf(req));
     },
   );
 
@@ -313,7 +326,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req, reply) => {
-      await assertPermission(req, 'operations.transfers', 'create');
+      await assertMayFill(req);
       try {
         await assertMemberTransferBody(app, req.body, req.user!);
         return await previewTransfer(app.db, req.body, actorOf(req));
@@ -425,8 +438,8 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
     (id, input, actor) => rejectTransfer(app.db, id, input, actor),
     deciders,
   );
-  // Подтверждённая передача на одном объекте (corrections.ts). Право — «Редактировать»: с
-  // «Проверять» маршрут открылся бы «Мониторингу», который только подтверждает.
+  // Подтверждённая передача на одном объекте (corrections.ts). «Мониторингу» — по выданным
+  // «Редактировать» и «Удалять»: в списке ролей его нет, «Проверять» этого не открывает.
   decision('/api/v1/transfers/:id/correct', TransferCorrectSchema, 'edit', (id, input, actor) =>
     correctTransfer(app.db, id, input, actor),
   );
@@ -634,7 +647,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
     '/api/v1/transfers/items-template.xlsx',
     { preHandler: [app.authenticate, app.authorize('admin', 'manager', 'member')] },
     async (req, reply) => {
-      await assertPermission(req, 'operations.transfers', 'create');
+      await assertMayFill(req);
       return reply
         .header('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         .header('content-disposition', disposition('attachment', 'Шаблон позиций перемещения.xlsx'))
@@ -649,7 +662,7 @@ export async function transferRoutes(app: FastifyInstance): Promise<void> {
       schema: { response: { 200: TransferItemsImportResponseSchema, ...errorResponses } },
     },
     async (req, reply) => {
-      await assertPermission(req, 'operations.transfers', 'create');
+      await assertMayFill(req);
       try {
         const file = await readUpload(req, 5 * 1024 * 1024);
         return await parseItemsXlsx(app.db, file.buffer);

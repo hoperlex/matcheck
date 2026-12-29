@@ -2,7 +2,7 @@
 // объекте (план temp/transfers-v2, правило 12). Между объектами приёмку правят и удаляют в
 // её карточке, как раньше.
 //
-// Обе команды — admin и manager, с причиной и версией карточки; повтор уже выполненной
+// Обе команды — admin, manager и «Мониторинг», с причиной и версией карточки; повтор уже выполненной
 // возвращает тот же ответ. Проверка зависимых движений — dependents.ts.
 
 import { eq, sql } from 'drizzle-orm';
@@ -15,7 +15,7 @@ import { assertNoShortages, watchDependents } from './dependents.js';
 import { appendTransferEvent } from './events.js';
 import { assertNotOver, factQty, loadItems, operationQty } from './facts.js';
 import {
-  DECIDERS,
+  APPROVER_ROLES,
   TransferError,
   assertFreshVersion,
   assertStockForMore,
@@ -37,8 +37,8 @@ async function lockForCorrection(
   actor: TransferActor,
 ): Promise<{ t: TransferRow; facts: Facts }> {
   const t = await lockTransfer(tx, id, actor);
-  if (!DECIDERS.has(actor.role)) {
-    throw new TransferError(403, 'forbidden', 'Исправить передачу может менеджер или администратор');
+  if (!APPROVER_ROLES.has(actor.role)) {
+    throw new TransferError(403, 'forbidden', 'Исправить передачу может менеджер, «Мониторинг» или администратор');
   }
   if (!isSameSite(t)) {
     throw new TransferError(

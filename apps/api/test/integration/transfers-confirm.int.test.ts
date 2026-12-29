@@ -33,7 +33,7 @@ suite('подтверждает получатель (реальный PostgreSQ
   let n = 0;
   const name = (s: string) => b.P(`${s} ${++n}`);
   /** Остатки: одна загрузка на держателя, у каждого теста — своя позиция. */
-  const stock = Array.from({ length: 40 }, (_, i) => i);
+  const stock = Array.from({ length: 60 }, (_, i) => i);
   const molItem = (i: number) => b.P(`Кабель МОЛ ${i}`);
   const ksItem = (i: number) => b.P(`Кабель КС ${i}`);
   let nextItem = 0;
@@ -171,20 +171,28 @@ suite('подтверждает получатель (реальный PostgreSQ
       expect(await b.qty(b.mol(b.ids.mol1), item)).toBe('97');
     });
 
-    it('«Мониторинг» и менеджер — не свою; исправить и отменить передачу «Мониторинг» не может', async () => {
+    it('«Мониторинг» — и свою; менеджер — не свою; без выданных прав исправление «Мониторингу» закрыто', async () => {
       const { t } = await toMol2();
       monitor();
       expect((await b.card(t.id)).allowedActions).toMatchObject({
         approve: true,
         confirm: true,
         reject: true,
+        cancel: false,
         correct: false,
         revoke: false,
       });
-      const done = await ok(confirm(t));
-      expect(done.allowedActions).toMatchObject({ correct: false, revoke: false });
+      expect((await ok(confirm(t))).state).toBe('received');
+      // Стенд без матрицы прав: маршруты создания, исправления и отмены закрыты списком ролей.
+      // С выданными правами — transfers-monitor.int.
       await refused(b.correct(t.id, ['5']), 403, 'forbidden');
       await refused(b.act(t.id, 'revoke'), 403, 'forbidden');
+
+      const mine = await toMol2();
+      monitor();
+      await b.sql`UPDATE transfers SET created_by_user_id = ${b.me().id} WHERE id = ${mine.t.id}`;
+      expect((await b.card(mine.t.id)).allowedActions).toMatchObject({ approve: true, confirm: true, reject: true });
+      expect((await ok(confirm(mine.t))).state).toBe('received');
 
       const own = await b.created({
         from: b.side.mol(b.ids.mol1),
@@ -632,6 +640,10 @@ suite('подтверждает получатель (реальный PostgreSQ
       await ok(approve(mid.t));
       // Уехала без согласования: кнопка «Подтвердить» остаётся, заявка — в счётчике.
       const gone = await toMol2({ away: true });
+      // Своя заявка «Мониторинга» ждёт его же решения.
+      const own = await toMol2();
+      monitor();
+      await b.sql`UPDATE transfers SET created_by_user_id = ${b.me().id} WHERE id = ${own.t.id}`;
       b.as(b.ids.mgrB);
       await ok(
         b.req('POST', `/api/v1/transfers/${gone.t.id}/ship`, {
@@ -663,6 +675,8 @@ suite('подтверждает получатель (реальный PostgreSQ
         // Фильтры списка счётчик не меняют.
         expect((await list('bucket=closed&number=1')).awaitingMyApproval, label).toBe(can.length);
       }
+      monitor();
+      expect((await list('awaiting=true')).items.map((i) => i.id)).toContain(own.t.id);
       recipient();
       const { items } = await list('awaiting=true');
       expect(items.map((i) => i.id)).toEqual(expect.arrayContaining([mid.t.id, gone.t.id]));

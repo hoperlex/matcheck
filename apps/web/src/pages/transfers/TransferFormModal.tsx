@@ -182,10 +182,13 @@ function FormWindow({
   // На телефоне необязательное свёрнуто; заполненное (правка, копия) видно сразу.
   const [extraOpen, setExtraOpen] = useState(() => sides.viaCentral || !!comment);
   const [confirm, confirmHolder] = Modal.useModal();
-  const stockAllowed = usePermissions().canView('warehouses');
+  const { can, canView } = usePermissions();
+  const stockAllowed = canView('warehouses');
   const canPick = !!member || stockAllowed;
 
   const sitesLocked = !!updating;
+  // «Создать заново» отменяет прежнюю заявку и создаёт новую: нужны оба права.
+  const canReplace = !!updating?.allowedActions.cancel && (!!member || can('operations.transfers', 'create'));
   const fromLocked = lockFrom && !replacing;
   const central = sides.from === CENTRAL;
   const toSiteId = toSiteOf(sides);
@@ -853,9 +856,11 @@ function FormWindow({
         {sitesLocked ? (
           <div>
             <Typography.Text type="secondary">Объекты у созданной заявки не меняются. </Typography.Text>
-            <Button type="link" size="small" style={{ padding: 0 }} onClick={startReplacing}>
-              Создать заново на других объектах
-            </Button>
+            {canReplace ? (
+              <Button type="link" size="small" style={{ padding: 0 }} onClick={startReplacing}>
+                Создать заново на других объектах
+              </Button>
+            ) : null}
           </div>
         ) : null}
       </Field>

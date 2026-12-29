@@ -1,5 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 import type { PageAction, PageId } from '@matcheck/contracts';
+import { effectiveOverrides } from './capabilities.js';
 import { isAllowed } from './matrix.js';
 import { PermissionError } from './error.js';
 
@@ -60,4 +61,24 @@ export async function assertAnyPermission(
   const [{ page, action }] = cells;
   await app.logUnauthorized(req, 403, `permission_denied:${page}:${action}`, user.id);
   throw new PermissionError(page, action);
+}
+
+/**
+ * Что из действий страницы доступно роли — тем же решением, что и у маршрутов: ответ
+ * подсказывает интерфейсу кнопки, и на показанную сервер не должен отвечать 403. При
+ * выключенном enforcement — дефолты, как в /me/permissions.
+ *
+ * undefined — матрица роль не ограничивает: админ, «Пользователь» (его действия решает
+ * сам обработчик) или плагин прав не зарегистрирован.
+ */
+export async function grantedActions<A extends PageAction>(
+  req: FastifyRequest,
+  page: PageId,
+  actions: readonly A[],
+): Promise<Record<A, boolean> | undefined> {
+  const { permissions } = req.server;
+  const role = req.user?.role;
+  if (!permissions || !role || role === 'admin' || role === 'member') return undefined;
+  const overrides = await effectiveOverrides(permissions);
+  return Object.fromEntries(actions.map((a) => [a, isAllowed(overrides, role, page, a)])) as Record<A, boolean>;
 }

@@ -226,6 +226,11 @@ export const INLINE_ROLE_ACCESS: Record<string, ManagedRole[]> = {
   'GET /api/v1/share/:token/photos/:photoId/thumb': [],
 };
 
+const TRANSFER_FORM: { page: PageId; action: PageAction }[] = [
+  { page: 'operations.transfers', action: 'create' },
+  { page: 'operations.transfers', action: 'edit' },
+];
+
 /**
  * Что проверяют маршруты классов dynamic и in-handler. Пара (страница,
  * действие) у них выясняется в рантайме — из тела запроса или после SELECT,
@@ -251,6 +256,10 @@ export const RUNTIME_RULE_COVERAGE: Record<string, { page: PageId; action: PageA
     { page: 'operations.shipments', action: 'view' },
     { page: 'operations.deliveries', action: 'view' },
   ],
+  // Форма перемещения — любому из двух прав: создать заявку или править свою.
+  'POST /api/v1/transfers/preview': TRANSFER_FORM,
+  'GET /api/v1/transfers/items-template.xlsx': TRANSFER_FORM,
+  'POST /api/v1/transfers/items-import': TRANSFER_FORM,
   // «Что изменится» — любому из двух прав: подтвердить заявку или принять груз.
   'POST /api/v1/transfers/:id/preview': [
     { page: 'operations.transfers', action: 'review' },

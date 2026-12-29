@@ -308,6 +308,10 @@ export async function sidesBench(url: string) {
   return {
     RUN, P, sql, db, ids, side, as, req, day, create, created, card, approve, receive, pass,
     act, correct, preview, upload, dropUpload, position, qty, stored, user, close,
+    /** Заявки и учётки, заведённые мимо помощников: close() уберёт и их. */
+    transferIds, extraUsers,
+    /** Кто сейчас вошёл. */
+    me: () => current,
     asMobile: (id: string, siteId: string) => {
       as(id, 'inspector_kpp', { siteId } as Partial<AuthUser>);
       mobile = true;

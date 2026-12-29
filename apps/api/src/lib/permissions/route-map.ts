@@ -248,6 +248,15 @@ const ORDERS_SYNC: RouteRule = st('references.supplier_orders', 'edit', {
   capability: 'references.supplier_orders.sync',
   expandableBy: UNSCOPED,
 });
+/** Помощники формы перемещения: одна форма у новой заявки и у правки своей, писать они не пишут. */
+const TRANSFER_FORM: RouteRule = inHandler(
+  'Форма одна у «Нового перемещения» и у «Править».',
+  [
+    { page: 'operations.transfers', action: 'create' },
+    { page: 'operations.transfers', action: 'edit' },
+  ],
+  { anyOf: true },
+);
 /**
  * Привязанные к приёмке заказы и их состав — просмотр операции. Подрядчику
  * закрыто (суммы и поставщики заказа — не для него); инспектору — свой объект,
@@ -698,15 +707,16 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ],
   ['DELETE /api/v1/shipments/:id', st('operations.shipments', 'delete')],
   ['POST /api/v1/shipments/:id/mark-deletion', st('operations.shipments', 'delete')],
-  // Перемещения между объектами (0172). Согласовать/отклонить — review; сервер
-  // дополнительно требует, чтобы согласующий не был автором заявки.
+  // Перемещения между объектами (0172). Согласовать/отклонить — review; свою заявку решают
+  // только админ и «Мониторинг» (decisionRefusal).
   ['GET /api/v1/transfers', st('operations.transfers', 'view')],
   ['GET /api/v1/transfers/:id', st('operations.transfers', 'view')],
   ['POST /api/v1/transfers', st('operations.transfers', 'create')],
   ['PATCH /api/v1/transfers/:id', st('operations.transfers', 'edit')],
-  // Предпросмотр «Что изменится» ничего не пишет: у новой заявки — право создать, у открытой —
-  // подтвердить её или принять. Чужой остаток скрывает сам предпросмотр (seesStockOf).
-  ['POST /api/v1/transfers/preview', st('operations.transfers', 'create')],
+  // Предпросмотр «Что изменится» ничего не пишет: в форме — право создать или править, у
+  // открытой заявки — подтвердить её или принять. Чужой остаток скрывает сам предпросмотр
+  // (seesStockOf).
+  ['POST /api/v1/transfers/preview', TRANSFER_FORM],
   [
     'POST /api/v1/transfers/:id/preview',
     inHandler(
@@ -747,8 +757,8 @@ export const ROUTE_PERMISSIONS = new Map<string, RouteRule>([
   ['DELETE /api/v1/transfers/:id/attachments/:attachmentId', st('operations.transfers', 'edit')],
   ['GET /api/v1/transfers/:id/attachments/:attachmentId/file', st('operations.transfers', 'view')],
   ['GET /api/v1/transfers/:id/print/waybill.pdf', st('operations.transfers', 'view')],
-  ['GET /api/v1/transfers/items-template.xlsx', st('operations.transfers', 'create')],
-  ['POST /api/v1/transfers/items-import', st('operations.transfers', 'create')],
+  ['GET /api/v1/transfers/items-template.xlsx', TRANSFER_FORM],
+  ['POST /api/v1/transfers/items-import', TRANSFER_FORM],
   [
     'POST /api/v1/transfers/:id/make-primary',
     inHandler('Сторона в теле: основной становится отгрузка или приёмка.', [

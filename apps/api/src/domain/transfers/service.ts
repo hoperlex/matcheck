@@ -93,7 +93,17 @@ export type TransferActor = Pick<AuthUser, 'id' | 'role' | 'siteId'> & {
   /** Привязка учётки (склады): у роли member ограничивает заявки её держателем. */
   responsiblePersonId?: string | null;
   contractorCustomerId?: string | null;
+  /**
+   * Права роли на «Перемещения» из матрицы: по ним считаются кнопки карточки и счётчик
+   * «Ждут вашего подтверждения» — кнопки, на которую маршрут ответит 403, быть не должно.
+   * Нет поля — матрица роль не ограничивает (админ, «Пользователь», /sync).
+   */
+  granted?: TransferGrants;
 };
+
+export type TransferGrants = { edit: boolean; delete: boolean; review: boolean };
+
+const ALL_GRANTED: TransferGrants = { edit: true, delete: true, review: true };
 
 export { TransferError };
 
@@ -176,8 +186,14 @@ async function accessTo(db: DbOrTx, actor: TransferActor, t: TransferRow): Promi
 
 export const DECIDERS: ReadonlySet<AuthUser['role']> = new Set(['admin', 'manager']);
 
-/** Подтверждают и отклоняют любую чужую заявку; исправить и отменить передачу — DECIDERS. */
-const APPROVER_ROLES: ReadonlySet<AuthUser['role']> = new Set([...DECIDERS, 'monitor']);
+/**
+ * Подтверждают и отклоняют любую чужую заявку; исправляют и отменяют любую проведённую
+ * передачу на одном объекте. Отменить чужую заявку и приложить к ней файл — DECIDERS.
+ */
+export const APPROVER_ROLES: ReadonlySet<AuthUser['role']> = new Set([...DECIDERS, 'monitor']);
+
+/** Решают и свою заявку: администратор и «Мониторинг» (решения владельца 25.12 и 29.12.2026). */
+const OWN_DECIDERS: ReadonlySet<AuthUser['role']> = new Set(['admin', 'monitor']);
 
 /** Держатель «Пользователя»; у остальных ролей — null: они заявкой не ограничены. */
 function memberHolder(actor: TransferActor): string | null {
@@ -187,15 +203,15 @@ function memberHolder(actor: TransferActor): string | null {
 
 /**
  * Почему этому пользователю нельзя подтвердить или отклонить заявку; null — можно
- * (решения владельца 25.12.2026). Администратор — любую, в том числе свою. Менеджер и
- * «Мониторинг» — не свою. «Пользователь» — направленную ему: его МОЛ или подрядчик стоит в
+ * (решения владельца 25.12 и 29.12.2026). Администратор и «Мониторинг» — любую, в том числе
+ * свою. Менеджер — не свою. «Пользователь» — направленную ему: его МОЛ или подрядчик стоит в
  * «Кому». Перемещение самому себе он не подтверждает и со второй учётки того же
  * подрядчика; за Центральный склад — тоже: своей учётки у склада нет.
  *
  * Одно правило для кнопок карточки, самих действий и счётчика (awaitingDecisionSql).
  */
 export function decisionRefusal(actor: TransferActor, t: TransferRow): TransferError | null {
-  if (actor.role === 'admin') return null;
+  if (OWN_DECIDERS.has(actor.role)) return null;
   if (t.createdByUserId === actor.id) {
     return new TransferError(403, 'self_approval', 'Свою заявку подтверждает другой сотрудник');
   }
@@ -225,9 +241,10 @@ export function assertMayDecide(actor: TransferActor, t: TransferRow): void {
 
 /** Тот же отбор, что decisionRefusal и allowedActionsFor, — для счётчика и фильтра списка. */
 function awaitingDecisionSql(actor: TransferActor): SQL {
+  if (actor.granted && !actor.granted.review) return sql`false`;
   const open = sql`t.rejected_at IS NULL AND t.cancelled_at IS NULL AND t.state <> 'received'
     AND (t.approved_at IS NULL OR t.from_site_id = t.to_site_id)`;
-  if (actor.role === 'admin') return sql`(${open})`;
+  if (OWN_DECIDERS.has(actor.role)) return sql`(${open})`;
   const foreign = sql`${open} AND t.created_by_user_id IS DISTINCT FROM ${actor.id}`;
   if (APPROVER_ROLES.has(actor.role)) return sql`(${foreign})`;
   const scope = transferHolderScope(actor);
@@ -1450,17 +1467,19 @@ function allowedActionsFor(
   const present = factsPresent(facts);
   const author = t.createdByUserId === actor.id;
   const decider = DECIDERS.has(actor.role);
-  const decides = decisionRefusal(actor, t) === null;
+  const corrector = APPROVER_ROLES.has(actor.role);
+  const may = actor.granted ?? ALL_GRANTED;
+  const decides = may.review && decisionRefusal(actor, t) === null;
   // Пользователь — только своя заявка и только до согласования (assertMemberMayChange).
   const memberOk = actor.role !== 'member' || t.approvedAt === null || isSelfApproved(t);
   return {
-    edit: !closed && !present && (author || actor.role === 'admin') && memberOk,
+    edit: may.edit && !closed && !present && (author || actor.role === 'admin') && memberOk,
     approve: !closed && t.approvedAt === null && state !== 'received' && decides,
     confirm: !closed && isSameSite(t) && !present && decides,
     reject: state === 'requested' && decides,
-    cancel: !closed && !present && (author || decider) && memberOk,
-    correct: !closed && decider && isSameSite(t) && state === 'received',
-    revoke: !closed && decider && isSameSite(t) && state === 'received',
+    cancel: may.delete && !closed && !present && (author || decider) && memberOk,
+    correct: may.edit && !closed && corrector && isSameSite(t) && state === 'received',
+    revoke: may.delete && !closed && corrector && isSameSite(t) && state === 'received',
   };
 }
 

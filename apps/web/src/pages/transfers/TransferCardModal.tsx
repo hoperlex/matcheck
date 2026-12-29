@@ -57,6 +57,7 @@ import { copyInitial, shortageInitial, type TransferFormInitial } from './transf
 import {
   SOURCE_LABELS,
   eventText,
+  awaitsMe,
   flagLabels,
   isSelfApproved,
   visibleEvents,
@@ -495,7 +496,7 @@ function CardWindow({
               ? `Отклонил ${t.rejectedBy?.name ?? '—'}: ${t.rejectedReason ?? ''}`
               : t.cancelledAt
                 ? `Отменил ${t.cancelledBy?.name ?? '—'}${t.cancelledReason ? `: ${t.cancelledReason}` : ''}`
-                : phone && (t.allowedActions.approve || t.allowedActions.confirm)
+                : awaitsMe(t)
                   ? 'Ждёт вашего подтверждения'
                   : `Ждёт подтверждения: ${whoConfirms(t)}`}
         </Descriptions.Item>
